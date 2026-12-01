@@ -1,0 +1,249 @@
+_English below!_
+
+# Biztonsági irányelvek
+
+## Támogatott verziók
+
+Az alábbi verziók kapnak jelenleg biztonsági frissítéseket. Javítás mindig a legfrissebb kiadási ágra készül; régebbi ágra nem portoljuk vissza, ezért a javítás a frissítéssel érkezik.
+
+| Verzió                    | Támogatott |
+| ------------------------- | ---------- |
+| 0.8.x (legutóbb: 0.8.1)   | ✅         |
+| 0.7.x                     | ❌         |
+| 0.6.x                     | ❌         |
+| 0.5.0                     | ❌         |
+| 0.4.0                     | ❌         |
+| 0.3.0                     | ❌         |
+| Python alapú alkalmazás   | ❌         |
+
+A régebbi fájlformátumok (v3–v6) olvasása a jelenlegi kliensben megmarad, de a régebbi **kliensek** már nem kapnak javítást. A 0.7.x és régebbi kliensek a v7 (előre-titkos) fájlokat nem nyitják meg.
+
+## Sérülékenység jelentése
+
+Ha biztonsági hibát találsz, **kérjük, ne nyiss nyilvános issue-t.**
+
+Helyette jelentsd privát módon az alábbi lehetőségek egyikén:
+
+- **Email:** info@2bdevon.top
+- **GitHub privát advisory:** https://github.com/2BDeV-Studio-Inc/2bsecret/security/advisories/new
+
+**Ne küldj a jelentésben privát kulcsot, mesterjelszót, mentésfájlt (`identity` export) vagy valódi, érzékeny titkosított fájlt.** A reprodukáláshoz készíts külön, teszt-identitást és teszt-adatot (két profil egy gépen is elindítható: `XDG_DATA_HOME=~/test-alice ./twobsecret`).
+
+### Mit tartalmazzon a jelentés
+
+- A sérülékenység rövid leírása
+- A reprodukálás lépései (a minimális teszt-adattal)
+- Várható hatás vagy érintett verziók
+- Érintett összetevő: a program (GUI), a fájlformátum (v5/v6/v7), a postaláda-szerver (`twobsecret-server`), az önfrissítés vagy a kiadó-eszköz
+- Operációs rendszer és verzió (Windows / Linux / macOS), a szerver beállítása, ha releváns
+- Javasolt javítás (opcionális, de hasznos)
+
+### Válaszidő
+
+- **Visszaigazolás:** 48 órán belül
+- **Állapotfrissítés:** 7 napon belül
+- **Javítás vagy megoldás:** 30 napon belül (súlyosságtól függően)
+
+Ha a hibát elfogadjuk, megemlítünk a release jegyzetekben (ha szeretnéd, név nélkül is).  
+Ha elutasítjuk, megindokoljuk a döntést.
+
+### Koordinált közzététel
+
+Kérjük, a részleteket a javított kiadás megjelenéséig, vagy legfeljebb a bejelentéstől számított 90 napig ne hozd nyilvánosságra; ennél korábban is egyeztetünk, ha a hiba aktívan kihasznált. Jóhiszeműen, a saját eszközeiden, saját teszt-adaton végzett kutatást nem tekintünk visszaélésnek. Ne támadj mások szerverét vagy adatait, ne végezz szolgáltatás-megtagadási tesztet éles szerveren, és ne férj hozzá más felhasználók adataihoz.
+
+## Hatókör
+
+**Sérülékenységnek tekintjük (példák):**
+
+- A titkosítás, az aláírás vagy a kulcscsere megkerülése; a fájltartalom, a fájlnév, a kulcsok vagy a feladó/címzett kiszivárgása a szerverről vagy a hálózatról.
+- Módosított, csonkolt, átrendezett vagy hamisított fájl elfogadása (a v6/v7 hibrid aláírás és az AEAD megkerülése); hamis feladó elfogadása.
+- Az előre-titkosság megsértése (egy v7 fájl újbóli visszafejthetősége a használt előkulcs törlése után).
+- A privát kulcsok, a mesterjelszó vagy a fájlkulcsok helyi kiszivárgása a megadott fenyegetésmodellen belül (pl. naplóba, ideiglenes fájlba, memóriában a zárolás után).
+- A szerver összeomlasztása, kimerítése vagy más felhasználó postaládájának elérése hitelesítés nélkül vagy egy feltöltő-tokennel; útvonalbejárás; hibás keretezésből eredő memóriahiba.
+- A frissítés ellenőrzésének megkerülése (hamis, visszaléptetett vagy módosított frissítés elfogadása), kód-végrehajtás a frissítő útján.
+- Rosszindulatú szerver által kiváltott összeomlás vagy erőforrás-kimerítés a kliensben.
+
+**Nem tekintjük sérülékenységnek (lásd a fenyegetésmodellt):**
+
+- Az eszközön már futó rosszindulatú program, billentyűzetfigyelő vagy az ugyanazon felhasználóként futó támadó, amíg az identitás fel van oldva.
+- Gyenge, kitalálható mesterjelszó; a jelszó elvesztése; a mentés elvesztése. (A jelszóerősség-ellenőrzés heurisztika, és csak a GUI-ban kényszerített.)
+- A szerver által látható metaadatok (IP-cím, időzítés, durva méret, feltöltésszám).
+- Fizikai hozzáférés feloldott eszközhöz; SSD-n a törlés fizikai garanciájának hiánya.
+- Az [Ismert korlátok és tervek](README.md) között már dokumentált tulajdonságok (pl. a v5 fájlok feladó-hitelesítésének hiánya, a letagadhatatlan aláírás, a klasszikus TLS). Ha ezek súlyosságára új érved van, szívesen vesszük.
+- Az üzemeltető saját szerverének hibás beállítása (pl. kitett adatkönyvtár, root futtatás).
+
+## Fenyegetésmodell röviden
+
+**Védünk ellen:** teljesen rosszindulatú vagy feltört szerver (csak átlátszatlan, titkosított bájtokat lát); hálózati támadó (lehallgatás, módosítás, szerverhamisítás: TLS 1.3 + kulcsrögzítés); „most letárol, később visszafejt” támadó (hibrid X25519 + ML-KEM-768); hamis feladó (hibrid Ed25519 + ML-DSA-65 aláírás); későbbi kulcslopás a szerveres (v7) úton (előre-titkosság); ellopott, kikapcsolt eszköz (Argon2id + OS hitelesítő-tár); hamis frissítés (aláírt jegyzék, visszaléptetés- és befagyasztás-védelem).
+
+**Nem védünk ellen:** az eszközön futó, feloldott állapotban lévő rosszindulatú programot; gyenge jelszót; a felhasználó hibáját (elveszett jelszó vagy eszköz mentés nélkül); a szerver metaadat-megfigyelését; a titkos kiadási kulcs kompromittálódását (lásd lent).
+
+A „bombabiztos” nem létezik. A cél az, hogy a fenti listán belül minden támadáshoz kriptográfiai, vagy az eszköz fizikai kompromittálását igénylő erőfeszítés kelljen.
+
+## Kriptográfiai felépítés
+
+| Cél | Megoldás |
+| :--- | :--- |
+| Kulcscsere | Hibrid X25519 + ML-KEM-768; a kulcsok és a rejtjelezett szöveg is bekerül a származtatásba |
+| Kulcsszármaztatás | HKDF-SHA256, tartomány-elválasztó `info` szövegekkel |
+| Tartalom | AES-256-GCM-SIV, 1 MiB-os darabok, fájlonként új véletlen kulcs; a darabok AAD-ja a fejléc hash-e, a sorszám és az „utolsó darab” jelző |
+| Metaadat | Titkosított (sealed) blokk (fájlkulcs, ujjlenyomat, darabszám, fájlnév), 512 bájtos blokkokra kerekítve |
+| Feladó-hitelesítés (v6/v7) | Hibrid aláírás: Ed25519 **és** ML-DSA-65, mindkettő kell az érvényességhez |
+| Több címzett | Legfeljebb 64, címzettenként külön KEM-slot, kulcs-elköteleződéssel (mindenki ugyanazt a fájlkulcsot kapja) |
+| Méretrejtés | Padmé-párnázás (legalább 4096 bájt, legfeljebb ~12% többlet) |
+| Előre-titkosság (v7) | Egyszer használatos hibrid előkulcsok, identitás-aláírással hitelesítve; használat után biztonságos törlés |
+| Privát kulcs a lemezen | Két réteg: Argon2id (256 MiB / 3 / 4) mesterjelszóból + DPAPI / Secret Service / Keychain; atomikus írás, 0600 jogosultság |
+| Szállítás | TLS 1.3 (`rustls`), a szerver kulcsának SHA-256 pinje (CA nélkül), a belépés a TLS exporter-értékhez kötött kihívás-válasz |
+| Szerver-protokoll | Saját hosszelőtagos JSON + test keretezés (`2bsp/1`), HTTP-értelmező nélkül, minden keret korlátozott |
+| Frissítés | Aláírt jegyzék (Ed25519 + ML-DSA-65), SHA-256 és méret fájlonként, csak HTTPS, csak újabb verzió, lejáró jegyzék |
+| Ujjlenyomat / hitelesítés | 256 bites ujjlenyomat a négy publikus kulcsról; 60 számjegyes biztonsági szám a partnerek összevetéséhez |
+
+Primitíveket nem saját kézzel implementálunk: RustCrypto-crate-eket és a `rustls`-t használunk. Az `ml-kem`, az `ml-dsa` és az `ed25519-dalek` viszonylag újak, ezért a hibrid felépítés kötelező: a klasszikus és a post-quantum rész is kell a támadáshoz.
+
+## Mi történt eddig, és mi nem
+
+- **Belső átvilágítás és fuzzolás (0.8.1):** a kódot egy a fejlesztéstől független átvilágító és saját fuzz-tesztek vizsgálták. 10 találat: 7 javítva, 2 részben, 1 dokumentálva (a futó szerverrel egy időben írt adminisztrációs parancsok versenyhelyzete). Mutációs tesztek és lefedettség-vezérelt `cargo-fuzz` (`request_frame`, `v6_header`, `json_types`, `invite_file`; kb. 6 millió végrehajtás, hiba nélkül).
+- **RustSec / függőségek:** a rögzített `Cargo.lock` ellen `cargo audit` futott; a megmaradt találatok a GUI-stack tranzitív függőségei, az alkalmazás fenyegetésmodelljében támadó által kontrollált bemenetről nem elérhetők. A cél, hogy minden kiadás előtt újra ellenőrizzük.
+- **Nem történt meg:** **külső, független emberi biztonsági audit**, és a protokoll **formális modellezése** (Tamarin/ProVerif). Amíg ezek nem történtek meg, a programot ne „auditáltként” vagy „bizonyítottan biztonságosként” kezeld. A hibrid post-quantum TLS és a hardveres kulcstárolás szintén tervezett, de még nincs kész.
+
+## A frissítések hitelessége
+
+A program csak kérésre és egyszeri beleegyezés után keres frissítést. A jegyzéket és a fájlokat a kiadó titkos kiadási kulcsa írja alá (hibrid, Ed25519 + ML-DSA-65); a nyilvános kulcsok a programba vannak fordítva (`src/update_keys.rs`), és a program **nem fogad el** hibás, lejárt, nem újabb verziójú vagy a jegyzék gépétől eltérő helyről származó frissítést.
+
+- A **titkos kiadási kulcs kompromittálódása** a legsúlyosabb eset: aki megszerzi, hamis frissítést írhat alá. Ha ez bekövetkezik (vagy gyanú van rá), a kiadó azonnal közleményt tesz közzé itt és a GitHub *Releases* oldalon, a CDN-ről törli a jegyzéket, új kulcsot állít elő, és új kiadást ad ki a régi kulccsal aláírva (amíg az még megbízható), amely az új kulcsot tartalmazza; ha a régi kulcs már nem használható, a felhasználóknak kézzel kell új telepítőt letölteniük a GitHubról.
+- Ha gyanús frissítést látsz, **ne telepítsd**, és jelentsd a fenti módon. A hivatalos telepítők és a forrás a GitHub Releases oldalon vannak; a jegyzékben szereplő SHA-256 értékekkel ellenőrizheted a letöltött fájlt.
+- Az önfrissítés a CDN-nek elárulja az IP-címet és a program verzióját (`User-Agent`), mást nem.
+
+## Üzemeltetői ajánlások (postaláda-szerver)
+
+- Futtasd nem root felhasználóval, korlátozott jogosultságú adatkönyvtárral; csak a szükséges portot (alapból 7443/TCP) nyisd meg.
+- A szerverkulcs-ujjlenyomatot (pin) a meghívók és a beléptető-kódok hordozzák; ha cseréled a kulcsot, a kliensek a régi pint elutasítják. Tanúsítványcserénél ugyanazt a kulcsot használd, vagy hirdess két pint (`extra_pins`).
+- A beléptető-kódot (`enroll`) csak annak a felhasználónak add át, akinek szól, egy bizalmas csatornán; a kód egyszer használatos és lejár.
+- Egy kiszivárgott meghívó feltöltő-tokenje a `Revoke` gombbal visszavonható.
+- Az `enroll` és a `delete-mailbox` parancsokat lehetőleg ne futtasd nagy terheléssel egy időben a futó szerverrel.
+
+Köszönjük, hogy segítesz biztonságban tartani a projektet.
+
+# Security Guidelines
+
+## Supported Versions
+
+The following versions currently receive security updates. Fixes are made on the latest release line only and are not backported to older lines, so a fix arrives with an update.
+
+| Version                   | Supported  |
+| ------------------------- | ---------- |
+| 0.8.x (latest: 0.8.1)     | ✅         |
+| 0.7.x                     | ❌         |
+| 0.6.x                     | ❌         |
+| 0.5.0                     | ❌         |
+| 0.4.0                     | ❌         |
+| 0.3.0                     | ❌         |
+| Python-based application  | ❌         |
+
+The current client keeps reading the older file formats (v3–v6), but older **clients** no longer receive fixes. Clients 0.7.x and older cannot open v7 (forward-secret) files.
+
+## Vulnerability Reporting
+
+If you find a security bug, **please do not open a public issue.**
+
+Instead, report it privately through one of the following options:
+
+- **Email:** info@2bdevon.top
+- **GitHub private advisory:** https://github.com/2BDeV-Studio-Inc/2bsecret/security/advisories/new
+
+**Do not include private keys, master passwords, identity backup files or real sensitive encrypted files in your report.** To reproduce, create a separate test identity and test data (two profiles can run on one machine: `XDG_DATA_HOME=~/test-alice ./twobsecret`).
+
+### What the report should include
+
+- A brief description of the vulnerability
+- Steps to reproduce it (with minimal test data)
+- Expected impact or affected versions
+- The affected component: the app (GUI), the file format (v5/v6/v7), the mailbox server (`twobsecret-server`), self-update or the publisher tool
+- Operating system and version (Windows / Linux / macOS), the server configuration if relevant
+- Suggested fix (optional but helpful)
+
+### Response Times
+
+- **Acknowledgement:** within 48 hours
+- **Status update:** within 7 days
+- **Fix or solution:** within 30 days (depending on severity)
+
+If we accept the report, we will mention you in the release notes (anonymously if you prefer).  
+If we reject it, we will explain our decision.
+
+### Coordinated disclosure
+
+Please keep the details private until the fixed release is out, or for at most 90 days after the report; we will agree on an earlier date if the bug is being actively exploited. Good-faith research on your own devices with your own test data is not considered abuse. Do not attack other people's servers or data, do not run denial-of-service tests against a production server, and do not access other users' data.
+
+## Scope
+
+**We treat as vulnerabilities (examples):**
+
+- Bypassing the encryption, the signature or the key exchange; leaking file content, filename, keys, or sender/recipient from the server or the network.
+- Accepting a modified, truncated, reordered or forged file (bypassing the v6/v7 hybrid signature or the AEAD); accepting a forged sender.
+- Breaking forward secrecy (a v7 file becoming decryptable again after the used prekey was deleted).
+- Local leakage of private keys, the master password or file keys within the stated threat model (e.g. into logs, temporary files, or memory after locking).
+- Crashing or exhausting the server, or reaching another user's mailbox without authentication or with an upload token; path traversal; memory errors from malformed framing.
+- Bypassing update verification (accepting a forged, rolled-back or modified update), or code execution through the updater.
+- A crash or resource exhaustion in the client triggered by a malicious server.
+
+**We do not treat as vulnerabilities (see the threat model):**
+
+- Malware, a keylogger or an attacker running as the same user on the device while the identity is unlocked.
+- A weak, guessable master password; a lost password; a lost backup. (The password-strength check is a heuristic and enforced in the GUI only.)
+- Metadata visible to the server (IP address, timing, rough size, upload count).
+- Physical access to an unlocked device; the lack of a physical deletion guarantee on SSDs.
+- Properties already documented under *Known limitations and plans* in the [README](README.md) (e.g. no sender authentication on v5 files, non-repudiable signatures, classical TLS). If you have a new argument about their severity, we welcome it.
+- A misconfigured server run by its operator (e.g. an exposed data directory, running as root).
+
+## Threat model in brief
+
+**We defend against:** a fully malicious or compromised server (it sees only opaque, encrypted bytes); a network attacker (eavesdropping, tampering, server impersonation: TLS 1.3 + key pinning); "harvest now, decrypt later" (hybrid X25519 + ML-KEM-768); a forged sender (hybrid Ed25519 + ML-DSA-65 signature); later key theft on the server (v7) path (forward secrecy); a stolen, powered-off device (Argon2id + OS credential store); a forged update (signed manifest, rollback and freeze protection).
+
+**We do not defend against:** malware on the device while the identity is unlocked; a weak password; user error (a lost password or device without a backup); metadata observation by the server; compromise of the secret release key (see below).
+
+"Bulletproof" does not exist. The goal is that every attack within the list above needs cryptographic effort or the physical compromise of the device.
+
+## Cryptographic design
+
+| Purpose | Mechanism |
+| :--- | :--- |
+| Key exchange | Hybrid X25519 + ML-KEM-768; the keys and the ciphertext both enter the derivation |
+| Key derivation | HKDF-SHA256 with domain-separated `info` strings |
+| Content | AES-256-GCM-SIV, 1 MiB chunks, a fresh random key per file; chunk AAD is the header hash, the index and a "last chunk" flag |
+| Metadata | Encrypted (sealed) block (file key, fingerprint, chunk count, filename), rounded to 512-byte blocks |
+| Sender authentication (v6/v7) | Hybrid signature: Ed25519 **and** ML-DSA-65, both required |
+| Multiple recipients | Up to 64, one KEM slot per recipient, with key commitment (everyone gets the same file key) |
+| Size hiding | Padmé padding (at least 4096 bytes, at most ~12% overhead) |
+| Forward secrecy (v7) | One-time hybrid prekeys authenticated by the identity signature; securely deleted after use |
+| Private key at rest | Two layers: Argon2id (256 MiB / 3 / 4) from the master password + DPAPI / Secret Service / Keychain; atomic writes, 0600 permissions |
+| Transport | TLS 1.3 (`rustls`), SHA-256 pin of the server key (no CA), login is a challenge-response bound to the TLS exporter value |
+| Server protocol | Own length-prefixed JSON + body framing (`2bsp/1`), no HTTP parser, every frame bounded |
+| Updates | Signed manifest (Ed25519 + ML-DSA-65), SHA-256 and size per file, HTTPS only, newer versions only, expiring manifest |
+| Fingerprint / authentication | 256-bit fingerprint over the four public keys; a 60-digit safety number for comparing partners |
+
+We do not implement primitives ourselves: we use RustCrypto crates and `rustls`. `ml-kem`, `ml-dsa` and `ed25519-dalek` are relatively new, hence the hybrid construction is mandatory: an attacker must break both the classical and the post-quantum part.
+
+## What has and has not been done
+
+- **Internal review and fuzzing (0.8.1):** the code was examined by a reviewer independent of the development process and by our own fuzz tests. 10 findings: 7 fixed, 2 partly, 1 documented (a race between admin commands and a running server). Mutation tests and coverage-guided `cargo-fuzz` (`request_frame`, `v6_header`, `json_types`, `invite_file`; about 6 million executions, no failures).
+- **RustSec / dependencies:** `cargo audit` was run against the pinned `Cargo.lock`; the remaining findings are transitive dependencies of the GUI stack and are not reachable from attacker-controlled input in the application's threat model. The aim is to re-check before every release.
+- **Not done:** an **external, independent human security audit** and a **formal model** of the protocol (Tamarin/ProVerif). Until those are done, do not treat the program as "audited" or "proven secure". Hybrid post-quantum TLS and hardware key storage are also planned but not ready.
+
+## Update authenticity
+
+The app looks for updates only on request and after a one-time consent. The manifest and files are signed with the publisher's secret release key (hybrid, Ed25519 + ML-DSA-65); the public keys are compiled into the app (`src/update_keys.rs`), and the app **rejects** updates that are invalid, expired, not newer, or served from a host other than the manifest's.
+
+- **Compromise of the secret release key** is the most serious case: whoever obtains it can sign a forged update. If that happens (or is suspected), the publisher will immediately post a notice here and on the GitHub *Releases* page, remove the manifest from the CDN, generate a new key and publish a new release signed with the old key (while it can still be trusted) that contains the new key; if the old key can no longer be used, users must download a fresh installer from GitHub by hand.
+- If you see a suspicious update, **do not install it** and report it as described above. The official installers and the source are on the GitHub Releases page; you can check a downloaded file against the SHA-256 values in the manifest.
+- Self-update reveals your IP address and the app version (`User-Agent`) to the CDN, nothing else.
+
+## Operator recommendations (mailbox server)
+
+- Run it as a non-root user with a restricted data directory; open only the needed port (7443/TCP by default).
+- The server key pin travels in invites and enrollment codes; if you replace the key, clients will reject the old pin. When renewing a certificate, reuse the same key, or advertise two pins (`extra_pins`).
+- Hand an enrollment code (`enroll`) only to the user it is meant for, over a confidential channel; it is single-use and expires.
+- The upload token of a leaked invite can be revoked with the `Revoke` button.
+- Avoid running `enroll` and `delete-mailbox` under heavy load while the server is running.
+
+Thank you for helping keep the project secure.

@@ -1,0 +1,901 @@
+//! 2. fázis: a szerveres küldés/fogadás felülete. A hálózati műveletek háttérszálon
+//! futnak (a felület közben nem fagy le), egyszerre egy.
+
+use super::*;
+use crate::mailbox::{
+    connect_with_server_code, create_invite_with_server, forget_server_profile, load_issued_tokens,
+    load_server_profile, replenish_prekeys, revoke_issued_token, send_via_server_opts, ForwardSecrecy,
+    Inbox, IssuedToken, SendReport, ServerProfile,
+};
+use crate::proto::{is_hex_id, FileInfo, TokenInfo};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const WARN: egui::Color32 = egui::Color32::from_rgb(220, 140, 0);
+const GOOD: egui::Color32 = egui::Color32::from_rgb(60, 170, 90);
+const BAD: egui::Color32 = egui::Color32::from_rgb(220, 70, 70);
+const POLL_EVERY: Duration = Duration::from_secs(60);
+
+enum Msg {
+    Progress(u64, u64),
+    Done(TaskResult),
+}
+
+enum Received {
+    Decrypted { path: PathBuf, summary: String, server_note: Option<String> },
+    UnknownSender { file: PathBuf, err: UnknownSenderError },
+}
+
+/// A postaláda-ellenőrzés eredménye: fájlok, tokenek és a prekey-utántöltés kimenete.
+struct Refresh {
+    files: Vec<FileInfo>,
+    tokens: Vec<TokenInfo>,
+    /// Az újonnan feltöltött prekey-ek száma (0: nem kellett, vagy nem volt jelszó).
+    prekeys_added: usize,
+    prekey_error: Option<String>,
+}
+
+enum TaskResult {
+    Connected(std::result::Result<ServerProfile, String>),
+    Refreshed(std::result::Result<Refresh, String>),
+    Received(std::result::Result<Received, String>),
+    Deleted(std::result::Result<(), String>),
+    Sent(std::result::Result<SendReport, String>),
+    Invited(std::result::Result<PathBuf, String>),
+    Revoked(std::result::Result<(), String>),
+}
+
+/// A szerveres felület állapota (az `App` egy mezőjében).
+pub(crate) struct ServerUi {
+    profile: Option<ServerProfile>,
+    profile_error: Option<String>,
+    code_input: String,
+    inbox: Vec<FileInfo>,
+    tokens: Vec<TokenInfo>,
+    issued: Vec<IssuedToken>,
+    include_mailbox: bool,
+    forward_secrecy: ForwardSecrecy,
+    delete_after_receive: bool,
+    auto_poll: bool,
+    last_poll: Option<Instant>,
+    save_dir: Option<PathBuf>,
+    token_label: String,
+    confirm_disconnect: bool,
+    busy: Option<String>,
+    progress: (u64, u64),
+    cancel: Arc<AtomicBool>,
+    rx: Option<Receiver<Msg>>,
+}
+
+impl ServerUi {
+    pub(crate) fn forward_secrecy_is_required(&self) -> bool {
+        self.forward_secrecy == ForwardSecrecy::Required
+    }
+}
+
+impl Default for ServerUi {
+    fn default() -> Self {
+        Self {
+            profile: None,
+            profile_error: None,
+            code_input: String::new(),
+            inbox: Vec::new(),
+            tokens: Vec::new(),
+            issued: Vec::new(),
+            include_mailbox: true,
+            forward_secrecy: ForwardSecrecy::Required,
+            delete_after_receive: true,
+            auto_poll: false,
+            last_poll: None,
+            save_dir: None,
+            token_label: String::new(),
+            confirm_disconnect: false,
+            busy: None,
+            progress: (0, 0),
+            cancel: Arc::new(AtomicBool::new(false)),
+            rx: None,
+        }
+    }
+}
+
+fn human_size(n: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
+    let mut v = n as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{n} B")
+    } else {
+        format!("{v:.1} {}", UNITS[u])
+    }
+}
+
+fn ago(unix: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let d = now.saturating_sub(unix);
+    match d {
+        0..=89 => "just now".to_string(),
+        90..=5399 => format!("{} min ago", d / 60),
+        5400..=129_599 => format!("{} h ago", d / 3600),
+        _ => format!("{} days ago", d / 86_400),
+    }
+}
+
+fn sender_summary(s: &SenderInfo) -> String {
+    match (&s.contact_label, s.verified) {
+        (Some(label), true) => format!("Sender: {label} (verified)"),
+        (Some(label), false) => format!(
+            "Sender: {label} (signature valid, but not yet verified — compare the safety number)"
+        ),
+        (None, _) => format!(
+            "Sender: UNKNOWN \"{}\" (signature valid, identity not confirmed)",
+            s.claimed_name
+        ),
+    }
+}
+
+impl App {
+    /// A szerver-profil és a kiadott tokenek újratöltése lemezről.
+    pub(crate) fn refresh_server_state(&mut self) {
+        match load_server_profile(&self.device_dir) {
+            Ok(p) => {
+                self.srv.profile = p;
+                self.srv.profile_error = None;
+            }
+            Err(e) => {
+                self.srv.profile = None;
+                self.srv.profile_error = Some(format!("{e:#}"));
+            }
+        }
+        self.srv.issued = load_issued_tokens(&self.device_dir);
+    }
+
+    pub(crate) fn srv_connected(&self) -> bool {
+        self.srv.profile.is_some()
+    }
+
+    pub(crate) fn srv_include_mailbox(&self) -> bool {
+        self.srv.include_mailbox
+    }
+
+    fn default_save_dir(&self) -> PathBuf {
+        self.srv
+            .save_dir
+            .clone()
+            .or_else(dirs::download_dir)
+            .unwrap_or_else(|| self.device_dir.join("received"))
+    }
+
+    /// Háttérfeladat indítása. Egyszerre csak egy fut.
+    fn spawn_task<F>(&mut self, ctx: &egui::Context, label: &str, f: F)
+    where
+        F: FnOnce(&mut dyn FnMut(u64, u64), &AtomicBool) -> TaskResult + Send + 'static,
+    {
+        if self.srv.busy.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (cancel2, ctx2, tx2) = (cancel.clone(), ctx.clone(), tx.clone());
+        std::thread::spawn(move || {
+            let mut prog = |a: u64, b: u64| {
+                let _ = tx2.send(Msg::Progress(a, b));
+                ctx2.request_repaint();
+            };
+            let result = f(&mut prog, &cancel2);
+            let _ = tx.send(Msg::Done(result));
+            ctx2.request_repaint();
+        });
+        self.srv.busy = Some(label.to_string());
+        self.srv.progress = (0, 0);
+        self.srv.cancel = cancel;
+        self.srv.rx = Some(rx);
+    }
+
+    pub(crate) fn start_refresh(&mut self, ctx: &egui::Context) {
+        let dir = self.device_dir.clone();
+        // A mesterjelszó csak a memóriában lévő másolatból jön; ha nincs megadva,
+        // az utántöltés kimarad (a prekey-ek aláírásához kell).
+        let pw = Zeroizing::new(self.master_password.as_bytes().to_vec());
+        self.srv.last_poll = Some(Instant::now());
+        self.spawn_task(ctx, "Checking the server…", move |_, _| {
+            TaskResult::Refreshed((|| {
+                let mut inbox = Inbox::open(&dir)?;
+                let files = inbox.list()?;
+                let tokens = inbox.list_tokens()?;
+                let (mut prekeys_added, mut prekey_error) = (0, None);
+                if !pw.is_empty() {
+                    match replenish_prekeys(&dir, &pw) {
+                        Ok(n) => prekeys_added = n,
+                        Err(e) => prekey_error = Some(format!("{e:#}")),
+                    }
+                }
+                Ok::<_, anyhow::Error>(Refresh { files, tokens, prekeys_added, prekey_error })
+            })()
+            .map_err(|e| format!("{e:#}")))
+        });
+    }
+
+    /// Meghívó készítése a saját postaládával (háttérben, mert hálózatot használ).
+    pub(crate) fn start_invite_with_server(&mut self, ctx: &egui::Context, out: PathBuf) {
+        let dir = self.device_dir.clone();
+        let pw = Zeroizing::new(self.master_password.as_bytes().to_vec());
+        let name = self.display_name.clone();
+        let label = if self.srv.token_label.trim().is_empty() {
+            "(unnamed invite)".to_string()
+        } else {
+            self.srv.token_label.clone()
+        };
+        self.spawn_task(ctx, "Creating the invite…", move |_, _| {
+            TaskResult::Invited(
+                create_invite_with_server(&dir, &pw, &name, &out, &label)
+                    .map(|_| out)
+                    .map_err(|e| format!("{e:#}")),
+            )
+        });
+    }
+
+    fn start_receive(&mut self, ctx: &egui::Context, info: FileInfo) {
+        if self.master_password.is_empty() {
+            self.status = "Enter the master password first (it opens the received file).".to_string();
+            return;
+        }
+        let dir = self.device_dir.clone();
+        let save_dir = self.default_save_dir();
+        let pw = Zeroizing::new(self.master_password.as_bytes().to_vec());
+        let delete_after = self.srv.delete_after_receive;
+        self.spawn_task(ctx, "Receiving…", move |prog, cancel| {
+            TaskResult::Received(
+                receive_one(&dir, &save_dir, &pw, &info, delete_after, prog, cancel)
+                    .map_err(|e| format!("{e:#}")),
+            )
+        });
+    }
+
+    fn start_send(&mut self, ctx: &egui::Context) {
+        let chosen: Vec<Contact> = self
+            .contacts
+            .iter()
+            .filter(|c| self.selected_contacts.contains(&c.fingerprint))
+            .cloned()
+            .collect();
+        let Some(path) = self.selected_file.clone() else {
+            self.status = "Select a file first.".to_string();
+            return;
+        };
+        if self.contacts_error.is_some() {
+            self.status = "Fix the contact list problem shown above first.".to_string();
+            return;
+        }
+        if self.master_password.is_empty() {
+            self.status = "Enter the master password first (it signs the file).".to_string();
+            return;
+        }
+        if chosen.is_empty() {
+            self.status = "Tick at least one contact above.".to_string();
+            return;
+        }
+        let _ = save_display_name(&self.device_dir, &self.display_name);
+        let dir = self.device_dir.clone();
+        let pw = Zeroizing::new(self.master_password.as_bytes().to_vec());
+        let (name, include_self, delete, fs_policy) = (
+            self.display_name.clone(),
+            self.include_self,
+            self.securely_delete_original,
+            self.srv.forward_secrecy,
+        );
+        self.spawn_task(ctx, "Sending…", move |prog, cancel| {
+            TaskResult::Sent(
+                send_via_server_opts(
+                    &path,
+                    &dir,
+                    &pw,
+                    &chosen,
+                    include_self,
+                    &name,
+                    delete,
+                    fs_policy,
+                    &mut |_, a, b| prog(a, b),
+                    cancel,
+                )
+                .map_err(|e| format!("{e:#}")),
+            )
+        });
+    }
+
+    /// A háttérszál üzeneteinek feldolgozása (minden képkockán).
+    pub(crate) fn poll_server_task(&mut self, ctx: &egui::Context) {
+        let mut finished: Option<TaskResult> = None;
+        let mut disconnected = false;
+        if let Some(rx) = &self.srv.rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(Msg::Progress(a, b)) => self.srv.progress = (a, b),
+                    Ok(Msg::Done(r)) => {
+                        finished = Some(r);
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.srv.busy = None;
+            self.srv.rx = None;
+            self.status = "The background task stopped unexpectedly.".to_string();
+        }
+        let Some(result) = finished else { return };
+        self.srv.busy = None;
+        self.srv.rx = None;
+        match result {
+            TaskResult::Connected(Ok(p)) => {
+                self.status = format!("Connected to {} — your mailbox is ready.", p.addr);
+                self.srv.code_input.clear();
+                self.refresh_server_state();
+                self.start_refresh(ctx);
+            }
+            TaskResult::Connected(Err(e)) => self.status = format!("Connect error: {e}"),
+            TaskResult::Refreshed(Ok(r)) => {
+                let n = r.files.len();
+                self.srv.inbox = r.files;
+                self.srv.tokens = r.tokens;
+                self.srv.issued = load_issued_tokens(&self.device_dir);
+                if n == 0 {
+                    self.status = "Mailbox checked: nothing new.".to_string();
+                } else {
+                    self.status = format!("Mailbox checked: {n} file(s) waiting.");
+                }
+                if r.prekeys_added > 0 {
+                    self.status.push_str(&format!(
+                        " | {} new one-time key(s) published for forward secrecy.",
+                        r.prekeys_added
+                    ));
+                }
+                if let Some(e) = r.prekey_error {
+                    self.status
+                        .push_str(&format!(" | Could not refresh one-time keys: {e}"));
+                }
+            }
+            TaskResult::Refreshed(Err(e)) => self.status = format!("Server error: {e}"),
+            TaskResult::Received(Ok(Received::Decrypted { path, summary, server_note })) => {
+                self.status = format!("Received and decrypted: {} | {}", path.display(), summary);
+                if let Some(n) = server_note {
+                    self.status.push_str(&format!(" | {n}"));
+                }
+                self.start_refresh(ctx);
+            }
+            TaskResult::Received(Ok(Received::UnknownSender { file, err })) => {
+                // A meglévő „ismeretlen feladó" párbeszéd veszi át (a letöltött fájl
+                // a kijelölt fájl lesz).
+                self.selected_file = Some(file);
+                self.pending_unknown = Some(err);
+                self.status = "The sender is not in your contacts — choose how to continue above. The file was downloaded and stays on the server until you delete it.".to_string();
+            }
+            TaskResult::Received(Err(e)) => self.status = format!("Receive error: {e}"),
+            TaskResult::Deleted(Ok(())) => {
+                self.status = "Deleted from the server.".to_string();
+                self.start_refresh(ctx);
+            }
+            TaskResult::Deleted(Err(e)) => self.status = format!("Delete error: {e}"),
+            TaskResult::Sent(Ok(rep)) => {
+                self.status = summarize_send(&rep);
+                self.refresh_sharing_state();
+            }
+            TaskResult::Sent(Err(e)) => self.status = format!("Send error: {e}"),
+            TaskResult::Invited(Ok(path)) => {
+                self.status = format!(
+                    "Invite saved: {} — it contains a private upload key for your mailbox: give it only to the person it is for, then compare the safety number.",
+                    path.display()
+                );
+                self.refresh_server_state();
+                self.refresh_sharing_state();
+            }
+            TaskResult::Invited(Err(e)) => self.status = format!("Invite error: {e}"),
+            TaskResult::Revoked(Ok(())) => {
+                self.status = "Upload key revoked: that contact can no longer send to your mailbox.".to_string();
+                self.refresh_server_state();
+                self.start_refresh(ctx);
+            }
+            TaskResult::Revoked(Err(e)) => self.status = format!("Revoke error: {e}"),
+        }
+    }
+
+    /// A régi, egyben kirajzolt felület (a tesztek használják); a fülek külön hívják a részeit.
+    #[allow(dead_code)]
+    pub(crate) fn server_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        self.server_background(&ctx);
+
+        ui.add_space(16.0);
+        ui.separator();
+        ui.heading("Send and receive through a server");
+        ui.label(
+            "The server only stores encrypted data for a few days: it cannot read your files and \
+             knows no names. Contacts whose invite contains a mailbox get your files without you \
+             passing a file around.",
+        );
+        self.server_send_ui(ui);
+        self.server_connect_ui(ui);
+        self.busy_ui(ui);
+    }
+
+    /// Minden képkockán lefut (bármelyik fülön): a háttérfeladat eredménye és az
+    /// automatikus postaláda-ellenőrzés.
+    pub(crate) fn server_background(&mut self, ctx: &egui::Context) {
+        self.poll_server_task(ctx);
+        // ── Automatikus lekérdezés ──
+        if self.srv.profile.is_some() && self.srv.auto_poll && self.srv.busy.is_none() {
+            let due = self
+                .srv
+                .last_poll
+                .map(|t| t.elapsed() >= POLL_EVERY)
+                .unwrap_or(true);
+            if due {
+                self.start_refresh(ctx);
+            }
+            ctx.request_repaint_after(Duration::from_secs(5));
+        }
+    }
+
+    pub(crate) fn srv_busy(&self) -> bool {
+        self.srv.busy.is_some()
+    }
+
+    /// A küldés gombja és az előre-titkosság beállítása.
+    pub(crate) fn server_send_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        ui.add_space(6.0);
+        let with_mailbox = self
+            .contacts
+            .iter()
+            .filter(|c| self.selected_contacts.contains(&c.fingerprint) && c.mailbox.is_some())
+            .count();
+        let selected = self.selected_contacts.len();
+        ui.horizontal(|ui| {
+            let enabled = self.srv.busy.is_none();
+            if ui
+                .add_enabled(enabled, egui::Button::new("Send selected file to selected contacts"))
+                .clicked()
+            {
+                self.start_send(&ctx);
+            }
+            ui.label(format!("({with_mailbox} of {selected} selected contact(s) have a mailbox)"));
+        });
+        ui.horizontal(|ui| {
+            ui.label("Forward secrecy:");
+            let cur = self.srv.forward_secrecy;
+            egui::ComboBox::from_id_source("fs_policy")
+                .selected_text(match cur {
+                    ForwardSecrecy::Required => "Required (recommended)",
+                    ForwardSecrecy::Preferred => "Preferred (falls back to long-term key)",
+                    ForwardSecrecy::Off => "Off (long-term key)",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.srv.forward_secrecy, ForwardSecrecy::Required, "Required (recommended)");
+                    ui.selectable_value(&mut self.srv.forward_secrecy, ForwardSecrecy::Preferred, "Preferred (falls back to long-term key)");
+                    ui.selectable_value(&mut self.srv.forward_secrecy, ForwardSecrecy::Off, "Off (long-term key)");
+                });
+        });
+        match self.srv.forward_secrecy {
+            ForwardSecrecy::Required => {
+                ui.label("Each recipient's file uses a one-time key that they delete after opening it. You get no copy for yourself, and a recipient who has no one-time key available yet is skipped.");
+            }
+            ForwardSecrecy::Preferred => {
+                ui.colored_label(WARN, "If a one-time key is missing (the server can withhold them), the file silently uses the long-term key: no forward secrecy for that recipient.");
+            }
+            ForwardSecrecy::Off => {
+                ui.colored_label(WARN, "A later leak of a recipient's long-term key would expose every file sent this way.");
+            }
+        }
+
+    }
+
+    /// Csatlakozás, saját postaláda, beérkezett fájlok, kiadott kulcsok.
+    pub(crate) fn server_connect_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        // ── Csatlakozás / saját postaláda ──
+        if let Some(e) = &self.srv.profile_error {
+            ui.colored_label(BAD, format!("Server profile problem: {e}"));
+        }
+        match self.srv.profile.clone() {
+            None => {
+                ui.label("To RECEIVE files, connect to a server: paste the code its operator gave you.");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.srv.code_input)
+                            .hint_text("2bsrv1:…")
+                            .desired_width(260.0),
+                    );
+                    let enabled = self.srv.busy.is_none() && !self.srv.code_input.trim().is_empty();
+                    if ui.add_enabled(enabled, egui::Button::new("Connect")).clicked() {
+                        let dir = self.device_dir.clone();
+                        let code = self.srv.code_input.clone();
+                        self.spawn_task(&ctx, "Connecting…", move |_, _| {
+                            TaskResult::Connected(
+                                connect_with_server_code(&dir, &code).map_err(|e| format!("{e:#}")),
+                            )
+                        });
+                    }
+                });
+                if self.srv.code_input.trim().is_empty() {
+                    ui.weak("Paste the code first (it starts with 2bsrv1:).");
+                } else if !self.srv.code_input.trim().starts_with("2bsrv1:") {
+                    ui.colored_label(WARN, "That does not look like a server code: it must start with 2bsrv1:");
+                }
+            }
+            Some(p) => {
+                ui.horizontal(|ui| {
+                    ui.colored_label(GOOD, "Connected");
+                    ui.label(format!("{}  ·  mailbox {}", p.addr, &p.mailbox_id[..8]));
+                });
+                ui.horizontal(|ui| {
+                    let enabled = self.srv.busy.is_none();
+                    if ui.add_enabled(enabled, egui::Button::new("Check mailbox now")).clicked() {
+                        self.start_refresh(&ctx);
+                    }
+                    ui.checkbox(&mut self.srv.auto_poll, "Check automatically every minute");
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(
+                        &mut self.srv.include_mailbox,
+                        "Put my mailbox into new invites (so contacts can send to me)",
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Invite is for:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.srv.token_label)
+                            .hint_text("a name, to recognise this invite later")
+                            .desired_width(200.0),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label(format!("Received files are saved to: {}", self.default_save_dir().display()));
+                    if ui.small_button("Change…").clicked() {
+                        if let Some(d) = FileDialog::new().pick_folder() {
+                            self.srv.save_dir = Some(d);
+                        }
+                    }
+                });
+                ui.checkbox(
+                    &mut self.srv.delete_after_receive,
+                    "Delete a file from the server after it was received and decrypted",
+                );
+
+                // ── Beérkezett fájlok ──
+                ui.add_space(6.0);
+                ui.label(format!("Waiting in your mailbox ({}):", self.srv.inbox.len()));
+                let mut receive: Option<FileInfo> = None;
+                let mut delete: Option<String> = None;
+                for f in self.srv.inbox.clone() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{} · {}", ago(f.received_unix), human_size(f.size)));
+                        let enabled = self.srv.busy.is_none();
+                        if ui.add_enabled(enabled, egui::Button::new("Receive")).clicked() {
+                            receive = Some(f.clone());
+                        }
+                        if ui.add_enabled(enabled, egui::Button::new("Delete")).clicked() {
+                            delete = Some(f.fid.clone());
+                        }
+                    });
+                }
+                if let Some(f) = receive {
+                    self.start_receive(&ctx, f);
+                }
+                if let Some(fid) = delete {
+                    let dir = self.device_dir.clone();
+                    self.spawn_task(&ctx, "Deleting…", move |_, _| {
+                        TaskResult::Deleted(
+                            Inbox::open(&dir)
+                                .and_then(|mut i| i.delete(&fid))
+                                .map_err(|e| format!("{e:#}")),
+                        )
+                    });
+                }
+
+                // ── Kiadott feltöltő-kulcsok ──
+                ui.add_space(6.0);
+                egui::CollapsingHeader::new(format!("Invites I issued ({})", self.srv.issued.len()))
+                    .show(ui, |ui| {
+                        ui.label(
+                            "Each invite carries its own upload key. If someone misuses it or an \
+                             invite leaked, revoke that key: nobody else is affected.",
+                        );
+                        let mut revoke: Option<String> = None;
+                        for t in self.srv.issued.clone() {
+                            let usage = self
+                                .srv
+                                .tokens
+                                .iter()
+                                .find(|u| u.token_hash_b64 == t.token_hash_b64)
+                                .map(|u| format!("today: {} file(s), {}", u.files_today, human_size(u.bytes_today)))
+                                .unwrap_or_else(|| "usage unknown (check the mailbox)".to_string());
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{} — {} — {}", t.label, ago(t.created_unix), usage));
+                                let enabled = self.srv.busy.is_none();
+                                if ui.add_enabled(enabled, egui::Button::new("Revoke")).clicked() {
+                                    revoke = Some(t.token_hash_b64.clone());
+                                }
+                            });
+                        }
+                        if let Some(h) = revoke {
+                            let dir = self.device_dir.clone();
+                            self.spawn_task(&ctx, "Revoking…", move |_, _| {
+                                TaskResult::Revoked(
+                                    revoke_issued_token(&dir, &h).map_err(|e| format!("{e:#}")),
+                                )
+                            });
+                        }
+                    });
+
+                // ── Lecsatlakozás ──
+                ui.add_space(6.0);
+                if self.srv.confirm_disconnect {
+                    ui.colored_label(
+                        WARN,
+                        "Disconnect? The mailbox key on this device is deleted: files still waiting \
+                         on the server and every invite you gave out stop working.",
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("Yes, disconnect").clicked() {
+                            match forget_server_profile(&self.device_dir) {
+                                Ok(()) => {
+                                    self.srv.inbox.clear();
+                                    self.srv.tokens.clear();
+                                    self.srv.confirm_disconnect = false;
+                                    self.status = "Disconnected from the server.".to_string();
+                                    self.refresh_server_state();
+                                }
+                                Err(e) => self.status = format!("Disconnect error: {e:#}"),
+                            }
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.srv.confirm_disconnect = false;
+                        }
+                    });
+                } else if ui.small_button("Disconnect from this server…").clicked() {
+                    self.srv.confirm_disconnect = true;
+                }
+            }
+        }
+
+    }
+
+    /// Folyamatjelző a háttérfeladathoz.
+    pub(crate) fn busy_ui(&mut self, ui: &mut egui::Ui) {
+        if let Some(label) = self.srv.busy.clone() {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(label);
+                let (a, b) = self.srv.progress;
+                if b > 0 {
+                    ui.add(
+                        egui::ProgressBar::new((a as f32 / b as f32).clamp(0.0, 1.0))
+                            .desired_width(180.0)
+                            .text(format!("{} / {}", human_size(a), human_size(b))),
+                    );
+                }
+                if ui.button("Cancel").clicked() {
+                    self.srv.cancel.store(true, Ordering::SeqCst);
+                }
+            });
+        }
+
+    }
+}
+
+fn summarize_send(rep: &SendReport) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for d in &rep.deliveries {
+        match &d.result {
+            Ok(_) if d.forward_secret => {
+                parts.push(format!("delivered to {} (forward secret)", d.contact_label))
+            }
+            Ok(_) => parts.push(format!(
+                "delivered to {} (long-term key: no forward secrecy)",
+                d.contact_label
+            )),
+            Err(e) => parts.push(format!("FAILED for {}: {}", d.contact_label, e)),
+        }
+    }
+    if !rep.without_mailbox.is_empty() {
+        parts.push(format!(
+            "no mailbox for {} (send them the .2brecip file another way{})",
+            rep.without_mailbox.join(", "),
+            if rep.skipped_no_prekey.is_empty() {
+                ""
+            } else {
+                ", or set forward secrecy to Preferred/Off"
+            }
+        ));
+    }
+    if let Some(p) = &rep.local_copy {
+        parts.push(format!("encrypted copy kept at {}", p.display()));
+    }
+    if rep.original_deleted {
+        parts.push("original securely deleted".to_string());
+    }
+    parts.join(" | ")
+}
+
+/// Egy beérkezett fájl letöltése, visszafejtése és (kérésre) törlése a szerverről.
+fn receive_one(
+    device_dir: &Path,
+    save_dir: &Path,
+    password: &[u8],
+    info: &FileInfo,
+    delete_after: bool,
+    progress: &mut dyn FnMut(u64, u64),
+    cancel: &AtomicBool,
+) -> Result<Received> {
+    fs::create_dir_all(save_dir)?;
+    let mut inbox = Inbox::open(device_dir)?;
+    // A fid a szerverről jön: soha nem szeletelünk benne ellenőrzés nélkül.
+    let short = info.fid.get(..8).filter(|s| is_hex_id(&info.fid) && !s.is_empty()).ok_or_else(|| anyhow!("Invalid file description from the server"))?;
+    let mut dest = save_dir.join(format!("received-{short}.2brecip"));
+    let mut i = 1;
+    while dest.exists() {
+        dest = save_dir.join(format!("received-{short}_{i}.2brecip"));
+        i += 1;
+    }
+    inbox.download(info, &dest, progress, cancel)?;
+    match decrypt_v6(&dest, device_dir, password, SenderPolicy::ContactsOnly) {
+        Ok(out) => {
+            let _ = fs::remove_file(&dest);
+            let server_note = if delete_after {
+                match inbox.delete(&info.fid) {
+                    Ok(()) => None,
+                    Err(e) => Some(format!("could not delete it from the server: {e:#}")),
+                }
+            } else {
+                None
+            };
+            let mut summary = sender_summary(&out.sender);
+            if out.forward_secret {
+                if out.key_erased {
+                    summary.push_str(
+                        " | Forward secret: the single-use key was erased, so this file can NOT be opened again — keep the decrypted copy",
+                    );
+                } else {
+                    summary.push_str(
+                        " | WARNING: forward-secret file, but erasing its single-use key failed — keep the decrypted copy and restart the app",
+                    );
+                }
+            }
+            Ok(Received::Decrypted {
+                summary,
+                path: out.path,
+                server_note,
+            })
+        }
+        Err(e) => match e.downcast_ref::<UnknownSenderError>() {
+            Some(u) => Ok(Received::UnknownSender {
+                file: dest,
+                err: u.clone(),
+            }),
+            None => {
+                let _ = fs::remove_file(&dest);
+                Err(e)
+            }
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::phase0_tests::{keystore_available, KEYSTORE_LOCK};
+
+    fn frame(app: &mut App) {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.server_ui(ui));
+        });
+    }
+
+    fn wait_idle(app: &mut App, ctx: &egui::Context) {
+        for _ in 0..1500 {
+            app.poll_server_task(ctx);
+            if app.srv.busy.is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("task did not finish");
+    }
+
+    fn fake_profile() -> ServerProfile {
+        ServerProfile {
+            version: 1,
+            addr: "127.0.0.1:7443".into(),
+            pins: vec!["00".repeat(32)],
+            mailbox_id: "ab".repeat(16),
+            protection_mode: String::new(),
+            mak_protected_b64: String::new(),
+            enrolled_unix: 0,
+        }
+    }
+
+    #[test]
+    fn server_ui_renders_in_every_state() {
+        let _g = KEYSTORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !keystore_available() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let mut app = App::default();
+        app.device_dir = root.path().join("dev");
+        app.refresh_server_state();
+        frame(&mut app); // nincs kapcsolat
+
+        app.srv.profile = Some(fake_profile());
+        app.srv.inbox = vec![FileInfo {
+            fid: "cd".repeat(16),
+            size: 5 << 20,
+            parts: 2,
+            received_unix: 1,
+        }];
+        app.srv.issued = vec![IssuedToken {
+            token_hash_b64: "AAAA".into(),
+            label: "Bob".into(),
+            created_unix: 1,
+        }];
+        app.srv.tokens = vec![TokenInfo {
+            token_hash_b64: "AAAA".into(),
+            files_today: 1,
+            bytes_today: 10,
+        }];
+        frame(&mut app); // csatlakozva
+
+        app.srv.confirm_disconnect = true;
+        app.srv.busy = Some("Sending…".into());
+        app.srv.progress = (10, 100);
+        frame(&mut app);
+        app.srv.profile_error = Some("broken".into());
+        frame(&mut app);
+    }
+
+    #[test]
+    fn background_task_plumbing() {
+        let ctx = egui::Context::default();
+        let mut app = App::default();
+        // eredmény + folyamatjelzés
+        app.spawn_task(&ctx, "t", |prog, _| {
+            prog(1, 2);
+            TaskResult::Revoked(Err("nope".into()))
+        });
+        assert!(app.srv.busy.is_some());
+        // egyszerre csak egy feladat: a második kérés eldobódik
+        app.spawn_task(&ctx, "second", |_, _| TaskResult::Deleted(Ok(())));
+        assert_eq!(app.srv.busy.as_deref(), Some("t"));
+        wait_idle(&mut app, &ctx);
+        assert!(app.status.contains("Revoke error: nope"), "{}", app.status);
+
+        // összeomló háttérszál nem ragadhatja be a felületet
+        app.spawn_task(&ctx, "boom", |_, _| panic!("worker panic"));
+        wait_idle(&mut app, &ctx);
+        assert!(app.status.contains("stopped unexpectedly"), "{}", app.status);
+        assert!(app.srv.busy.is_none());
+    }
+
+    #[test]
+    fn helpers_format_sanely() {
+        assert_eq!(human_size(0), "0 B");
+        assert_eq!(human_size(1536), "1.5 KiB");
+        assert_eq!(human_size(5 << 20), "5.0 MiB");
+        assert_eq!(ago(0).contains("days ago"), true);
+    }
+}
