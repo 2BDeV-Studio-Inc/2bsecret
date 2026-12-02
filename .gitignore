@@ -24,3 +24,6 @@ Desktop.ini
 # Wix / installer output (optional)
 wix/*.msi
 wix/*.wixpdb
+
+release.key
+release-out/
