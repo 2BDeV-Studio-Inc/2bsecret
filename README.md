@@ -6,7 +6,15 @@ A 2BSecret egy offline, címzetthez kötött (zero-trust) fájltitkosító: az e
 
 > **Állapot:** 0.8.x (a legutóbbi kiadott forrás: 0.8.1). A program belső átvilágításon és fuzzoláson átesett (lásd a [SECURITY.md](SECURITY.md) fájlt), de **külső, független biztonsági audit és formális protokollmodell még nincs.** Ne használd olyan helyzetben, ahol egy esetleges hiba életveszélyt vagy jogi következményt jelentene, amíg ez nem történt meg.
 
-**Letöltés:** a kész telepítők a GitHub *Releases* oldalon találhatók (Windows és Linux; ahol egy platformra nincs kész csomag, a program forrásból lefordítható, lásd a Fordítás szakaszt). Új verziót a program is tud keresni, kizárólag kérésre (lásd az [Önfrissítés](#-önfrissítés) szakaszt).
+**Letöltés:**
+
+| Forrás | Mi található itt |
+| :--- | :--- |
+| **Saját CDN** (https://cdn.2bdevon.top/2bsecret/) | Az aktuális Linux kiadás: `twobsecret_<verzió>-1_amd64.deb` és az önálló `twobsecret` bináris, valamint az aláírt `latest.json`, amelyet az önfrissítés használ |
+| **GitHub *Releases*** | A telepítők és a kiadási fájlok (Windows, Linux) |
+| **Forráskód** | `cargo build --release --locked`, lásd a Fordítás szakaszt |
+
+A CDN-ről letöltött fájl SHA-256 értékét érdemes ellenőrizni, a hash a `latest.json`-ben és a kiadási jegyzetekben szerepel. Debian/Ubuntu alatt: `sudo apt install ./twobsecret_<verzió>-1_amd64.deb`. A program új verziót is tud keresni, kizárólag kérésre (lásd az [Önfrissítés](#-önfrissítés) szakaszt).
 
 ## 🔐 Röviden: hogyan működik
 
@@ -373,7 +381,15 @@ Licenc: MIT (lásd a [LICENSE](LICENSE) fájlt), © 2026 2BDeV Studio Inc.
 
 > **Status:** 0.8.x (latest released source: 0.8.1). The program has been through an internal review and fuzzing (see [SECURITY.md](SECURITY.md)), but there is **no external, independent security audit and no formal protocol model yet.** Do not rely on it where a failure could endanger lives or carry legal consequences until that has happened.
 
-**Download:** ready-made installers are on the GitHub *Releases* page (Windows and Linux; where no package exists for a platform, build from source, see *Building*). The app can also look for a new version, strictly on request (see *Self-update*).
+**Download:**
+
+| Source | What is there |
+| :--- | :--- |
+| **Own CDN** (https://cdn.2bdevon.top/2bsecret/) | The current Linux release: `twobsecret_<version>-1_amd64.deb` and the standalone `twobsecret` binary, plus the signed `latest.json` used by self-update |
+| **GitHub *Releases*** | Installers and release files (Windows, Linux) |
+| **Source code** | `cargo build --release --locked`, see *Building* |
+
+Check the SHA-256 of a file downloaded from the CDN; the hash is in `latest.json` and in the release notes. On Debian/Ubuntu: `sudo apt install ./twobsecret_<version>-1_amd64.deb`. The app can also look for a new version, strictly on request (see *Self-update*).
 
 ## 🔐 In short: how it works
 
