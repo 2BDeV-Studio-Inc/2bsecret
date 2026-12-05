@@ -26,7 +26,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 secrecy = "0.8"
-x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+x25519-dalek = { version = "3.0", features = ["static_secrets"] }
 zeroize = { version = "1.7", features = ["derive"] }
 ed25519-dalek = { version = "2", features = ["zeroize", "rand_core"] }
 ml-dsa = { version = "0.1.1", features = ["zeroize", "rand_core"] }
