@@ -10,7 +10,7 @@ winres = "0.1"
 
 [dependencies]
 eframe = "0.27"
-egui = "0.27"
+egui = "0.37"
 aes-gcm-siv = "0.11"
 argon2 = "0.5"
 ml-kem = { version = "0.3", features = ["getrandom", "zeroize"] }
