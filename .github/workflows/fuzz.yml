@@ -19,7 +19,7 @@ jobs:
       matrix:
         target: [v6_header, proto_json, invite_file]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: System packages
         run: |
           sudo apt-get update
