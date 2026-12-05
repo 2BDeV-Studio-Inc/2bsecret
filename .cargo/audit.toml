@@ -1,0 +1,3 @@
+# cargo-audit: ugyanazok az indokolt kivételek, mint a deny.toml-ban.
+[advisories]
+ignore = ["RUSTSEC-2026-0257", "RUSTSEC-2026-0620"]

@@ -1,1 +1,33 @@
-Új felület és önfrissítés
+# Új funkciók: használat (HU / EN)
+
+## Parancssor / Command line
+```
+twobsecret init                                     # egyszer: eszközkulcs-pár létrehozása
+twobsecret invite --name Alice --out alice.2binvite
+twobsecret import-invite bob.2binvite
+twobsecret contacts
+twobsecret encrypt dokumentumok/ --to Bob           # fájl VAGY mappa
+twobsecret decrypt dokumentumok.tar.2brecip --extract
+twobsecret inspect fájl.2brecip
+```
+- A mesterjelszó sosem argumentum: `--password-file`, `TWOBSECRET_PASSWORD_FILE` vagy interaktív bekérés.
+- `--only-verified`: csak biztonsági számmal megerősített címzettnek titkosít.
+- Mappa: előbb tar-archívum készül (szimbolikus linkek kimaradnak), azt titkosítja; a köztes fájl törlődik, a mappát a program nem törli. A kicsomagolás elutasítja a `..`-os útvonalakat és a linkeket.
+- Kilépési kód: 0 siker, 1 hiba, 2 hibás használat. Windowson a GUI-exe konzolkimenete korlátozott lehet.
+
+## Jobb klikk, fájlhozzárendelés / Context menu & file association
+- Linux: `packaging/linux/install-integration.sh` (root nélkül), vagy a `.deb` `assets` listája (lásd `packaging/linux/README.md`).
+- Windows: `packaging/windows/install-context-menu.ps1 -Exe <út>` (admin jog nélkül, csak az aktuális felhasználónak); `-Remove` eltávolít.
+- A program a kapott fájllal/mappával a Files fülön indul.
+
+## Haladás és megszakítás / Progress and cancel
+A titkosítás és a visszafejtés háttérben fut, az ablak alján haladássáv és Cancel gomb van. Megszakításkor nem marad félkész kimenet, és az eredeti fájl érintetlen.
+
+## Névjegylista pecsét / Contacts seal
+A `contacts.json`-t a program OS-védett pecséttel (`contacts.seal`) védi. Ha kívülről módosítják, a lista nem tölthető be, és a titkosítás is leáll, amíg a Contacts fülön ki nem választod az "I checked the list — accept it" gombot (az elfogadás előtt látod a lista tartalmát). Régi verzióról frissítéskor ez egyszer jelenik meg.
+
+## Visszavonás / Revocation
+Contacts fül → "Revocation": előre készíts saját `.2brevoke` tanúsítványt és őrizd offline. Ha egy ismerősöd elveszíti az eszközét, az ő tanúsítványát importálva a program nem titkosít többé arra a kulcsra, és ha tőle jön fájl, figyelmeztet. A visszavonási lista is pecsétes.
+
+## Miért nincs QR a meghívóhoz / Why no QR for invites
+Egy meghívó (ML-KEM-768 + ML-DSA-65 nyilvános kulcsok és aláírások) kb. 6–9 KB, a QR-kód legfeljebb ~2,9 KB-ot bír, tehát nem fér bele. A biztonsági szám ellenőrzése a Contacts fülön számokkal marad; QR-hoz külön kameraolvasó kellene hozzá, ami nincs a programban.

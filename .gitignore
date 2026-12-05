@@ -1,29 +1,57 @@
-# Rust build artifacts
+# ── Rust build ────────────────────────────────────────────────
 /target/
-Cargo.lock
+**/*.rs.bk
+*.pdb
+# A Cargo.lock SZÁNDÉKOSAN nincs itt: a program bináris, a kiadás `--locked`-del épül,
+# és a cargo audit/CodeQL is ezt vizsgálja. Commitold.
 
-# IDE / Editor files
-.vs/
-.vscode/
+# ── Kiadás / aláírás (SOHA ne kerüljön ki) ────────────────────
+release.key
+*.key
+release-out/
+latest.json.tmp
 
-# Windows specific
+# ── Eszközkulcsok és személyes adatok, ha a repó mappájában futtatod a programot ──
+identity.json
+contacts.json
+contacts.seal
+revocations.json
+revocations.seal
+prekeys*.json
+server-data/
+*.2brecip
+*.2binvite
+*.2brevoke
+!tests/fixtures/**
+
+# ── Csomagok és telepítők (a CDN-re/GitHub Releases-be mennek, nem a repóba) ──
+*.deb
 *.exe
 *.msi
-*.dll
-*.pdb
-*.ilk
+*.AppImage
+/dist-pkg/
+!/packaging/**/*.exe
 
-# Temporary files
-*.tmp
-*.log
+# ── Weboldal (React/Vite) ─────────────────────────────────────
+node_modules/
+site/dist/
+site/.vite/
+*.tsbuildinfo
 
-# System files
+# ── Szerkesztők, rendszerfájlok, ideiglenes ───────────────────
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
 Thumbs.db
-Desktop.ini
+*.bak
+*.orig
+*.log
+.env
+.env.*
 
-# Wix / installer output (optional)
-wix/*.msi
-wix/*.wixpdb
-
-release.key
-release-out/
+# ── Fuzz ──────────────────────────────────────────────────────
+fuzz/target/
+fuzz/artifacts/
+fuzz/corpus/

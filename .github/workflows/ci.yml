@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-linux:
+    name: Test (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libdbus-1-dev libxkbcommon-dev libgtk-3-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            gnome-keyring dbus-x11
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked --all-targets
+      - name: Test (with a real Secret Service keyring)
+        # A tesztek a rendszer kulcstárát használják (privát kulcs védelme), ezért
+        # egy ideiglenes D-Bus munkamenetben, feloldott gnome-keyringgel futnak.
+        run: |
+          cat > "$RUNNER_TEMP/run-tests.sh" <<'SH'
+          set -euo pipefail
+          echo "" | gnome-keyring-daemon --unlock >/dev/null
+          eval "$(echo '' | gnome-keyring-daemon --start --components=secrets)"
+          cargo test --release --locked
+          SH
+          dbus-run-session -- bash "$RUNNER_TEMP/run-tests.sh"
+
+  test-windows:
+    name: Test (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked --all-targets
+      - name: Test
+        run: cargo test --release --locked
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@v4
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libdbus-1-dev libxkbcommon-dev libgtk-3-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # Egyelőre csak a valódi hibagyanús (correctness/suspicious) találatok buktatják
+      # a buildet; a stílusjellegű figyelmeztetések látszanak, de nem blokkolnak.
+      # Ha ezeket kitakarítottad, cseréld `-D warnings`-ra.
+      - run: cargo clippy --locked --all-targets -- -D clippy::correctness -D clippy::suspicious

@@ -1,0 +1,34 @@
+name: Security audit
+
+on:
+  push:
+    branches: [main]
+    paths: ["Cargo.toml", "Cargo.lock", "deny.toml", ".cargo/audit.toml"]
+  pull_request:
+    paths: ["Cargo.toml", "Cargo.lock", "deny.toml", ".cargo/audit.toml"]
+  schedule:
+    - cron: "17 5 * * 1"   # hetente, hétfőn: új RustSec-bejegyzések miatt a változatlan kód is elbukhat
+
+permissions:
+  contents: read
+
+jobs:
+  deny:
+    name: cargo-deny (advisories, licenses, sources)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          arguments: --locked
+
+  audit:
+    name: cargo-audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - run: cargo audit

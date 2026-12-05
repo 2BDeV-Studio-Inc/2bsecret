@@ -52,6 +52,8 @@ const INVITE_VERSION: u32 = 1;
 const INVITE_VERSION_MAILBOX: u32 = 2;
 const INVITE_MAX_BYTES: u64 = 64 * 1024;
 const CONTACTS_FILE: &str = "contacts.json";
+const CONTACTS_SEAL_FILE: &str = "contacts.seal";
+const CONTACTS_SEAL_DOMAIN: &[u8] = b"2BSecret contacts seal v1\0";
 const CONTACTS_VERSION: u32 = 1;
 const CONTACTS_MAX_BYTES: u64 = 8 * 1024 * 1024;
 const CONTACTS_MAX_COUNT: usize = 1000;
@@ -726,21 +728,158 @@ fn contacts_path(device_dir: &Path) -> PathBuf {
     device_dir.join(CONTACTS_FILE)
 }
 
+/// A névjegylista pecsétjének állapota.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContactsSeal {
+    /// Nincs contacts.json (még nincs névjegy).
+    NoContacts,
+    /// A fájl tartalma egyezik az OS-védett pecséttel.
+    Valid,
+    /// Van névjegylista, de nincs pecsét (régi verzióról frissítés, vagy a pecsétet törölték).
+    Missing,
+    /// A pecsét nem egyezik: a fájlt a program kívül módosították vagy megsérült.
+    Mismatch,
+    /// A pecsét nem ellenőrizhető (pl. zárolt kulcstár).
+    Unverifiable,
+}
+
+/// Hiba, ha a névjegylista pecsétje nem rendben van. `anyhow`-ból
+/// `downcast_ref::<ContactsSealError>()`-rel felismerhető.
+#[derive(Debug)]
+pub struct ContactsSealError(pub ContactsSeal);
+
+impl std::fmt::Display for ContactsSealError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            ContactsSeal::Missing => write!(
+                f,
+                "contacts.json has no integrity seal (first start after an update, or the seal \
+                 was removed). Check the list, then accept it on the Contacts tab"
+            ),
+            ContactsSeal::Mismatch => write!(
+                f,
+                "contacts.json was changed outside 2BSecret (or is damaged). If you did not \
+                 edit it yourself, treat this device as suspicious"
+            ),
+            ContactsSeal::Unverifiable => write!(
+                f,
+                "the contacts integrity seal could not be checked (is the system keyring unlocked?)"
+            ),
+            _ => write!(f, "contacts seal ok"),
+        }
+    }
+}
+
+impl std::error::Error for ContactsSealError {}
+
+fn contacts_seal_path(device_dir: &Path) -> PathBuf {
+    device_dir.join(CONTACTS_SEAL_FILE)
+}
+
+fn seal_digest(domain: &[u8], bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(domain);
+    h.update(bytes);
+    h.finalize().into()
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SealFile {
+    version: u32,
+    mode: String,
+    blob_b64: String,
+}
+
+fn write_contacts_seal(device_dir: &Path, contacts_bytes: &[u8]) -> Result<()> {
+    write_seal(&contacts_seal_path(device_dir), CONTACTS_SEAL_DOMAIN, contacts_bytes)
+}
+
+fn check_contacts_seal(device_dir: &Path, contacts_bytes: &[u8]) -> ContactsSeal {
+    check_seal(&contacts_seal_path(device_dir), CONTACTS_SEAL_DOMAIN, contacts_bytes)
+}
+
+fn write_seal(seal_path: &Path, domain: &[u8], data: &[u8]) -> Result<()> {
+    let digest = seal_digest(domain, data);
+    let blob = protect_private_key(&digest)?;
+    let seal = SealFile {
+        version: 1,
+        mode: default_protection_mode(),
+        blob_b64: B64.encode(blob),
+    };
+    write_file_atomic(seal_path, &serde_json::to_vec(&seal)?)
+}
+
+fn check_seal(seal_path: &Path, domain: &[u8], contacts_bytes: &[u8]) -> ContactsSeal {
+    let raw = match fs::read(seal_path) {
+        Ok(r) if r.len() <= 4096 => r,
+        Ok(_) => return ContactsSeal::Mismatch,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ContactsSeal::Missing,
+        Err(_) => return ContactsSeal::Unverifiable,
+    };
+    let Ok(seal) = serde_json::from_slice::<SealFile>(&raw) else {
+        return ContactsSeal::Mismatch;
+    };
+    if seal.version != 1 {
+        return ContactsSeal::Mismatch;
+    }
+    let stored = match unprotect_blob(&seal.mode, &seal.blob_b64) {
+        Ok(v) => v,
+        Err(_) => return ContactsSeal::Unverifiable,
+    };
+    let expected = seal_digest(domain, contacts_bytes);
+    // Állandó idejű összehasonlítás.
+    let ok = stored.len() == expected.len()
+        && stored.iter().zip(expected.iter()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0;
+    if ok {
+        ContactsSeal::Valid
+    } else {
+        ContactsSeal::Mismatch
+    }
+}
+
+/// A pecsét állapota a lemezen lévő névjegylistához.
+pub fn contacts_seal_status(device_dir: &Path) -> ContactsSeal {
+    match fs::read(contacts_path(device_dir)) {
+        Ok(bytes) if bytes.len() as u64 <= CONTACTS_MAX_BYTES => check_contacts_seal(device_dir, &bytes),
+        Ok(_) => ContactsSeal::Mismatch,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ContactsSeal::NoContacts,
+        Err(_) => ContactsSeal::Unverifiable,
+    }
+}
+
 /// Betölti a névjegyeket. Hiányzó fájl = üres lista. Bármilyen sérülés (nem
-/// egyező ujjlenyomat, ismétlődés, érvénytelen kulcs) HIBA, nem csendes kihagyás:
-/// egy módosított névjegylista nem juthat észrevétlenül titkosításhoz.
+/// egyező ujjlenyomat, ismétlődés, érvénytelen kulcs, hiányzó vagy nem egyező
+/// pecsét) HIBA, nem csendes kihagyás: egy módosított névjegylista nem juthat
+/// észrevétlenül titkosításhoz.
 pub fn load_contacts(device_dir: &Path) -> Result<Vec<Contact>> {
+    let Some(bytes) = read_contacts_bytes(device_dir)? else {
+        return Ok(Vec::new());
+    };
+    match check_contacts_seal(device_dir, &bytes) {
+        ContactsSeal::Valid => {}
+        other => return Err(ContactsSealError(other).into()),
+    }
+    parse_contacts(&bytes)
+}
+
+fn read_contacts_bytes(device_dir: &Path) -> Result<Option<Vec<u8>>> {
     let path = contacts_path(device_dir);
     let size = match fs::metadata(&path) {
         Ok(m) => m.len(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
     if size > CONTACTS_MAX_BYTES {
         return Err(anyhow!("contacts.json is unreasonably large"));
     }
-    let file: ContactsFile = serde_json::from_slice(&fs::read(&path)?)
-        .map_err(|_| anyhow!("contacts.json is not valid"))?;
+    Ok(Some(fs::read(&path)?))
+}
+
+fn parse_contacts(bytes: &[u8]) -> Result<Vec<Contact>> {
+    let file: ContactsFile =
+        serde_json::from_slice(bytes).map_err(|_| anyhow!("contacts.json is not valid"))?;
     if file.version != CONTACTS_VERSION {
         return Err(anyhow!("Unsupported contacts.json version {}", file.version));
     }
@@ -769,13 +908,281 @@ pub fn load_contacts(device_dir: &Path) -> Result<Vec<Contact>> {
     Ok(file.contacts)
 }
 
+/// A névjegylista pecsét nélküli, csak megtekintésre szánt beolvasása: az
+/// elfogadás előtt a felhasználó láthassa, mit fogad el. SOHA nem használható
+/// titkosításhoz.
+pub fn preview_contacts_unsealed(device_dir: &Path) -> Result<Vec<Contact>> {
+    match read_contacts_bytes(device_dir)? {
+        Some(b) => parse_contacts(&b),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// A felhasználó kifejezett döntése: a lemezen lévő névjegylistát elfogadja
+/// megbízhatónak (régi verzióról frissítés, vagy a lista szándékos kézi
+/// szerkesztése után). A lista először teljes ellenőrzésen megy át; érvényes
+/// pecsét esetén nem csinál semmit. Visszaadja a névjegyek számát.
+pub fn accept_contacts_as_trusted(device_dir: &Path) -> Result<usize> {
+    let Some(bytes) = read_contacts_bytes(device_dir)? else {
+        return Ok(0);
+    };
+    let contacts = parse_contacts(&bytes)?;
+    write_contacts_seal(device_dir, &bytes)?;
+    Ok(contacts.len())
+}
+
 fn save_contacts(device_dir: &Path, contacts: &[Contact]) -> Result<()> {
     fs::create_dir_all(device_dir)?;
     let file = ContactsFile {
         version: CONTACTS_VERSION,
         contacts: contacts.to_vec(),
     };
-    write_file_atomic(&contacts_path(device_dir), &serde_json::to_vec_pretty(&file)?)
+    let bytes = serde_json::to_vec_pretty(&file)?;
+    write_file_atomic(&contacts_path(device_dir), &bytes)?;
+    write_contacts_seal(device_dir, &bytes)
+}
+
+// ───────────────────────── Visszavonási tanúsítvány ─────────────────────────
+
+const REVOKE_FORMAT: &str = "2bsecret-revocation";
+const REVOKE_VERSION: u32 = 1;
+const REVOKE_MAX_BYTES: u64 = 64 * 1024;
+const REVOKE_FILE: &str = "revocations.json";
+const REVOKE_SEAL_FILE: &str = "revocations.seal";
+const REVOKE_SEAL_DOMAIN: &[u8] = b"2BSecret revocations seal v1\0";
+const REVOKE_MAX_COUNT: usize = 1000;
+const REVOKE_REASON_MAX_CHARS: usize = 200;
+
+/// Egy identitás saját kulcsával aláírt visszavonása („ezt a kulcsot ne használd
+/// többé"). Önhitelesítő: a bundle-ből ellenőrizhető, ezért bárki továbbíthatja.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+struct Revocation {
+    format: String,
+    version: u32,
+    bundle: PublicBundle,
+    reason: String,
+    created_unix: u64,
+    sig_ed25519_b64: String,
+    sig_ml_dsa_b64: String,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RevocationsFile {
+    version: u32,
+    entries: Vec<Revocation>,
+}
+
+/// Egy ellenőrzött visszavonás tartalma.
+#[derive(Clone, Debug)]
+pub struct VerifiedRevocation {
+    pub fingerprint: String,
+    pub reason: String,
+    pub created_unix: u64,
+}
+
+fn revocation_message(bundle: &PublicBundle, reason: &str, created_unix: u64) -> Result<Vec<u8>> {
+    let k = bundle.decode()?;
+    let mut msg = Vec::new();
+    msg.extend_from_slice(b"2BSecret revocation v1\0");
+    for part in [k.x25519.as_slice(), k.ml_kem.as_slice(), k.ed25519.as_slice(), k.ml_dsa.as_slice()] {
+        push_lp(&mut msg, part);
+    }
+    push_lp(&mut msg, reason.as_bytes());
+    msg.extend_from_slice(&created_unix.to_be_bytes());
+    Ok(msg)
+}
+
+fn verify_revocation(r: &Revocation) -> Result<VerifiedRevocation> {
+    if r.format != REVOKE_FORMAT || r.version != REVOKE_VERSION {
+        return Err(anyhow!("Unsupported revocation format or version"));
+    }
+    if r.reason != clean_label_max(&r.reason, REVOKE_REASON_MAX_CHARS) {
+        return Err(anyhow!("The revocation contains an invalid reason text"));
+    }
+    let msg = revocation_message(&r.bundle, &r.reason, r.created_unix)?;
+    let keys = r.bundle.decode()?;
+    let ed = B64
+        .decode(&r.sig_ed25519_b64)
+        .map_err(|_| anyhow!("Invalid revocation signature encoding"))?;
+    let dsa = B64
+        .decode(&r.sig_ml_dsa_b64)
+        .map_err(|_| anyhow!("Invalid revocation signature encoding"))?;
+    verify_hybrid(&keys.ed25519, &keys.ml_dsa, &msg, &ed, &dsa)
+        .map_err(|_| anyhow!("The revocation signature is invalid — the file is damaged or forged"))?;
+    Ok(VerifiedRevocation {
+        fingerprint: r.bundle.fingerprint()?,
+        reason: r.reason.clone(),
+        created_unix: r.created_unix,
+    })
+}
+
+fn clean_label_max(raw: &str, max: usize) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Visszavonási tanúsítványt (`.2brevoke`) készít a SAJÁT identitásról. Érdemes
+/// előre elkészíteni és offline (pl. pendrive-on) őrizni: ha az eszközt elveszted
+/// vagy kompromittálódik, a partnereid ezzel értesíthetők, hogy ne bízzanak a
+/// kulcsban. A fájl nem titok, de bárki, aki megkapja, visszavonhatja az
+/// identitásodat a saját gépén — csak azoknak add, akik tőled fájlt küldenek.
+pub fn export_revocation(
+    device_dir: &Path,
+    password: &[u8],
+    reason: &str,
+    out_path: &Path,
+) -> Result<()> {
+    let reason = clean_label_max(reason, REVOKE_REASON_MAX_CHARS);
+    let (identity, secret) = ensure_signing_keys_inner(device_dir, password)?;
+    let own = load_own_keys(&identity, &secret)?;
+    let signer = own.signer.as_ref().ok_or_else(|| anyhow!("Missing signing keys"))?;
+    let bundle = own.bundle.clone().ok_or_else(|| anyhow!("Missing public bundle"))?;
+    let created_unix = unix_now();
+    let msg = revocation_message(&bundle, &reason, created_unix)?;
+    let (ed_sig, dsa_sig) = signer.sign(&msg)?;
+    let rev = Revocation {
+        format: REVOKE_FORMAT.to_string(),
+        version: REVOKE_VERSION,
+        bundle,
+        reason,
+        created_unix,
+        sig_ed25519_b64: B64.encode(&ed_sig),
+        sig_ml_dsa_b64: B64.encode(&dsa_sig),
+    };
+    write_file_atomic(out_path, &serde_json::to_vec_pretty(&rev)?)?;
+    let check = read_revocation(out_path).context("Self-check failed: the written revocation is invalid")?;
+    if check.fingerprint != own_identity_fingerprint(device_dir)? {
+        return Err(anyhow!("Self-check failed: the revocation does not match this identity"));
+    }
+    Ok(())
+}
+
+fn parse_revocation_file(path: &Path) -> Result<Revocation> {
+    let size = fs::metadata(path)
+        .with_context(|| format!("Cannot read revocation file: {}", path.display()))?
+        .len();
+    if size > REVOKE_MAX_BYTES {
+        return Err(anyhow!("The file is too large to be a 2BSecret revocation"));
+    }
+    serde_json::from_slice(&fs::read(path)?).map_err(|_| anyhow!("Not a valid 2BSecret revocation file"))
+}
+
+/// Beolvassa és ellenőrzi a tanúsítványt (még nem tárolja el).
+pub fn read_revocation(path: &Path) -> Result<VerifiedRevocation> {
+    verify_revocation(&parse_revocation_file(path)?)
+}
+
+fn revocations_path(device_dir: &Path) -> PathBuf {
+    device_dir.join(REVOKE_FILE)
+}
+
+fn revocations_seal_path(device_dir: &Path) -> PathBuf {
+    device_dir.join(REVOKE_SEAL_FILE)
+}
+
+fn parse_revocations(bytes: &[u8]) -> Result<Vec<Revocation>> {
+    let file: RevocationsFile =
+        serde_json::from_slice(bytes).map_err(|_| anyhow!("revocations.json is not valid"))?;
+    if file.version != 1 || file.entries.len() > REVOKE_MAX_COUNT {
+        return Err(anyhow!("revocations.json has an unsupported version or too many entries"));
+    }
+    for e in &file.entries {
+        verify_revocation(e)?;
+    }
+    Ok(file.entries)
+}
+
+fn read_revocations_bytes(device_dir: &Path) -> Result<Option<Vec<u8>>> {
+    let path = revocations_path(device_dir);
+    match fs::metadata(&path) {
+        Ok(m) if m.len() <= REVOKE_MAX_BYTES * 16 => Ok(Some(fs::read(&path)?)),
+        Ok(_) => Err(anyhow!("revocations.json is unreasonably large")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn load_revocations(device_dir: &Path) -> Result<Vec<Revocation>> {
+    let Some(bytes) = read_revocations_bytes(device_dir)? else {
+        return Ok(Vec::new());
+    };
+    match check_seal(&revocations_seal_path(device_dir), REVOKE_SEAL_DOMAIN, &bytes) {
+        ContactsSeal::Valid => {}
+        other => return Err(ContactsSealError(other).into()),
+    }
+    parse_revocations(&bytes)
+}
+
+/// A visszavont identitások ujjlenyomatai. Hiba (pl. nem egyező pecsét) esetén
+/// HIBÁT ad: a hívó nem titkosíthat „csendben" egy esetleg visszavont kulcsra.
+pub fn list_revocations(device_dir: &Path) -> Result<Vec<VerifiedRevocation>> {
+    load_revocations(device_dir)?.iter().map(verify_revocation).collect()
+}
+
+/// Igaz, ha az ujjlenyomat visszavont.
+pub fn is_revoked(device_dir: &Path, fingerprint: &str) -> Result<bool> {
+    Ok(list_revocations(device_dir)?.iter().any(|r| r.fingerprint == fingerprint))
+}
+
+/// Visszavonási tanúsítvány importálása: ellenőrzi, eltárolja (pecsételve).
+/// A második érték hamis, ha már korábban importálva volt. A saját identitás
+/// visszavonását is eltárolja (de a program ilyenkor a saját kulcs használatát
+/// a UI-n keresztül jelzi).
+pub fn import_revocation(device_dir: &Path, path: &Path) -> Result<(VerifiedRevocation, bool)> {
+    let rev = parse_revocation_file(path)?;
+    let verified = verify_revocation(&rev)?;
+    let mut entries = load_revocations(device_dir)?;
+    if entries.iter().any(|e| e.bundle.fingerprint().map(|f| f == verified.fingerprint).unwrap_or(false)) {
+        return Ok((verified, false));
+    }
+    if entries.len() >= REVOKE_MAX_COUNT {
+        return Err(anyhow!("Too many revocations"));
+    }
+    entries.push(rev);
+    fs::create_dir_all(device_dir)?;
+    let bytes = serde_json::to_vec_pretty(&RevocationsFile { version: 1, entries })?;
+    write_file_atomic(&revocations_path(device_dir), &bytes)?;
+    write_seal(&revocations_seal_path(device_dir), REVOKE_SEAL_DOMAIN, &bytes)?;
+    Ok((verified, true))
+}
+
+/// Mint [`accept_contacts_as_trusted`], a visszavonási listára: a lemezen lévő
+/// (önhitelesítő) bejegyzéseket újrapecsételi. Egy kitörölt bejegyzés nem
+/// hozható vissza — azt a tanúsítvány újraimportálásával lehet pótolni.
+pub fn accept_revocations_as_trusted(device_dir: &Path) -> Result<usize> {
+    let Some(bytes) = read_revocations_bytes(device_dir)? else {
+        return Ok(0);
+    };
+    let n = parse_revocations(&bytes)?.len();
+    write_seal(&revocations_seal_path(device_dir), REVOKE_SEAL_DOMAIN, &bytes)?;
+    Ok(n)
+}
+
+fn ensure_none_revoked<'a>(device_dir: &Path, bundles: impl Iterator<Item = &'a PublicBundle>) -> Result<()> {
+    let revoked = list_revocations(device_dir)?;
+    if revoked.is_empty() {
+        return Ok(());
+    }
+    for b in bundles {
+        let fp = b.fingerprint()?;
+        if let Some(r) = revoked.iter().find(|r| r.fingerprint == fp) {
+            return Err(anyhow!(
+                "A recipient's identity ({}…) has been revoked by its owner{} — not encrypting for it",
+                &fp[..8],
+                if r.reason.is_empty() { String::new() } else { format!(": {}", r.reason) }
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn find_contact<'a>(contacts: &'a [Contact], fingerprint: &str) -> Option<&'a Contact> {
@@ -808,6 +1215,9 @@ pub fn add_contact_with_mailbox(
         if own == fingerprint {
             return Err(anyhow!("This is your own identity, not a contact"));
         }
+    }
+    if is_revoked(device_dir, &fingerprint)? {
+        return Err(anyhow!("This identity has been revoked by its owner and cannot be added"));
     }
     let mut contacts = load_contacts(device_dir)?;
     if let Some(pos) = contacts.iter().position(|c| c.fingerprint == fingerprint) {
@@ -1336,6 +1746,14 @@ fn encrypt_core(
             return Err(anyhow!("Select at least one recipient"));
         }
     }
+    match &spec {
+        RecipientSpec::Contacts { recipients, .. } => {
+            ensure_none_revoked(device_dir, recipients.iter().map(|c| &c.bundle))?
+        }
+        RecipientSpec::Prekeys(targets) => {
+            ensure_none_revoked(device_dir, targets.iter().map(|t| &t.bundle))?
+        }
+    }
     let (identity, secret) = ensure_signing_keys_inner(device_dir, password)?;
     let own = load_own_keys(&identity, &secret)?;
     let signer = own.signer.as_ref().ok_or_else(|| anyhow!("Missing signing keys"))?;
@@ -1527,6 +1945,7 @@ fn encrypt_core(
             fout.write_all(part)?;
             chain.update(part);
         }
+        crate::progress::tick(index + 1, chunk_count)?;
     }
     // A forrásfájl nem nőhetett közben.
     let mut probe = [0u8; 1];
@@ -1742,6 +2161,7 @@ fn process_v6_body<R: Read, F: FnMut(u64, &[u8]) -> Result<()>>(
         sink(offset, plaintext.as_slice())?;
         plaintext.zeroize();
         ciphertext.zeroize();
+        crate::progress::tick(index + 1, chunk_count)?;
     }
 
     let mut trailer_magic = [0u8; 8];
@@ -2389,6 +2809,109 @@ mod phase1_tests {
         remove_contact(&me, &fp1).unwrap();
         assert_eq!(load_contacts(&me).unwrap().len(), 1);
         assert!(remove_contact(&me, &fp1).is_err());
+    }
+
+    #[test]
+    fn contacts_seal_detects_tampering_and_needs_explicit_accept() {
+        let _g = KEYSTORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !keystore_available() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let me = new_identity(root.path(), "me");
+        let b = fake_bundle();
+        add_contact(&me, b, "Ann").unwrap();
+        assert_eq!(contacts_seal_status(&me), ContactsSeal::Valid);
+        assert_eq!(load_contacts(&me).unwrap().len(), 1);
+
+        // Szándékos, érvényes módosítás kívülről (pl. címke átírása): a pecsét nem egyezik.
+        let path = me.join(CONTACTS_FILE);
+        let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        v["contacts"][0]["label"] = "Mallory".into();
+        fs::write(&path, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+        let err = load_contacts(&me).unwrap_err();
+        assert_eq!(err.downcast_ref::<ContactsSealError>().unwrap().0, ContactsSeal::Mismatch);
+        // Titkosításhoz használt útvonalak (add_contact) sem működnek tovább csendben.
+        assert!(add_contact(&me, fake_bundle(), "Eve").is_err());
+        // Az előnézet látja, mit fogadnánk el.
+        assert_eq!(preview_contacts_unsealed(&me).unwrap()[0].label, "Mallory");
+        // Elfogadás után újra megy.
+        assert_eq!(accept_contacts_as_trusted(&me).unwrap(), 1);
+        assert_eq!(load_contacts(&me).unwrap()[0].label, "Mallory");
+
+        // Pecsét törlése (visszalépés-támadás) = Missing, nem csendes elfogadás.
+        fs::remove_file(me.join(CONTACTS_SEAL_FILE)).unwrap();
+        let err = load_contacts(&me).unwrap_err();
+        assert_eq!(err.downcast_ref::<ContactsSealError>().unwrap().0, ContactsSeal::Missing);
+        accept_contacts_as_trusted(&me).unwrap();
+        assert!(load_contacts(&me).is_ok());
+
+        // Sérült pecsét = Mismatch.
+        fs::write(me.join(CONTACTS_SEAL_FILE), b"{}").unwrap();
+        assert_eq!(contacts_seal_status(&me), ContactsSeal::Mismatch);
+        // Érvénytelen lista nem fogadható el.
+        fs::write(&path, b"not json").unwrap();
+        assert!(accept_contacts_as_trusted(&me).is_err());
+    }
+
+    #[test]
+    fn revocation_roundtrip_blocks_sending_and_resists_tampering() {
+        let _g = KEYSTORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !keystore_available() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let alice = new_identity(root.path(), "alice");
+        let bob = new_identity(root.path(), "bob");
+        befriend(&alice, &bob);
+        let bob_fp = own_identity_fingerprint(&bob).unwrap();
+
+        // Bob előre készít egy tanúsítványt.
+        let cert = root.path().join("bob.2brevoke");
+        export_revocation(&bob, PW, "  laptop lost\u{0007} ", &cert).unwrap();
+        let v = read_revocation(&cert).unwrap();
+        assert_eq!(v.fingerprint, bob_fp);
+        assert_eq!(v.reason, "laptop lost");
+
+        // Import előtt Alice tud titkosítani Bobnak.
+        let input = root.path().join("f.txt");
+        fs::write(&input, b"hello").unwrap();
+        let contacts = load_contacts(&alice).unwrap();
+        assert!(!is_revoked(&alice, &bob_fp).unwrap());
+
+        let (_, fresh) = import_revocation(&alice, &cert).unwrap();
+        assert!(fresh);
+        assert!(!import_revocation(&alice, &cert).unwrap().1);
+        assert!(is_revoked(&alice, &bob_fp).unwrap());
+
+        // Titkosítás, névjegy-hozzáadás a visszavont kulcsra: tiltva.
+        let err = encrypt_for_contacts(&input, &alice, PW, &contacts, false, "Alice", false).unwrap_err();
+        assert!(format!("{err:#}").contains("revoked"), "{err:#}");
+        assert!(add_contact(&alice, own_public_bundle(&bob).unwrap(), "Bob again").is_err());
+
+        // Hamis tanúsítvány: más kulccsal aláírt, vagy átírt indok → elutasítva.
+        let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&cert).unwrap()).unwrap();
+        v["reason"] = "changed".into();
+        let forged = root.path().join("forged.2brevoke");
+        fs::write(&forged, serde_json::to_vec(&v).unwrap()).unwrap();
+        assert!(read_revocation(&forged).is_err());
+        v["reason"] = "laptop lost".into();
+        v["bundle"] = fake_bundle().into_json();
+        fs::write(&forged, serde_json::to_vec(&v).unwrap()).unwrap();
+        assert!(read_revocation(&forged).is_err());
+
+        // A lista törlése vagy a pecsét törlése nem oldja fel csendben a tiltást.
+        let list = alice.join(REVOKE_FILE);
+        let saved = fs::read(&list).unwrap();
+        fs::write(&list, b"{\"version\":1,\"entries\":[]}").unwrap();
+        assert!(is_revoked(&alice, &bob_fp).is_err());
+        assert!(encrypt_for_contacts(&input, &alice, PW, &contacts, false, "Alice", false).is_err());
+        fs::write(&list, &saved).unwrap();
+        assert!(is_revoked(&alice, &bob_fp).unwrap());
+        fs::remove_file(alice.join(REVOKE_SEAL_FILE)).unwrap();
+        assert!(is_revoked(&alice, &bob_fp).is_err());
+        assert_eq!(accept_revocations_as_trusted(&alice).unwrap(), 1);
+        assert!(is_revoked(&alice, &bob_fp).unwrap());
     }
 
     impl PublicBundle {

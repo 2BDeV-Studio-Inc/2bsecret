@@ -11,6 +11,14 @@ const GOOD: egui::Color32 = egui::Color32::from_rgb(60, 170, 90);
 const BAD: egui::Color32 = egui::Color32::from_rgb(220, 70, 70);
 const INFO: egui::Color32 = egui::Color32::from_rgb(110, 150, 220);
 
+/// Állandó idejű bájtösszehasonlítás (a hossz eltérése azonnal különbség).
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Tab {
     Guide,
@@ -28,7 +36,7 @@ pub(crate) struct UiState {
     guide_hu: bool,
     style_applied: bool,
     /// A legutóbb sikeresen ellenőrzött mesterjelszó hash-e (csak memóriában).
-    pub pw_check: Option<[u8; 32]>,
+    pub pw_check: Option<Zeroizing<Vec<u8>>>,
     history: Vec<String>,
     last_seen: String,
     show_log: bool,
@@ -154,13 +162,22 @@ impl App {
         self.identity_exists() && !self.pw_verified()
     }
 
-    fn pw_hash(&self) -> [u8; 32] {
-        Sha256::digest(self.master_password.as_bytes()).into()
+    /// A most beírt jelszó másolata az „ellenőrzött" jelzéshez. Nem hash-elünk: a jelszó
+    /// ellenőrzését a valódi Argon2-es feloldás végzi, ez csak azt jegyzi meg, hogy az
+    /// éppen beírt szöveg az, amelyik már átment rajta. Memóriában marad, zárolásnál
+    /// vagy eldobáskor nullázódik.
+    fn pw_copy(&self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(self.master_password.as_bytes().to_vec())
     }
 
     /// A beírt mesterjelszót ebben a munkamenetben már sikeresen ellenőriztük?
     pub(crate) fn pw_verified(&self) -> bool {
-        !self.master_password.is_empty() && self.ui_state.pw_check == Some(self.pw_hash())
+        !self.master_password.is_empty()
+            && self
+                .ui_state
+                .pw_check
+                .as_ref()
+                .is_some_and(|c| ct_eq(c, self.master_password.as_bytes()))
     }
 
     /// Feloldás: ellenőrzi a jelszót (és hozzáadja az aláíró kulcsokat, ha még
@@ -177,7 +194,7 @@ impl App {
         let res = ensure_signing_keys(&self.device_dir, self.master_password.as_bytes());
         match res {
             Ok(_) => {
-                self.ui_state.pw_check = Some(self.pw_hash());
+                self.ui_state.pw_check = Some(self.pw_copy());
                 self.refresh_sharing_state();
                 self.status = "Unlocked: the master password is correct.".to_string();
                 if self.srv_connected() && !self.srv_busy() {
@@ -508,7 +525,7 @@ impl App {
                             self.master_password_confirm.clear();
                             match r {
                                 Ok(_) => {
-                                    self.ui_state.pw_check = Some(self.pw_hash());
+                                    self.ui_state.pw_check = Some(self.pw_copy());
                                     self.status = format!(
                                         "Identity created [{}] and unlocked. Next: enter your name and create an invite on the Contacts tab.",
                                         id.fingerprint
@@ -575,7 +592,14 @@ impl App {
                         self.metadata_preview.clear();
                     }
                 }
-                ui.weak("…or drag a file onto this window.");
+                if ui.button("Select folder…").clicked() {
+                    if let Some(p) = FileDialog::new().pick_folder() {
+                        self.status = format!("Selected folder: {} (it is packed into one archive, then encrypted for the contacts you tick)", p.display());
+                        self.selected_file = Some(p);
+                        self.metadata_preview.clear();
+                    }
+                }
+                ui.weak("…or drag a file or folder onto this window.");
             });
             match &self.selected_file {
                 Some(p) => {
@@ -685,10 +709,12 @@ impl App {
                 if ui.button("Encrypt for this recipient").clicked() {
                     match (&self.selected_file, &self.loaded_recipient) {
                         (Some(path), Some(rec)) => {
-                            match encrypt_for_recipient(path, rec, self.securely_delete_original) {
-                                Ok(out) => self.status = format!("Encrypted to: {}", out.display()),
-                                Err(e) => self.status = format!("Encrypt error: {e:#}"),
-                            }
+                            let (path, rec, delete) = (path.clone(), rec.clone(), self.securely_delete_original);
+                            self.start_job("Encrypting…", move || JobResult::Encrypted {
+                                result: encrypt_for_recipient(&path, &rec, delete),
+                                unverified: 0,
+                                contacts: false,
+                            });
                         }
                         (None, _) => self.status = "Select a file first.".to_string(),
                         (_, None) => self.status = "Import a recipient public key first.".to_string(),
@@ -1080,6 +1106,14 @@ mod tests {
     fn ensure_extension_is_added_only_when_missing() {
         assert_eq!(ensure_ext(PathBuf::from("/x/alice"), "2binvite"), PathBuf::from("/x/alice.2binvite"));
         assert_eq!(ensure_ext(PathBuf::from("/x/a.2binvite"), "2binvite"), PathBuf::from("/x/a.2binvite"));
+    }
+
+    #[test]
+    fn constant_time_compare_behaves_like_equality() {
+        assert!(ct_eq(b"abc", b"abc"));
+        assert!(!ct_eq(b"abc", b"abd"));
+        assert!(!ct_eq(b"abc", b"ab"));
+        assert!(ct_eq(b"", b""));
     }
 
     #[test]

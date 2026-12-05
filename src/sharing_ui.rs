@@ -26,10 +26,26 @@ impl App {
             Ok(list) => {
                 self.contacts = list;
                 self.contacts_error = None;
+                self.contacts_seal_issue = None;
             }
             Err(e) => {
                 self.contacts.clear();
                 self.contacts_error = Some(format!("{e:#}"));
+                self.contacts_seal_issue = e
+                    .downcast_ref::<ContactsSealError>()
+                    .map(|se| se.0)
+                    .filter(|k| matches!(k, ContactsSeal::Missing | ContactsSeal::Mismatch))
+                    .map(|k| (k, preview_contacts_unsealed(&self.device_dir).unwrap_or_default()));
+            }
+        }
+        match list_revocations(&self.device_dir) {
+            Ok(v) => {
+                self.revoked_fps = v.into_iter().map(|r| r.fingerprint).collect();
+                self.revocation_error = None;
+            }
+            Err(e) => {
+                self.revoked_fps.clear();
+                self.revocation_error = Some(format!("{e:#}"));
             }
         }
         let contacts = &self.contacts;
@@ -61,15 +77,22 @@ impl App {
                 return;
             }
         };
+        let (dir, pw) = (self.device_dir.clone(), Zeroizing::new(self.master_password.as_bytes().to_vec()));
         if version != 6 && version != 7 {
             self.pending_unknown = None;
-            match decrypt_on_this_device(&path, &self.device_dir, self.master_password.as_bytes()) {
-                Ok(out) => self.status = format!("Decrypted to: {}", out.display()),
-                Err(e) => self.status = format!("Decrypt error: {e:#}"),
-            }
+            self.start_job("Decrypting…", move || {
+                JobResult::DecryptedLegacy(decrypt_on_this_device(&path, &dir, &pw))
+            });
             return;
         }
-        match decrypt_v6(&path, &self.device_dir, self.master_password.as_bytes(), policy) {
+        self.start_job("Decrypting and verifying…", move || {
+            JobResult::DecryptedV6(decrypt_v6(&path, &dir, &pw, policy))
+        });
+    }
+
+    /// A v6/v7 visszafejtés eredményének feldolgozása (a háttérművelet végén).
+    pub(crate) fn finish_decrypt_v6(&mut self, res: Result<V6Outcome>) {
+        match res {
             Ok(out) => {
                 self.pending_unknown = None;
                 let who = match (&out.sender.contact_label, out.sender.verified) {
@@ -84,6 +107,9 @@ impl App {
                     ),
                 };
                 self.status = format!("Decrypted to: {} | {}", out.path.display(), who);
+                if self.revoked_fps.contains(&out.sender.fingerprint) {
+                    self.status.push_str(" | WARNING: the sender's key has been REVOKED by its owner — the file may come from a lost or compromised device");
+                }
                 if out.forward_secret {
                     if out.key_erased {
                         self.status.push_str(" | Forward secret: the single-use key was erased, so this file can NOT be decrypted again — keep this copy");
@@ -91,6 +117,10 @@ impl App {
                         self.status.push_str(" | WARNING: erasing the single-use key failed — keep this copy and restart the app");
                     }
                 }
+            }
+            Err(e) if progress::is_cancelled(&e) => {
+                self.pending_unknown = None;
+                self.status = "Decryption cancelled: no output file was kept.".to_string();
             }
             Err(e) => match e.downcast_ref::<UnknownSenderError>() {
                 Some(unknown) => {
@@ -118,6 +148,112 @@ impl App {
         self.encrypt_contacts_ui(ui);
     }
 
+    /// Visszavonási tanúsítvány készítése és importálása.
+    fn revocation_ui(&mut self, ui: &mut egui::Ui) {
+        if let Some(err) = self.revocation_error.clone() {
+            ui.colored_label(BAD, format!("Revocation list problem — sending is blocked: {err}"));
+            if ui.button("Re-seal the revocation list as it is now").clicked() {
+                match accept_revocations_as_trusted(&self.device_dir) {
+                    Ok(n) => {
+                        self.status = format!("Revocation list accepted ({n} entries). Re-import any certificate you remember.");
+                        self.refresh_sharing_state();
+                    }
+                    Err(e) => self.status = format!("Could not accept the revocation list: {e:#}"),
+                }
+            }
+        }
+        ui.collapsing("Revocation (lost or compromised keys)", |ui| {
+            ui.weak(
+                "A revocation certificate tells your contacts to stop trusting a key. Create yours \
+                 now, while your device is safe, and keep it offline; import certificates your contacts give you.",
+            );
+            ui.horizontal(|ui| {
+                ui.label("Reason (optional):");
+                ui.add(egui::TextEdit::singleline(&mut self.revoke_reason).desired_width(240.0));
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Create my revocation certificate…").clicked() {
+                    if self.master_password.is_empty() {
+                        self.status = "Enter the master password first (it signs the certificate).".to_string();
+                    } else if let Some(path) = FileDialog::new()
+                        .add_filter("2BSecret revocation", &["2brevoke"])
+                        .set_file_name("my-revocation.2brevoke")
+                        .save_file()
+                    {
+                        let path = ensure_ext(path, "2brevoke");
+                        match export_revocation(
+                            &self.device_dir,
+                            self.master_password.as_bytes(),
+                            &self.revoke_reason,
+                            &path,
+                        ) {
+                            Ok(()) => self.status = format!(
+                                "Revocation certificate saved: {} — keep it offline; do not use it unless the key is lost.",
+                                path.display()
+                            ),
+                            Err(e) => self.status = format!("Revocation error: {e:#}"),
+                        }
+                    }
+                }
+                if ui.button("Import a revocation…").clicked() {
+                    if let Some(path) = FileDialog::new()
+                        .add_filter("2BSecret revocation", &["2brevoke"])
+                        .pick_file()
+                    {
+                        match import_revocation(&self.device_dir, &path) {
+                            Ok((r, true)) => {
+                                let own = self.own_fingerprint.as_deref() == Some(r.fingerprint.as_str());
+                                self.status = if own {
+                                    "This certificate revokes YOUR OWN identity. Stop using this identity.".to_string()
+                                } else {
+                                    format!("Revoked {}…: contacts with this key can no longer receive files from you.", &r.fingerprint[..8])
+                                };
+                            }
+                            Ok((_, false)) => self.status = "That revocation was already imported.".to_string(),
+                            Err(e) => self.status = format!("Import error: {e:#}"),
+                        }
+                        self.refresh_sharing_state();
+                    }
+                }
+            });
+        });
+    }
+
+    /// Pecsét-hiba: a lista megtekinthető, és kifejezett döntéssel elfogadható.
+    fn contacts_seal_ui(&mut self, ui: &mut egui::Ui) {
+        let Some((kind, preview)) = self.contacts_seal_issue.clone() else {
+            return;
+        };
+        ui.group(|ui| {
+            if kind == ContactsSeal::Mismatch {
+                ui.colored_label(
+                    BAD,
+                    "The contact list changed outside 2BSecret. If you did not edit it yourself, \
+                     someone or something may have swapped a contact's keys. Compare every entry below with a safety number before accepting.",
+                );
+            } else {
+                ui.colored_label(
+                    WARN,
+                    "The contact list has no integrity seal yet (first start after an update). Check the entries, then accept the list once.",
+                );
+            }
+            for c in &preview {
+                ui.label(format!("{} — {}", c.label, short_fp(&c.fingerprint)));
+            }
+            if preview.is_empty() {
+                ui.weak("(the list could not be read at all)");
+            } else if ui.button("I checked the list — accept it").clicked() {
+                match accept_contacts_as_trusted(&self.device_dir) {
+                    Ok(n) => {
+                        self.status = format!("Contact list accepted ({n} contacts).");
+                        self.refresh_sharing_state();
+                    }
+                    Err(e) => self.status = format!("Could not accept the list: {e:#}"),
+                }
+            }
+        });
+    }
+
     /// Név, meghívó készítése/importálása, saját ujjlenyomat.
     pub(crate) fn invite_ui(&mut self, ui: &mut egui::Ui) {
         if let Some(err) = &self.contacts_error {
@@ -126,6 +262,7 @@ impl App {
                 format!("Your contact list could not be loaded and sharing is disabled: {err}"),
             );
         }
+        self.contacts_seal_ui(ui);
         ui.horizontal(|ui| {
             ui.label("My name:");
             ui.add(
@@ -271,6 +408,9 @@ impl App {
                     ui.colored_label(WARN, "[not verified]");
                 }
                 ui.monospace(short_fp(&c.fingerprint));
+                if self.revoked_fps.contains(&c.fingerprint) {
+                    ui.colored_label(BAD, "[REVOKED by its owner — do not send]");
+                }
                 if c.mailbox.is_some() {
                     ui.label("[can receive via server]");
                 }
@@ -282,6 +422,7 @@ impl App {
                 }
             });
         }
+        self.revocation_ui(ui);
         if let Some(fp) = to_show_safety {
             self.safety_view = if self.safety_view.as_deref() == Some(fp.as_str()) { None } else { Some(fp) };
         }
@@ -364,7 +505,13 @@ impl App {
             if !c.verified {
                 label.push_str("  (not verified)");
             }
-            if ui.checkbox(&mut selected, label).changed() {
+            let revoked = self.revoked_fps.contains(&c.fingerprint);
+            if revoked {
+                label.push_str("  (REVOKED)");
+                selected = false;
+                self.selected_contacts.remove(&c.fingerprint);
+            }
+            if ui.add_enabled(!revoked, egui::Checkbox::new(&mut selected, label)).changed() {
                 if selected {
                     self.selected_contacts.insert(c.fingerprint.clone());
                 } else {
@@ -401,26 +548,14 @@ impl App {
             } else if let Some(path) = self.selected_file.clone() {
                 let _ = save_display_name(&self.device_dir, &self.display_name);
                 let unverified = chosen.iter().filter(|c| !c.verified).count();
-                match encrypt_for_contacts(
-                    &path,
-                    &self.device_dir,
-                    self.master_password.as_bytes(),
-                    &chosen,
-                    self.include_self,
-                    &self.display_name,
-                    self.securely_delete_original,
-                ) {
-                    Ok(out) => {
-                        self.status = format!("Encrypted and signed: {}", out.display());
-                        if unverified > 0 {
-                            self.status.push_str(&format!(
-                                " | Note: {unverified} recipient(s) are not verified yet (compare their safety number)."
-                            ));
-                        }
-                    }
-                    Err(e) => self.status = format!("Encrypt error: {e:#}"),
-                }
-                self.refresh_sharing_state();
+                let (dir, pw) = (self.device_dir.clone(), Zeroizing::new(self.master_password.as_bytes().to_vec()));
+                let (include_self, name, delete) =
+                    (self.include_self, self.display_name.clone(), self.securely_delete_original);
+                self.start_job("Encrypting and signing…", move || JobResult::Encrypted {
+                    result: crate::cli::encrypt_path(&path, &dir, &pw, &chosen, include_self, &name, delete).map(|(p, _)| p),
+                    unverified,
+                    contacts: true,
+                });
             }
         }
     }

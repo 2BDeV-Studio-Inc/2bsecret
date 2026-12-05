@@ -1,0 +1,46 @@
+name: Fuzz
+
+on:
+  pull_request:
+    paths: ["src/**", "fuzz/**", "Cargo.toml", "Cargo.lock"]
+  schedule:
+    - cron: "23 2 * * 0"   # hetente egyszer hosszabb futás
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: cargo-fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [v6_header, proto_json, invite_file]
+    steps:
+      - uses: actions/checkout@v4
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libdbus-1-dev libxkbcommon-dev libgtk-3-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target\nfuzz -> target"
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Fuzz
+        # PR-nál 60 másodperc, hétfői időzítésnél (schedule) 15 perc célpontonként.
+        run: |
+          SECS=60
+          if [ "${{ github.event_name }}" = "schedule" ]; then SECS=900; fi
+          cargo fuzz run ${{ matrix.target }} -- -max_total_time=$SECS -rss_limit_mb=2048
+      - name: Upload crashes
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}/

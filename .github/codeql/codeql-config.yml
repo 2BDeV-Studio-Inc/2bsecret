@@ -1,0 +1,10 @@
+name: 2BSecret CodeQL config
+
+# A teszt-, fuzz- és csomagolási fájlok nem a kiadott programkódot jelentik.
+# (A fájlon belüli `#[cfg(test)]` modulokat a CodeQL nem tudja kizárni; az ottani, tesztkódra
+# vonatkozó téves találatokat a scripts/dismiss-codeql-false-positives.sh zárja le.)
+paths-ignore:
+  - tests
+  - fuzz
+  - site
+  - packaging

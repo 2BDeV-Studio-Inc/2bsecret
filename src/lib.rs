@@ -29,6 +29,10 @@ use zeroize::{Zeroize, Zeroizing};
 use windows_dpapi::{decrypt_data, encrypt_data, Scope};
 
 // 1. fázis: aláíró kulcsok, névjegyek, meghívó, v6 (többcímzetteses, aláírt) formátum.
+mod cli;
+mod jobs;
+use jobs::JobResult;
+pub mod progress;
 mod sharing;
 mod sharing_ui;
 mod server_ui;
@@ -36,6 +40,7 @@ mod ui;
 mod update_keys;
 pub mod update;
 mod update_ui;
+pub use cli::{run_cli, startup_path};
 pub use sharing::*;
 
 // 2. fázis: postaláda-szerver, protokoll és kliens (nyilvános modulútvonalak).
@@ -130,6 +135,12 @@ pub struct App {
     // megjelenített név, a saját ujjlenyomat és az ismeretlen feladó párbeszéd.
     contacts: Vec<Contact>,
     contacts_error: Option<String>,
+    /// Háttérben futó helyi fájlművelet (haladás + megszakítás).
+    job: jobs::JobState,
+    revoke_reason: String,
+    revocation_error: Option<String>,
+    revoked_fps: std::collections::HashSet<String>,
+    contacts_seal_issue: Option<(sharing::ContactsSeal, Vec<sharing::Contact>)>,
     selected_contacts: std::collections::HashSet<String>,
     include_self: bool,
     display_name: String,
@@ -344,6 +355,11 @@ impl Default for App {
             last_activity: std::time::Instant::now(),
             contacts: Vec::new(),
             contacts_error: None,
+            job: Default::default(),
+            revoke_reason: String::new(),
+            revocation_error: None,
+            revoked_fps: Default::default(),
+            contacts_seal_issue: None,
             selected_contacts: std::collections::HashSet::new(),
             include_self: true,
             display_name,
@@ -374,6 +390,7 @@ impl eframe::App for App {
             ctx.request_repaint_after(std::time::Duration::from_secs(5));
         }
 
+        self.poll_job(ctx);
         self.draw(ctx);
     }
 }
@@ -1991,6 +2008,7 @@ pub fn encrypt_for_recipient(
         fout.write_all(&nonce_bytes)?;
         fout.write_all(&ciphertext)?;
         chunk_index += 1;
+        progress::tick(chunk_index, chunk_count.max(1))?;
     }
 
     buffer.zeroize();
@@ -2381,6 +2399,7 @@ pub fn decrypt_on_this_device(input: &Path, device_dir: &Path, password: &[u8]) 
         ciphertext.zeroize();
         plaintext.zeroize();
         chunk_index += 1;
+        progress::tick(chunk_index, chunk_count.unwrap_or(chunk_index).max(1))?;
     }
 
     if let Some(expected_count) = chunk_count {
