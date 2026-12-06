@@ -4,7 +4,7 @@ _English below!_
 
 A 2BSecret egy offline, címzetthez kötött (zero-trust) fájltitkosító: az egyik eszköz egy kiválasztott másik eszköznek titkosít egy fájlt, és csak az az eszköz tudja visszafejteni. Szerver nélkül, kézi fájlátadással is működik; ha kényelmesebb, a fájl egy **saját üzemeltetésű postaláda-szerveren** keresztül is eljuttatható, **előre-titkosággal** (a szerver csak átlátszatlan, titkosított bájtokat lát).
 
-> **Állapot:** 0.8.x (a legutóbbi kiadott forrás: 0.8.1). A program belső átvilágításon és fuzzoláson átesett (lásd a [SECURITY.md](SECURITY.md) fájlt), de **külső, független biztonsági audit és formális protokollmodell még nincs.** Ne használd olyan helyzetben, ahol egy esetleges hiba életveszélyt vagy jogi következményt jelentene, amíg ez nem történt meg.
+> **Állapot:** 0.8.x (a legutóbbi kiadás: 0.8.4). A program belső átvilágításon és fuzzoláson átesett (lásd a [SECURITY.md](SECURITY.md) fájlt), de **külső, független biztonsági audit és formális protokollmodell még nincs.** Ne használd olyan helyzetben, ahol egy esetleges hiba életveszélyt vagy jogi következményt jelentene, amíg ez nem történt meg.
 
 **Letöltés:**
 
@@ -26,7 +26,8 @@ A CDN-ről letöltött fájl SHA-256 értékét érdemes ellenőrizni, a hash a 
 * **0.7.0-tól:** opcionális **postaláda-szerver** (`twobsecret-server`): fiók nélküli, csak átlátszatlan bájtokat tároló, TLS 1.3 + szerverkulcs-rögzítés (pinning) mögött; a fájl a címzett postaládájába kerül.
 * **0.8.0-tól:** **előre-titkosság (v7).** A címzett egyszer használatos hibrid előkulcsokat (X25519 + ML-KEM-768) tölt fel, a feladó egyet felhasznál, a címzett a sikeres visszafejtés után biztonságosan törli a használt titkos felet. Ezután a fájl akkor sem fejthető vissza, ha a tartós kulcs és a mesterjelszó később kiszivárog.
 * **0.8.1:** belső biztonsági átvilágítás és fuzzolás (10 találat, 7 javítva, 2 részben, 1 dokumentálva).
-* **A következő kiadástól:** teljesen újraírt felület (fülek, mindig látható hibajelzés, beépített útmutató, zárolási átfedés) és **aláírt, kizárólag kérésre induló önfrissítés**.
+* **0.8.2:** teljesen újraírt felület (fülek, mindig látható hibajelzés, beépített útmutató, zárolási átfedés) és **aláírt, kizárólag kérésre induló önfrissítés**.
+* **0.8.3–0.8.4:** **névjegylista-pecsét** (a `contacts.json` kívülről való módosítását észleli), **visszavonási tanúsítványok** (`.2brevoke`), **parancssori használat** (`twobsecret encrypt|decrypt|…`), **folyamatjelző és megszakítás** a nagy fájloknál, **mappatitkosítás**, Linux asztali integráció (`.desktop`, MIME, Dolphin), **CI** (tesztek, `cargo-deny`/`cargo-audit`, CodeQL, fuzz célok) és a **kiadási kulcs cseréje** (a régi kulcs kiszivárgott, lásd a [SECURITY.md](SECURITY.md) fájlt).
 
 ## Használat
 
@@ -61,11 +62,21 @@ A mesterjelszó bármikor cserélhető (`Change master password`); ez új sóval
 6. **Fontos:** a v7 fájlt **csak egyszer** lehet visszafejteni (ez az előre-titkosság ára), ezért a kapott, kititkosított fájl az egyetlen példány: mentsd el. A feladó a saját elküldött v7 fájlját sem tudja visszanyitni, tehát az eredetit érdemes megőrizni.
 7. A feltöltő-token a `Revoke` gombbal visszavonható; egy kiszivárgott meghívó így kizárható.
 
+**Parancssor, mappák, pecsét, visszavonás (0.8.3 óta)**
+
+* **Parancssor:** `twobsecret init`, `encrypt <fájl|mappa> --to <név|ujjlenyomat>… [--self] [--delete-original] [--only-verified]`, `decrypt <fájl.2brecip> [--allow-unknown] [--extract]`, `invite --name <név> --out <fájl>`, `import-invite`, `contacts`, `inspect`. A jelszót a program kéri be (rejtve), vagy `--password-file <fájl>` / `TWOBSECRET_PASSWORD_FILE` adja; parancssori argumentumként **soha** nem adható meg, mert az látszana a folyamatlistában. Másik adatkönyvtár: `--device-dir`. Az `init` is csak erős jelszót fogad el.
+* **Mappa titkosítása:** a `Files` fülön `Select folder…`, vagy `twobsecret encrypt <mappa> …`; a mappa tar-archívumba kerül (a szimbolikus linkeket kihagyja), és a visszafejtés `--extract` kapcsolóval (GUI: a visszafejtés után) ki is csomagolja. A kicsomagolás elutasítja az útvonalbejárást és a linkeket.
+* **Folyamatjelző és megszakítás:** a titkosítás és a visszafejtés háttérben fut, a felületen folyamatjelző és `Cancel` gomb van; megszakításnál nem marad félkész kimenet.
+* **Névjegylista-pecsét:** a `contacts.json` mellett egy operációs rendszer által védett pecsét (`contacts.seal`) van. Ha a listát kívülről módosítják, a program **nem tölti be, és a titkosítás is leáll**, amíg a `Contacts` fülön meg nem nézed a listát és kifejezetten el nem fogadod (`I checked the list — accept it`). Régi verzióról frissítéskor ez egyszer jelenik meg.
+* **Visszavonás:** a `Contacts` fül `Revocation` részén előre készíthetsz egy saját `.2brevoke` tanúsítványt (a saját hibrid kulcsoddal aláírt, önmagát hitelesítő fájl); őrizd offline. Ha egy ismerősöd elveszti az eszközét, az ő tanúsítványát importálva a program többé nem titkosít arra a kulcsra, és a tőle érkező fájlról figyelmeztet. A visszavonási lista is pecsétes.
+* **Linux asztali integráció:** a `packaging/linux/` mappában `.desktop` fájl, MIME-típus (`.2brecip`, `.2binvite`, `.2brevoke`), Dolphin szolgáltatásmenü és telepítő szkript van; a `.deb` ezeket is telepíti. Windowsra: `packaging/windows/install-context-menu.ps1`.
+
 ## 🖥️ A felület (GUI)
 
 * **Fülek:** `Guide` (beépített útmutató magyarul és angolul), `Identity` (identitás, jelszó, mentés), `Contacts` (meghívók, névjegyek, biztonsági szám), `Files` (titkosítás, visszafejtés), `Server` (postaláda), `Settings` (beállítások, frissítés).
 * **Mindig látható állapotsor:** minden művelet eredménye (siker, figyelmeztetés, **hiba**) színezve, a képernyő alján jelenik meg, nem kell görgetni. A hibák nem tűnnek el csendben.
 * **Zárolás:** 5 perc tétlenség után, vagy a `Lock now` gombra a memóriában lévő jelszavak törlődnek. Zárolt állapotban a felület elhalványul, és **semmi sem kattintható a mesterjelszó mezőn, az `Identity` fülön és az útmutatón kívül**; fájlt titkosítani, névjegyet módosítani csak feloldás után lehet.
+* **Folyamatjelző:** a hosszú műveleteknél (titkosítás, visszafejtés) sáv és `Cancel` gomb jelenik meg; a felület közben nem fagy le.
 * **Fájl húzása** az ablakra kiválasztja a fájlt; a mentő ablakok automatikusan hozzáfűzik a megfelelő kiterjesztést (pl. `.2binvite`).
 
 ## 🔄 Önfrissítés
@@ -77,7 +88,8 @@ A program **csak kérésre** keres új verziót (`Settings` → `Updates` → `C
 * Védelmek: csak HTTPS (átirányítás nélkül, csak a jegyzék gépéről tölt le), **csak újabb verzió** fogadható el (visszaléptetés ellen), a jegyzék **lejár** (befagyasztás ellen), méret- és hash-ellenőrzés, futtatható-fájl fejléc-ellenőrzés.
 * Linuxon a futó fájl helyben cserélődik (a régi verzió megszűnik, a jogosultság megmarad). Ha a program mappája nem írható (pl. `.deb` telepítés a `/usr/bin` alatt), a program a letöltött és ellenőrzött csomagot a Letöltések mappába teszi, és kiírja a telepítő parancsot (`sudo apt install …`). Windowson a régi fájl `.old` néven marad a következő indulásig, akkor törlődik.
 * A szerver programot (`twobsecret-server`) az önfrissítés nem érinti.
-* **Kiadás (a kiadónak):** `twobsecret-release keygen|sign|verify`; a titkos `release.key` fájlt tartsd **offline**. A teljes menetet az [UPDATES.md](UPDATES.md) írja le.
+* **Kulcscsere (0.8.4):** a 0.8.2-ig használt kiadási kulcs titkos fele véletlenül nyilvánossá vált, ezért a 0.8.4 már csak egy **új kulcsot** ismer. A 0.8.4 jegyzékét még a régi kulccsal írták alá, hogy a telepített régi példányok elfogadják; ezután a régi kulcs megszűnt. Ha 0.8.2-t vagy régebbit használsz, **frissíts**, és lásd a [SECURITY.md](SECURITY.md) fájlt.
+* **Kiadás (a kiadónak):** `twobsecret-release keygen|sign|verify|pubkeys`; a titkos `release.key` fájlt tartsd **offline**, a repón kívül. A teljes menetet az [UPDATES.md](UPDATES.md) írja le.
 
 ## 🖧 Postaláda-szerver (opcionális)
 
@@ -143,17 +155,22 @@ _A „—” jelentése: az adott verzióhoz nincs adat / nem releváns._
 | **Darabok kötése (v6)** | — | — | Minden darab AAD-ja: a fejléc SHA-256-ja, a sorszám és az „utolsó darab" jelző; a darabok szigorú méret- és nonce-ellenőrzése; a záradék után a fájlnak véget kell érnie. Csonkolás, átrendezés, toldás, másik fejlécre cserélés észlelt |
 | **Ismeretlen feladó** | — | — | Alapból csak ismert névjegytől fogad el fájlt; ismeretlennél a GUI felkínálja a hozzáadást vagy az egyszeri visszafejtést. A kimenet csak a teljes aláírás-ellenőrzés után kerül a végleges helyére, hibánál az ideiglenes fájl törlődik |
 | **Windows jogosultság (manifest)** | — | `requireAdministrator` | `asInvoker` (nem kér rendszergazdai jogot) |
-| **Függőségek** | `windows-dpapi`, `hmac` (saját HKDF) | Platformfüggő: `windows-dpapi` (Windows) vagy `keyring` (más), `hkdf` crate (standard) | `windows-dpapi` 0.2 (Windows); `keyring` 3.6.3 (`linux-native-sync-persistent` + `crypto-rust` Linuxon, `apple-native` macOS-en, OpenSSL nélkül); `hkdf`, `argon2`, `aes-gcm-siv`, `ml-kem` 0.3, `x25519-dalek` 2; 0.6.0-tól `ed25519-dalek` 2 és `ml-dsa` 0.1; 0.7.0-tól `rustls` 0.23 (`ring`, TLS 1.3), `rcgen` 0.14, `x509-parser` 0.18, `rustls-pki-types`; a következő kiadástól `ureq` 2.12 (önfrissítés) |
+| **Függőségek** | `windows-dpapi`, `hmac` (saját HKDF) | Platformfüggő: `windows-dpapi` (Windows) vagy `keyring` (más), `hkdf` crate (standard) | `windows-dpapi` 0.2 (Windows); `keyring` 3.6.3 (`linux-native-sync-persistent` + `crypto-rust` Linuxon, `apple-native` macOS-en, OpenSSL nélkül); `hkdf`, `argon2`, `aes-gcm-siv`, `ml-kem` 0.3, `x25519-dalek` 2; 0.6.0-tól `ed25519-dalek` 2 és `ml-dsa` 0.1; 0.7.0-tól `rustls` 0.23 (`ring`, TLS 1.3), `rcgen` 0.14, `x509-parser` 0.18, `rustls-pki-types`; 0.8.2-től `ureq` 2.12 (önfrissítés); 0.8.3-tól `rpassword` és `tar` (parancssor, mappák) |
 | **Kód szervezése** | Minden egy `main.rs` fájlban (GUI + logika) | Szétválasztva: `lib.rs` (logika) + `main.rs` (GUI belépési pont) | `lib.rs` (identitás, v5) + `sharing.rs` (aláírás, meghívó, névjegyek, v6/v7) + `prekey.rs` + `mailbox.rs` + `proto.rs` + `server.rs` + felület: `ui.rs`, `sharing_ui.rs`, `server_ui.rs`, `update_ui.rs` + `update.rs` + `main.rs` + `bin/twobsecret-server.rs`, `bin/twobsecret-release.rs` + `build.rs` (Windows erőforrások) + `fuzz/` |
 | **Verziókezelés `build.rs`** | Statikus verzió (nem olvassa a `Cargo.toml`‑ból) | Automatikusan beolvassa a `CARGO_PKG_VERSION`‑t | A `winres` a verziót a `Cargo.toml`‑ból veszi, és beágyazza a manifestet; keresztfordításnál (Linux → Windows, MinGW) is működik |
-| **Tesztek** | Nincsenek | `tests_windows_gui.rs`, `cross_platform.rs` (funkcionális + property‑alapú) | Ezek + v5 rossz címzett elutasítása, chunk‑átrendezés észlelése, többchunkos (> 1 MiB) körút, ujjlenyomat‑ és identitás‑védelmi tesztek, valamint a 0. fázis tesztjei: jelszóerősség, atomikus írás, mentés/visszaállítás és meghamisított mentés elutasítása, a törlés előtti ellenőrzés, a biztonságos törlés (időkorláttal), az automatikus zárolás; az 1. fázis tesztjei: Padmé-tulajdonságok, biztonsági szám, hibrid aláírás (mindkét fél kell), identitás-frissítés és mentés v2/v1, meghívó és névjegyek meghamisításának észlelése, v6 körút több címzettnek és sok méretre, 20 féle módosítási kísérlet észlelése (fejléc, darabok, aláírás, csonkolás, toldás, átrendezés), aláírás-csere, ismeretlen feladó szabálya, címzett-korlát; a 2–4. fázis tesztjei: szerver (kvóták, lejárat, tokenek, egyidejűség, TLS-exporterhez kötött belépés, pin-eltérés, útvonalbejárás, hibás keretek), előkulcsok (visszajátszás, módosított slot, elfogyás, ismeretlen feladó), v7 körút, mutációs fuzzolás és `cargo-fuzz` célok; a következő kiadásban az önfrissítés (aláírás, lejárat, visszaléptetés, hash) és a felület tesztjei |
+| **Tesztek** | Nincsenek | `tests_windows_gui.rs`, `cross_platform.rs` (funkcionális + property‑alapú) | Ezek + v5 rossz címzett elutasítása, chunk‑átrendezés észlelése, többchunkos (> 1 MiB) körút, ujjlenyomat‑ és identitás‑védelmi tesztek, valamint a 0. fázis tesztjei: jelszóerősség, atomikus írás, mentés/visszaállítás és meghamisított mentés elutasítása, a törlés előtti ellenőrzés, a biztonságos törlés (időkorláttal), az automatikus zárolás; az 1. fázis tesztjei: Padmé-tulajdonságok, biztonsági szám, hibrid aláírás (mindkét fél kell), identitás-frissítés és mentés v2/v1, meghívó és névjegyek meghamisításának észlelése, v6 körút több címzettnek és sok méretre, 20 féle módosítási kísérlet észlelése (fejléc, darabok, aláírás, csonkolás, toldás, átrendezés), aláírás-csere, ismeretlen feladó szabálya, címzett-korlát; a 2–4. fázis tesztjei: szerver (kvóták, lejárat, tokenek, egyidejűség, TLS-exporterhez kötött belépés, pin-eltérés, útvonalbejárás, hibás keretek), előkulcsok (visszajátszás, módosított slot, elfogyás, ismeretlen feladó), v7 körút, mutációs fuzzolás és `cargo-fuzz` célok; a 0.8.2-ben az önfrissítés (aláírás, lejárat, visszaléptetés, hash) és a felület tesztjei |
 | **Előre-titkosság (v7)** | — | — | Egyszer használatos hibrid előkulcsok (X25519 + ML-KEM-768), a címzett hibrid identitás-aláírásával hitelesítve; a fogadó a sikeres, teljes ellenőrzés után biztonságosan törli a használt titkos felet. Nincs slot a tartós kulcsra és a feladóra. Mód: `Required` (alap) / `Preferred` / `Off` |
 | **Postaláda-szerver (0.7.0)** | — | — | `twobsecret-server`: fiók nélküli, csak átlátszatlan bájtokat tároló; TLS 1.3 + SPKI-pin (CA nélkül); a belépés kihívás-válasz, a TLS exporter-értékhez kötve; 256 bites feltöltő-tokenek (a szerver csak a hash-t tárolja, visszavonhatók); kvóták; 7 napos lejárat; alapból nincs napló |
 | **Szállítási protokoll** | — | — | Saját hosszelőtagos JSON + test keretezés (ALPN `2bsp/1`) HTTP-értelmező nélkül; minden keret korlátozott (JSON 16 KiB, darab 4 MiB); szigorú azonosító-ellenőrzés (32 kisbetűs hex) |
 | **Szerver-keményítés (0.8.1)** | — | — | Teljes határidők (kézfogás 10 s, kérés 60 s, test 180 s), IP-nkénti kapcsolatkorlát, hibás belépések lassítása és tiltása, postaládánkénti fájlszám-korlát; a kliens nem bízik a szerver fájlleírásaiban |
 | **Fuzzolás és belső átvilágítás (0.8.1)** | — | — | Független belső átvilágítás (10 találat: 7 javítva, 2 részben, 1 dokumentálva), mutációs tesztek, `cargo-fuzz` (kb. 6 M végrehajtás, hiba nélkül). Nem külső audit |
-| **Felület (GUI, következő kiadás)** | — | — | Fülek (`Guide`, `Identity`, `Contacts`, `Files`, `Server`, `Settings`), mindig látható színes állapotsor, beépített útmutató, fájlhúzás; zárolt állapotban a felület elhalványul és csak a mesterjelszó mező, az `Identity` fül és az útmutató használható |
-| **Önfrissítés (következő kiadás)** | — | — | Csak kérésre és egyszeri beleegyezéssel; hibrid (Ed25519 + ML-DSA-65) aláírású jegyzék; újdonság- és fájlformátum-figyelmeztetés; csak HTTPS, csak újabb verzió, lejáró jegyzék, hash/méret-ellenőrzés; Linuxon helyben cserél vagy kiírja a telepítő parancsot |
+| **Felület (GUI, 0.8.2)** | — | — | Fülek (`Guide`, `Identity`, `Contacts`, `Files`, `Server`, `Settings`), mindig látható színes állapotsor, beépített útmutató, fájlhúzás; zárolt állapotban a felület elhalványul és csak a mesterjelszó mező, az `Identity` fül és az útmutató használható |
+| **Önfrissítés (0.8.2)** | — | — | Csak kérésre és egyszeri beleegyezéssel; hibrid (Ed25519 + ML-DSA-65) aláírású jegyzék; újdonság- és fájlformátum-figyelmeztetés; csak HTTPS, csak újabb verzió, lejáró jegyzék, hash/méret-ellenőrzés; Linuxon helyben cserél vagy kiírja a telepítő parancsot |
+| **Névjegylista-pecsét (0.8.3)** | — | — | A `contacts.json` SHA-256 (tartomány-elválasztott) lenyomata operációs rendszer által védve (`contacts.seal`); eltérésnél vagy hiányzó pecsétnél a lista nem töltődik be, és a titkosítás leáll (fail-closed), amíg a felhasználó kifejezetten el nem fogadja |
+| **Visszavonási tanúsítvány (0.8.3)** | — | — | `.2brevoke`: a saját hibrid kulccsal aláírt, önmagát hitelesítő fájl; importálás után a kulcsra nem titkosít a program, a tőle jövő fájlról figyelmeztet; pecsétes lista |
+| **Parancssor és mappák (0.8.3)** | — | — | `init`, `encrypt`, `decrypt`, `invite`, `import-invite`, `contacts`, `inspect`; a jelszó sosem argumentum; mappa tar-archívumként (linkek kihagyva), kicsomagolásnál útvonalbejárás- és link-elutasítás |
+| **Folyamatjelző és megszakítás (0.8.3)** | — | — | Szálhoz kötött folyamat/megszakítás-horog: a nyilvános kriptó-függvények aláírása nem változott; megszakításnál a kimenet nem marad félkész |
+| **CI (0.8.3–0.8.4)** | — | — | GitHub Actions: tesztek Linuxon (`dbus-run-session` + `gnome-keyring`) és Windowson, `clippy` (helyesség/gyanús), `cargo-deny`, `cargo-audit`, CodeQL, `cargo-fuzz` célok, Dependabot |
 
 ## ✅ Amit az új verziók javítanak a régihez képest
 
@@ -194,14 +211,23 @@ _A „—” jelentése: az adott verzióhoz nincs adat / nem releváns._
 * **Minimális támadási felület:** nincs HTTP-értelmező, minden keret korlátozott, az azonosítók szigorúan ellenőrzöttek, a szerverből a fájlnév/feladó/címzett kimarad.
 * **Fuzzolt elemzők:** a keretek, a JSON-típusok, a v6/v7 fejléc és a meghívó mutációs tesztekkel és `cargo-fuzz`-zal vizsgáltak.
 
-### Felület és frissítés (a következő kiadástól)
+### Felület és frissítés (0.8.2-től)
 * **A hibák láthatók:** színezett, mindig látható állapotsor; nincs „néma” hiba.
 * **Beépített útmutató** és egyszerűbb kezelés; zárolt állapotban semmi nem használható a jelszómezőn kívül.
 * **Aláírt, kérésre induló önfrissítés** újdonság- és formátum-figyelmeztetéssel, visszaléptetés és befagyasztás elleni védelemmel.
 
 ## 📜 Változásnapló
 
-### Következő kiadás (a 0.8.1 után): új felület és önfrissítés
+### 0.8.3–0.8.4 (a 0.8.2 után): biztonsági rések, használhatóság, CI, kulcscsere
+* **Új: névjegylista-pecsét** (`contacts.seal`) és kifejezett elfogadás; **új: visszavonási tanúsítványok** (`.2brevoke`, `revocations.json/.seal`).
+* **Új: parancssori használat** (`init`, `encrypt`, `decrypt`, `invite`, `import-invite`, `contacts`, `inspect`) és **mappatitkosítás** (tar, linkek kihagyva, biztonságos kicsomagolás).
+* **Új: folyamatjelző és megszakítás**, a titkosítás/visszafejtés háttérszálon fut.
+* **Új:** Linux asztali integráció (`.desktop`, MIME, Dolphin) és Windows jobbklikk-menü szkript; dokumentáció a kulcskezelésről (`docs/KEY-MANAGEMENT.md`).
+* **Új: CI** (GitHub Actions: tesztek, `clippy`, `cargo-deny`, `cargo-audit`, CodeQL, fuzz célok, Dependabot). A `cargo update` kijavította az `ctutils` és `url` találatokat; a `webbrowser` (RUSTSEC-2026-0257) és a `curve25519-dalek` AVX-512 (RUSTSEC-2026-0620) jelzés dokumentált kivétel.
+* **Kulcscsere:** a frissítés-aláíró kulcs titkos fele a nyilvános repóban volt; a 0.8.4 új kulcsot ismer, az átmeneti jegyzéket még a régi kulcs írta alá (`release.sh --transition-key`). A kiadó-szkript mostantól alapból a repón kívüli `~/release.key` fájlt használja.
+* Új függőségek: `rpassword`, `tar`. `Cargo.lock` változott, használj `--locked` buildet.
+
+### 0.8.2: új felület és önfrissítés
 * **Új: a teljes felület újraírva** (`ui.rs`): fülek, mindig látható színezett állapotsor, beépített magyar/angol útmutató, fájlhúzás, zárolási átfedés (zárolva csak a jelszómező, az `Identity` fül és az útmutató használható).
 * **Javítva:** a meghívó mentése/importálása (a mentő ablak hozzáfűzi a `.2binvite` kiterjesztést, az import nem szűr kiterjesztésre, a hibák kiíródnak).
 * **Új: önfrissítés** (`update.rs`, `update_ui.rs`, `update_keys.rs`): aláírt jegyzék (Ed25519 + ML-DSA-65), csak kérésre és egyszeri beleegyezéssel, újdonság- és fájlformátum-figyelmeztetés, hash/méret-ellenőrzés, csak újabb verzió, lejáró jegyzék, Linuxon helyben cserélés vagy telepítő parancs kiírása.
@@ -279,7 +305,7 @@ A 0.5.0 és a 0.6.0 között (0. fázis) változott:
 ## 📦 Miben maradt a régi?
 * A magas szintű kriptográfia: AES‑256‑GCM‑SIV a tartalomhoz, X25519 (immár az ML-KEM-768 mellett).
 * A chunk‑olási mechanizmus (1 MiB blokkok, `nonce_from_index`) alapvetően ugyanaz.
-* A GUI alapja továbbra is `eframe` / `egui` 0.27; a kezelőfelület a következő kiadásban teljesen újraírt (lásd fent).
+* A GUI alapja továbbra is `eframe` / `egui` 0.27; a kezelőfelület a 0.8.2-ben teljesen újraírt (lásd fent).
 
 ## 🛠️ Fordítás
 
@@ -322,8 +348,9 @@ cargo test --release --locked
 ```
 
 * **Használj `--release` módot:** az Argon2 (256 MiB) hibakereső buildben nagyon lassú, a teljes futás perceket vesz igénybe; release módban gyors.
-* A régi tesztfájlok (`tests/tests_windows_gui.rs`, `tests/cross_platform.rs`) változatlanok. A tesztek lefedik a titkosítást és a tulajdonságokat (v5–v7 körút, módosítás-észlelés, csonkolás, átrendezés, aláírás-csere), a jelszóerősséget, az atomikus írást, a mentést, a biztonságos törlést, az ismeretlen feladót, a szervert (kvóták, lejárat, tokenek, egyidejűség, visszajátszás, útvonalbejárás, hibás keretek), az előkulcsokat (visszajátszás, módosított slot, ismeretlen feladó, elfogyás), az önfrissítést (aláírás, lejárat, visszaléptetés, hash, kiterjesztés-ellenőrzés) és a felületet (minden fül minden állapotban kirajzolható).
+* Jelenleg 99 egység- és 36 integrációs teszt fut. A régi tesztfájlok (`tests/tests_windows_gui.rs`, `tests/cross_platform.rs`) változatlanok. A tesztek lefedik a titkosítást és a tulajdonságokat (v5–v7 körút, módosítás-észlelés, csonkolás, átrendezés, aláírás-csere), a jelszóerősséget, az atomikus írást, a mentést, a biztonságos törlést, az ismeretlen feladót, a szervert (kvóták, lejárat, tokenek, egyidejűség, visszajátszás, útvonalbejárás, hibás keretek), az előkulcsokat (visszajátszás, módosított slot, ismeretlen feladó, elfogyás), az önfrissítést (aláírás, lejárat, visszaléptetés, hash, kiterjesztés-ellenőrzés) és a felületet (minden fül minden állapotban kirajzolható), a pecsétet, a visszavonást és a parancssort (fájl- és mappakörút).
 * A kulcstárat igénylő tesztek automatikusan kihagyják magukat, ha az operációs rendszer hitelesítő-tára nem érhető el. Teljes futtatáshoz kell egy működő Secret Service / Keychain / DPAPI. Fej nélküli Linuxon ehhez `dbus-run-session` és `gnome-keyring-daemon` kell.
+* **CI:** a `.github/workflows` mappa munkafolyamatai minden változtatásnál futtatják a teszteket, a függőség-auditot és a CodeQL-t; a `fuzz/` célok (`cargo-fuzz`) kézzel indíthatók.
 * **Fuzzolás:** a mutációs tesztek a `cargo test` részei. A lefedettség-vezérelt futtatás kézi: `cargo +nightly fuzz run request_frame` (a `fuzz/` mappából; célok: `request_frame`, `v6_header`, `json_types`, `invite_file`).
 * **Kézi próba két felhasználóval egy gépen:** két külön profil indítható különböző adatkönyvtárral, pl. `XDG_DATA_HOME=~/test-alice ./target/release/twobsecret` és `XDG_DATA_HOME=~/test-bob ./target/release/twobsecret`, mellé egy helyi `twobsecret-server` a `127.0.0.1` címen.
 * **Frissítés kipróbálása helyben:** a `TWOBSECRET_UPDATE_URL` környezeti változóval (csak HTTPS vagy loopback HTTP); lásd az [UPDATES.md](UPDATES.md) fájlt.
@@ -338,11 +365,11 @@ cargo test --release --locked
 * **A fel nem használt előkulcsok** a titkos felükkel együtt a lejáratig (45 nap) a lemezen maradnak; akinek ez idő alatt hozzáférése van a géphez és a mesterjelszóhoz, a még el nem küldött fájlokra vonatkozó kulcsokat megszerezheti. Gyanú esetén a helyi előkulcsok eldobhatók.
 * **Egy szerver visszatarthat előkulcsokat** (szolgáltatás-megtagadás); `Preferred` módban emiatt visszaesés kényszeríthető ki. Hamisítani nem tud. Ezért az alapérték `Required`.
 * **Az aláírás letagadhatatlan:** a feladó aláírása bizonyíték arra, hogy ő küldte a fájlt (nincs „deniability").
-* **A `contacts.json` nincs integritásvédve a helyi támadóval szemben:** aki írni tud a profilmappádba, kicserélheti egy névjegy kulcsait. A betöltés az ujjlenyomatot ellenőrzi, de egy összehangolt cseréhez a támadónak a helyi gépen kell lennie (ott a DPAPI/keyring sem véd). Terv: a lista aláírása/MAC-elése az identitás kulcsával.
+* **A `contacts.json` integritását (0.8.3 óta) pecsét védi,** de a pecsét az operációs rendszer védelmére épül: aki a te felhasználódként fut a gépen (és eléri a DPAPI/keyringet), a pecsétet is újra tudja írni. Külső módosítás (másik fiók, lemezre írás, szinkronizáló eszköz) viszont észlelt, és nem töltődik be.
 * **A feladó megadott neve nem hitelesített:** a névjegy címkéje számít, a fájlban lévő név csak tájékoztató; az azonosítás az ujjlenyomaton alapul.
-* **Nincs eszköz-visszavonás:** egy elveszett vagy kompromittált identitást a partnereknek kézzel kell törölniük a névjegyeik közül. (A feltöltő-tokenek visszavonhatók.)
+* **A visszavonás előzetes tanúsítványon alapul:** a `.2brevoke` fájlt a kulcs tulajdonosának **még a baj előtt** el kell készítenie és eljuttatnia a partnereinek; ha nincs ilyen, a partnereknek továbbra is kézzel kell törölniük a névjegyet. (A feltöltő-tokenek külön visszavonhatók.)
 * **Az ML-DSA aláírás determinisztikus változatú** (FIPS 204 megengedi); a tartomány-elválasztás az aláírt üzenet előtagjában van. Az `ml-kem`, az `ml-dsa` és az `ed25519-dalek` crate-ek viszonylag újak, de a hibrid felépítés miatt a klasszikus és a post-quantum rész is szükséges.
-* **A jelszóerősség-ellenőrzés egyszerű heurisztika** (hossz, minták, gyakori szavak, becsült entrópia), nem egy teljes becslő (pl. zxcvbn); csak a grafikus felületen kényszerített. A privát kulcs védelme végső soron a jelszón múlik.
+* **A jelszóerősség-ellenőrzés egyszerű heurisztika** (hossz, minták, gyakori szavak, becsült entrópia), nem egy teljes becslő (pl. zxcvbn); csak a grafikus felületen és a parancssori `init`-nél kényszerített. A privát kulcs védelme végső soron a jelszón múlik.
 * **A DPAPI/keyring nem véd** az ugyanazon felhasználóként futó rosszindulatú programtól, ott csak a mesterjelszó véd. A kulcs nem TPM-hez/hardverhez kötött.
 * **A mentés kézi:** az `Export identity backup…` gombbal kell elkészíteni és biztonságos helyen tartani; a mentés külön jelszóval védett, ezért az is legyen erős.
 * **Biztonságos törlés:** a `secure_delete_file` kétszer felülírja a fájlt (véletlen bájtok, majd nullák), ami a fájlrendszer-szintű visszaállítás ellen hatásos, de kopásszabályozós SSD-n fizikai szinten nem garantált; az előre-titkosság ezért szoftveres törlésre épül.
@@ -355,19 +382,20 @@ cargo test --release --locked
 * **Egyetlen zár a szerver metaadatain:** kis terhelésre szánt, nem skálázódó; nagy üzemeltetéshez adatbázis kellene. Az adminisztrációs parancsok (`enroll`, `delete-mailbox`) fájlzár nélkül írják az adatkönyvtárat a futó szerverrel egy időben (ritka versenyhelyzet, alacsony kockázat).
 
 **Önfrissítés**
-* **A titkos kiadási kulcs a gyenge pont:** aki megszerzi, hamis frissítést írhat alá. Tartsd offline és készíts róla mentést; elvesztése esetén nem adhatsz ki frissítést a régi kulccsal.
+* **A titkos kiadási kulcs a gyenge pont:** aki megszerzi, hamis frissítést írhat alá. **A 0.8.2-ig használt kulcs titkos fele nyilvános volt a repóban, ezért kicseréltük (0.8.4);** a 0.8.2 és régebbi példányok a régi kulcsban továbbra is megbíznak, amíg 0.8.4-re nem frissítenek. A támadónak ehhez a CDN-re is írnia kellene tudnia. Az új kulcsot a repón kívül, offline tartjuk; elvesztése esetén nem adható ki frissítés.
 * A frissítő **Windowson** kevésbé kipróbált: az automatikus tesztek Linuxon futnak, a Windows-ág (`.old` átnevezés) kézi próbát igényel.
-* A frissítés nem kérdez rá a kulcsok cseréjére: kulcscsere új kiadással történik, amelyet a régi kulccsal írtak alá.
+* A frissítés nem kérdez rá a kulcsok cseréjére: kulcscsere új kiadással történik, amelyet a régi kulccsal írtak alá (a 0.8.4 így jött létre).
 * Az önfrissítés a CDN-nek elárulja az IP-címet és a program verzióját (`User-Agent`), mást nem.
 
 **Tervek**
 * Külső, független biztonsági audit és a protokoll **formális modellje** (Tamarin/ProVerif).
 * **Hibrid post-quantum TLS** (a kriptoszolgáltató cseréjével).
-* **Hardveres kulcstárolás** (TPM / Secure Enclave), a `contacts.json` integritásvédelme, eszköz-visszavonás.
+* **Hardveres kulcstárolás** (TPM / Secure Enclave).
+* Olcsó, kis teljesítményű eszközön (pl. ESP32) futó szerver demó.
 * Az `ml-kem` és `ml-dsa` crate-ek állapotának folyamatos követése, `cargo audit` a kiadások előtt.
 
 ## 🛡️ Biztonsági bejelentés és licenc
-Biztonsági hibát **ne nyilvános issue-ban** jelents: lásd a [SECURITY.md](SECURITY.md) fájlt (e-mail: info@2bdevon.top, vagy GitHub privát advisory). Támogatott verzió: 0.8.x (legutóbb 0.8.1).
+Biztonsági hibát **ne nyilvános issue-ban** jelents: lásd a [SECURITY.md](SECURITY.md) fájlt (e-mail: info@2bdevon.top, vagy GitHub privát advisory). Támogatott verzió: 0.8.x (legutóbb 0.8.4). **A 0.8.2 és régebbi kiadások frissítési aláíró kulcsa kiszivárgott, lásd a [SECURITY.md](SECURITY.md) fájlt; frissíts 0.8.4-re.**
 
 Licenc: MIT (lásd a [LICENSE](LICENSE) fájlt), © 2026 2BDeV Studio Inc.
 
@@ -379,7 +407,7 @@ Licenc: MIT (lásd a [LICENSE](LICENSE) fájlt), © 2026 2BDeV Studio Inc.
 
 2BSecret is an offline, recipient-locked (zero-trust) file encryptor: one device encrypts a file for a chosen other device, and only that device can decrypt it. It works without any server, by handing files over manually; if that is more convenient, the file can also travel through a **self-hosted mailbox server**, with **forward secrecy** (the server only ever sees opaque, encrypted bytes).
 
-> **Status:** 0.8.x (latest released source: 0.8.1). The program has been through an internal review and fuzzing (see [SECURITY.md](SECURITY.md)), but there is **no external, independent security audit and no formal protocol model yet.** Do not rely on it where a failure could endanger lives or carry legal consequences until that has happened.
+> **Status:** 0.8.x (latest release: 0.8.4). The program has been through an internal review and fuzzing (see [SECURITY.md](SECURITY.md)), but there is **no external, independent security audit and no formal protocol model yet.** Do not rely on it where a failure could endanger lives or carry legal consequences until that has happened.
 
 **Download:**
 
@@ -401,7 +429,8 @@ Check the SHA-256 of a file downloaded from the CDN; the hash is in `latest.json
 * **Since 0.7.0:** an optional **mailbox server** (`twobsecret-server`): account-less, stores only opaque bytes, behind TLS 1.3 with server-key pinning; the file goes into the recipient's mailbox.
 * **Since 0.8.0:** **forward secrecy (v7).** The recipient uploads one-time hybrid prekeys (X25519 + ML-KEM-768), the sender consumes one, and the recipient securely deletes the used secret half after a successful decryption. Afterwards the file cannot be decrypted even if the long-term key and the master password leak later.
 * **0.8.1:** internal security review and fuzzing (10 findings: 7 fixed, 2 partly, 1 documented).
-* **From the next release:** a completely rewritten interface (tabs, always-visible error reporting, built-in guide, lock overlay) and a **signed, on-request-only self-update**.
+* **0.8.2:** a completely rewritten interface (tabs, always-visible error indicator, built-in guide, lock overlay) and **signed, on-request-only self-update**.
+* **0.8.3–0.8.4:** a **contacts seal** (detects outside modification of `contacts.json`), **revocation certificates** (`.2brevoke`), **command-line use** (`twobsecret encrypt|decrypt|…`), a **progress bar and cancel** for large files, **folder encryption**, Linux desktop integration (`.desktop`, MIME, Dolphin), **CI** (tests, `cargo-deny`/`cargo-audit`, CodeQL, fuzz targets) and the **release-key rotation** (the old key leaked, see [SECURITY.md](SECURITY.md)).
 
 ## Usage
 
@@ -436,11 +465,21 @@ The master password can be changed at any time (`Change master password`); this 
 6. **Important:** a v7 file can be decrypted **only once** (the price of forward secrecy), so the decrypted result is the only copy: save it. The sender cannot reopen their own sent v7 file either, so keep the original.
 7. An upload token can be revoked with `Revoke`; a leaked invite can be shut out this way.
 
+**Command line, folders, seal, revocation (since 0.8.3)**
+
+* **Command line:** `twobsecret init`, `encrypt <file|folder> --to <name|fingerprint>… [--self] [--delete-original] [--only-verified]`, `decrypt <file.2brecip> [--allow-unknown] [--extract]`, `invite --name <name> --out <file>`, `import-invite`, `contacts`, `inspect`. The password is prompted (hidden) or supplied via `--password-file <file>` / `TWOBSECRET_PASSWORD_FILE`; it can **never** be given as a command-line argument, because it would show up in the process list. Another data directory: `--device-dir`. `init` also accepts only a strong password.
+* **Encrypting a folder:** `Select folder…` on the `Files` tab, or `twobsecret encrypt <folder> …`; the folder goes into a tar archive (symbolic links are skipped) and decryption with `--extract` (GUI: after decrypting) unpacks it. Unpacking rejects path traversal and links.
+* **Progress and cancel:** encryption and decryption run in the background, with a progress bar and a `Cancel` button in the UI; a cancelled run leaves no half-written output.
+* **Contacts seal:** next to `contacts.json` there is a seal protected by the operating system (`contacts.seal`). If the list is modified from outside, the app **does not load it and encryption stops** until you review the list on the `Contacts` tab and explicitly accept it (`I checked the list — accept it`). Updating from an older version shows this once.
+* **Revocation:** in the `Revocation` section of the `Contacts` tab you can prepare your own `.2brevoke` certificate in advance (a file signed with your own hybrid key that authenticates itself); keep it offline. If a contact loses their device, importing their certificate makes the app stop encrypting to that key and warn about files coming from it. The revocation list is sealed too.
+* **Linux desktop integration:** the `packaging/linux/` folder has a `.desktop` file, MIME types (`.2brecip`, `.2binvite`, `.2brevoke`), a Dolphin service menu and an install script; the `.deb` installs them too. For Windows: `packaging/windows/install-context-menu.ps1`.
+
 ## 🖥️ The interface (GUI)
 
 * **Tabs:** `Guide` (built-in guide in Hungarian and English), `Identity` (identity, password, backup), `Contacts` (invites, contacts, safety number), `Files` (encrypt, decrypt), `Server` (mailbox), `Settings` (settings, updates).
 * **Always-visible status bar:** the result of every action (success, warning, **error**) is colour-coded and shown at the bottom of the window, no scrolling needed. Errors do not vanish silently.
 * **Locking:** after 5 minutes of inactivity, or via `Lock now`, the passwords in memory are cleared. While locked, the UI is dimmed and **nothing is clickable except the master-password field, the `Identity` tab and the guide**; encrypting files or editing contacts is possible only after unlocking.
+* **Progress bar:** long operations (encrypting, decrypting) show a bar and a `Cancel` button; the UI does not freeze meanwhile.
 * **Dropping a file** onto the window selects it; save dialogs append the right extension automatically (e.g. `.2binvite`).
 
 ## 🔄 Self-update
@@ -452,7 +491,8 @@ The app looks for a new version **only on request** (`Settings` → `Updates` �
 * Protections: HTTPS only (no redirects, downloads only from the manifest's host), **only newer versions** are accepted (anti-rollback), the manifest **expires** (anti-freeze), size and hash checks, executable-header check.
 * On Linux the running file is replaced in place (the old version disappears, permissions are kept). If the app's folder is not writable (e.g. a `.deb` install under `/usr/bin`), the app saves the verified package to the Downloads folder and prints the install command (`sudo apt install …`). On Windows the old file stays as `.old` until the next start, then it is removed.
 * The server program (`twobsecret-server`) is not touched by self-update.
-* **Releasing (for the publisher):** `twobsecret-release keygen|sign|verify`; keep the secret `release.key` **offline**. The full procedure is in [UPDATES.md](UPDATES.md).
+* **Key rotation (0.8.4):** the secret half of the release key used up to 0.8.2 accidentally became public, so 0.8.4 knows only a **new key**. The 0.8.4 manifest was still signed with the old key so that installed old copies accept it; after that the old key was retired. If you run 0.8.2 or older, **please update**, and see [SECURITY.md](SECURITY.md).
+* **Releasing (for the publisher):** `twobsecret-release keygen|sign|verify`; keep the secret `release.key` **offline**. The full procedure is in [UPDATES.md](UPDATES.md). Keep the secret `release.key` **offline**, outside the repository.
 
 ## 🖧 Mailbox server (optional)
 
@@ -516,17 +556,22 @@ _"—" means no data for that version / not applicable._
 | **Chunk binding (v6)** | — | — | Each chunk's AAD: the SHA-256 of the header, the index and a "last chunk" flag; strict size and nonce checks; the file must end after the trailer. Truncation, reordering, appending and moving chunks under another header are detected |
 | **Unknown sender** | — | — | By default only files from known contacts are accepted; for an unknown sender the GUI offers to add them or to decrypt once. The output reaches its final location only after the full signature check; on failure the temporary file is removed |
 | **Windows privileges (manifest)** | — | `requireAdministrator` | `asInvoker` (no administrator rights requested) |
-| **Dependencies** | `windows-dpapi`, custom `hmac` | Platform‑specific: `windows-dpapi` (Windows) or `keyring` (others), uses `hkdf` crate | `windows-dpapi` 0.2 (Windows); `keyring` 3.6.3 (`linux-native-sync-persistent` + `crypto-rust` on Linux, `apple-native` on macOS, no OpenSSL); `hkdf`, `argon2`, `aes-gcm-siv`, `ml-kem` 0.3, `x25519-dalek` 2; since 0.6.0 also `ed25519-dalek` 2 and `ml-dsa` 0.1; since 0.7.0 `rustls` 0.23 (`ring`, TLS 1.3), `rcgen` 0.14, `x509-parser` 0.18, `rustls-pki-types`; from the next release `ureq` 2.12 (self-update) |
+| **Dependencies** | `windows-dpapi`, custom `hmac` | Platform‑specific: `windows-dpapi` (Windows) or `keyring` (others), uses `hkdf` crate | `windows-dpapi` 0.2 (Windows); `keyring` 3.6.3 (`linux-native-sync-persistent` + `crypto-rust` on Linux, `apple-native` on macOS, no OpenSSL); `hkdf`, `argon2`, `aes-gcm-siv`, `ml-kem` 0.3, `x25519-dalek` 2; since 0.6.0 also `ed25519-dalek` 2 and `ml-dsa` 0.1; since 0.7.0 `rustls` 0.23 (`ring`, TLS 1.3), `rcgen` 0.14, `x509-parser` 0.18, `rustls-pki-types`; since 0.8.2 `ureq` 2.12 (self-update); since 0.8.3 `rpassword` and `tar` (command line, folders) |
 | **Code organisation** | All in one `main.rs` | Separated `lib.rs` (logic) + `main.rs` (GUI entry) | `lib.rs` (identity, v5) + `sharing.rs` (signing, invite, contacts, v6/v7) + `prekey.rs` + `mailbox.rs` + `proto.rs` + `server.rs` + interface: `ui.rs`, `sharing_ui.rs`, `server_ui.rs`, `update_ui.rs` + `update.rs` + `main.rs` + `bin/twobsecret-server.rs`, `bin/twobsecret-release.rs` + `build.rs` (Windows resources) + `fuzz/` |
 | **Version in `build.rs`** | Hardcoded | Reads `CARGO_PKG_VERSION` automatically | `winres` takes the version from `Cargo.toml` and embeds the manifest; also works when cross-compiling (Linux → Windows, MinGW) |
-| **Tests** | None | `tests_windows_gui.rs`, `cross_platform.rs` (functional + property-based) | Those + v5 wrong-recipient rejection, chunk-reorder detection, multi-chunk (> 1 MiB) round trip, fingerprint and identity-protection tests, plus the Phase 0 tests: password strength, atomic writes, backup/restore and tampered-backup rejection, verification before delete, secure delete (with a timeout), auto-lock; the Phase 1 tests: Padmé properties, safety number, hybrid signature (both halves required), identity upgrade and backup v2/v1, detection of tampered invites and contacts, v6 round trip to several recipients over many sizes, detection of 20 kinds of tampering (header, chunks, signature, truncation, appending, reordering), signature swapping, the unknown-sender policy, the recipient limit; Phase 2–4 tests: server (quotas, expiry, tokens, concurrency, TLS-exporter-bound login, pin mismatch, path traversal, malformed frames), prekeys (replay, modified slot, exhaustion, unknown sender), v7 round trips, mutation fuzzing and `cargo-fuzz` targets; in the next release self-update (signature, expiry, rollback, hash) and interface tests |
+| **Tests** | None | `tests_windows_gui.rs`, `cross_platform.rs` (functional + property-based) | Those + v5 wrong-recipient rejection, chunk-reorder detection, multi-chunk (> 1 MiB) round trip, fingerprint and identity-protection tests, plus the Phase 0 tests: password strength, atomic writes, backup/restore and tampered-backup rejection, verification before delete, secure delete (with a timeout), auto-lock; the Phase 1 tests: Padmé properties, safety number, hybrid signature (both halves required), identity upgrade and backup v2/v1, detection of tampered invites and contacts, v6 round trip to several recipients over many sizes, detection of 20 kinds of tampering (header, chunks, signature, truncation, appending, reordering), signature swapping, the unknown-sender policy, the recipient limit; Phase 2–4 tests: server (quotas, expiry, tokens, concurrency, TLS-exporter-bound login, pin mismatch, path traversal, malformed frames), prekeys (replay, modified slot, exhaustion, unknown sender), v7 round trips, mutation fuzzing and `cargo-fuzz` targets; in the 0.8.2 self-update (signature, expiry, rollback, hash) and interface tests |
 | **Forward secrecy (v7)** | — | — | One-time hybrid prekeys (X25519 + ML-KEM-768) authenticated by the recipient's hybrid identity signature; the receiver securely deletes the used secret half after a successful, complete verification. No slot for the long-term key or the sender. Mode: `Required` (default) / `Preferred` / `Off` |
 | **Mailbox server (0.7.0)** | — | — | `twobsecret-server`: account-less, stores only opaque bytes; TLS 1.3 + SPKI pin (no CA); challenge-response login bound to the TLS exporter value; 256-bit upload tokens (the server stores only the hash, revocable); quotas; 7-day expiry; no log by default |
 | **Transport protocol** | — | — | Own length-prefixed JSON + body framing (ALPN `2bsp/1`) with no HTTP parser; every frame bounded (JSON 16 KiB, part 4 MiB); strict identifier validation (32 lowercase hex characters) |
 | **Server hardening (0.8.1)** | — | — | Total deadlines (handshake 10 s, request 60 s, body 180 s), per-IP connection limit, slowing and banning of failed logins, per-mailbox file-count limit; the client does not trust the server's file descriptions |
 | **Fuzzing and internal review (0.8.1)** | — | — | Independent internal review (10 findings: 7 fixed, 2 partly, 1 documented), mutation tests, `cargo-fuzz` (about 6 M executions, no failures). Not an external audit |
-| **Interface (GUI, next release)** | — | — | Tabs (`Guide`, `Identity`, `Contacts`, `Files`, `Server`, `Settings`), always-visible colour-coded status bar, built-in guide, file drop; while locked the UI is dimmed and only the master-password field, the `Identity` tab and the guide are usable |
-| **Self-update (next release)** | — | — | On request only, with one-time consent; manifest with a hybrid (Ed25519 + ML-DSA-65) signature; release-note and file-format warnings; HTTPS only, newer versions only, expiring manifest, hash/size checks; replaces in place on Linux or prints the install command |
+| **Interface (GUI, 0.8.2)** | — | — | Tabs (`Guide`, `Identity`, `Contacts`, `Files`, `Server`, `Settings`), always-visible colour-coded status bar, built-in guide, file drop; while locked the UI is dimmed and only the master-password field, the `Identity` tab and the guide are usable |
+| **Self-update (0.8.2)** | — | — | On request only, with one-time consent; manifest with a hybrid (Ed25519 + ML-DSA-65) signature; release-note and file-format warnings; HTTPS only, newer versions only, expiring manifest, hash/size checks; replaces in place on Linux or prints the install command |
+| **Contacts seal (0.8.3)** | — | — | A domain-separated SHA-256 digest of `contacts.json`, protected by the operating system (`contacts.seal`); on a mismatch or a missing seal the list is not loaded and encryption stops (fail-closed) until the user explicitly accepts it |
+| **Revocation certificate (0.8.3)** | — | — | `.2brevoke`: a file signed with one's own hybrid key that authenticates itself; once imported the app no longer encrypts to that key and warns about files from it; sealed list |
+| **Command line and folders (0.8.3)** | — | — | `init`, `encrypt`, `decrypt`, `invite`, `import-invite`, `contacts`, `inspect`; the password is never an argument; a folder goes in as a tar archive (links skipped), unpacking rejects path traversal and links |
+| **Progress and cancel (0.8.3)** | — | — | A thread-local progress/cancel hook: the public crypto function signatures did not change; a cancelled run leaves no half-written output |
+| **CI (0.8.3–0.8.4)** | — | — | GitHub Actions: tests on Linux (`dbus-run-session` + `gnome-keyring`) and Windows, `clippy` (correctness/suspicious), `cargo-deny`, `cargo-audit`, CodeQL, `cargo-fuzz` targets, Dependabot |
 
 ## ✅ What the new versions fix
 
@@ -567,14 +612,23 @@ _"—" means no data for that version / not applicable._
 * **Minimal attack surface:** no HTTP parser, every frame is bounded, identifiers are strictly validated, and filename/sender/recipient never reach the server.
 * **Fuzzed parsers:** frames, JSON types, the v6/v7 header and the invite are covered by mutation tests and `cargo-fuzz`.
 
-### Interface and updates (from the next release)
+### Interface and updates (since 0.8.2)
 * **Errors are visible:** a colour-coded, always-visible status bar; no "silent" failures.
 * **Built-in guide** and simpler handling; while locked, nothing but the password field is usable.
 * **Signed, on-request self-update** with release-note and file-format warnings, rollback and freeze protection.
 
 ## 📜 Changelog
 
-### Next release (after 0.8.1): new interface and self-update
+### 0.8.3–0.8.4 (after 0.8.2): security gaps, usability, CI, key rotation
+* **New: contacts seal** (`contacts.seal`) with explicit acceptance; **new: revocation certificates** (`.2brevoke`, `revocations.json/.seal`).
+* **New: command-line use** (`init`, `encrypt`, `decrypt`, `invite`, `import-invite`, `contacts`, `inspect`) and **folder encryption** (tar, links skipped, safe unpacking).
+* **New: progress bar and cancel**, encryption/decryption run on a background thread.
+* **New:** Linux desktop integration (`.desktop`, MIME, Dolphin) and a Windows context-menu script; key-management documentation (`docs/KEY-MANAGEMENT.md`).
+* **New: CI** (GitHub Actions: tests, `clippy`, `cargo-deny`, `cargo-audit`, CodeQL, fuzz targets, Dependabot). `cargo update` fixed the `ctutils` and `url` advisories; the `webbrowser` (RUSTSEC-2026-0257) and `curve25519-dalek` AVX-512 (RUSTSEC-2026-0620) notices are documented exceptions.
+* **Key rotation:** the secret half of the update-signing key had been in the public repository; 0.8.4 knows a new key, and the transitional manifest was still signed with the old one (`release.sh --transition-key`). The release script now defaults to `~/release.key`, outside the repository.
+* New dependencies: `rpassword`, `tar`. `Cargo.lock` changed, use a `--locked` build.
+
+### 0.8.2: new interface and self-update
 * **New: the whole interface rewritten** (`ui.rs`): tabs, always-visible colour-coded status bar, built-in Hungarian/English guide, file drop, lock overlay (while locked only the password field, the `Identity` tab and the guide are usable).
 * **Fixed:** saving/importing the invite (the save dialog appends `.2binvite`, the import does not filter by extension, errors are shown).
 * **New: self-update** (`update.rs`, `update_ui.rs`, `update_keys.rs`): signed manifest (Ed25519 + ML-DSA-65), on request only and with one-time consent, release-note and file-format warnings, hash/size verification, newer versions only, expiring manifest, in-place replacement on Linux or a printed install command.
@@ -652,7 +706,7 @@ Changed between 0.5.0 and 0.6.0 (Phase 0):
 ## 📦 What stayed the same
 * The high-level cryptography: AES‑256‑GCM‑SIV for content, X25519 (now alongside ML-KEM-768).
 * The chunking mechanism (1 MiB blocks, `nonce_from_index`) is essentially the same.
-* The GUI is still built on `eframe` / `egui` 0.27; the interface itself is completely rewritten in the next release (see above).
+* The GUI is still built on `eframe` / `egui` 0.27; the interface itself was completely rewritten in 0.8.2 (see above).
 
 ## 🛠️ Building
 
@@ -695,8 +749,9 @@ cargo test --release --locked
 ```
 
 * **Use `--release`:** Argon2 (256 MiB) is very slow in a debug build and a full run takes minutes; in release mode it is fast.
-* The original test files (`tests/tests_windows_gui.rs`, `tests/cross_platform.rs`) are unchanged. The tests cover encryption and its properties (v5–v7 round trips, tamper detection, truncation, reordering, signature swapping), password strength, atomic writes, backup, secure deletion, the unknown-sender rule, the server (quotas, expiry, tokens, concurrency, replay, path traversal, malformed frames), prekeys (replay, modified slot, unknown sender, exhaustion), self-update (signature, expiry, rollback, hash, extension check) and the interface (every tab renders in every state).
+* Currently 99 unit and 36 integration tests run. The original test files (`tests/tests_windows_gui.rs`, `tests/cross_platform.rs`) are unchanged. The tests cover encryption and its properties (v5–v7 round trips, tamper detection, truncation, reordering, signature swapping), password strength, atomic writes, backup, secure deletion, the unknown-sender rule, the server (quotas, expiry, tokens, concurrency, replay, path traversal, malformed frames), prekeys (replay, modified slot, unknown sender, exhaustion), self-update (signature, expiry, rollback, hash, extension check) and the interface (every tab renders in every state), the seal, revocation and the command line (file and folder round trips).
 * Tests that need the key store skip themselves automatically when the OS credential store is not available. A full run needs a working Secret Service / Keychain / DPAPI. On headless Linux that means `dbus-run-session` and `gnome-keyring-daemon`.
+* **CI:** the workflows in `.github/workflows` run the tests, the dependency audit and CodeQL on every change; the `fuzz/` targets (`cargo-fuzz`) are started by hand.
 * **Fuzzing:** the mutation tests are part of `cargo test`. Coverage-guided runs are manual: `cargo +nightly fuzz run request_frame` (from the `fuzz/` folder; targets: `request_frame`, `v6_header`, `json_types`, `invite_file`).
 * **Manual test with two users on one machine:** start two profiles with different data directories, e.g. `XDG_DATA_HOME=~/test-alice ./target/release/twobsecret` and `XDG_DATA_HOME=~/test-bob ./target/release/twobsecret`, plus a local `twobsecret-server` on `127.0.0.1`.
 * **Trying an update locally:** with the `TWOBSECRET_UPDATE_URL` environment variable (HTTPS or loopback HTTP only); see [UPDATES.md](UPDATES.md).
@@ -711,11 +766,11 @@ cargo test --release --locked
 * **Unused prekeys** stay on disk with their secret halves until they expire (45 days); anyone with access to the machine and the master password in that window can obtain the keys for files not yet sent. If you suspect compromise, the local prekeys can be discarded.
 * **A server can withhold prekeys** (denial of service); in `Preferred` mode that can force a downgrade. It cannot forge them. Hence the default is `Required`.
 * **The signature is non-repudiable:** the sender's signature is proof that they sent the file (no deniability).
-* **`contacts.json` has no integrity protection against a local attacker:** whoever can write to your profile folder can swap a contact's keys. Loading checks the fingerprint, but a coordinated swap needs the attacker on the local machine (where DPAPI/keyring does not help either). Plan: sign/MAC the list with the identity key.
+* **`contacts.json` is protected by a seal (since 0.8.3),** but the seal rests on the operating system's protection: malware running as your own user (with access to DPAPI/keyring) can rewrite the seal too. Outside modification (another account, a write to disk, a sync tool) is detected, though, and the list is not loaded.
 * **The sender's stated name is not authenticated:** the contact's label counts, the name in the file is informational; identification rests on the fingerprint.
-* **No device revocation:** a lost or compromised identity must be removed by hand from your partners' contacts. (Upload tokens can be revoked.)
+* **Revocation relies on a certificate prepared in advance:** the key's owner must create the `.2brevoke` file **before** trouble and get it to their partners; without one, partners still have to delete the contact by hand. (Upload tokens can be revoked separately.)
 * **The ML-DSA signature is the deterministic variant** (allowed by FIPS 204); domain separation is in the signed message prefix. The `ml-kem`, `ml-dsa` and `ed25519-dalek` crates are relatively new, but thanks to the hybrid construction both the classical and the post-quantum part are required.
-* **The password-strength check is a simple heuristic** (length, patterns, common words, estimated entropy), not a full estimator (e.g. zxcvbn), and it is enforced in the GUI only. The protection of the private key ultimately depends on the password.
+* **The password-strength check is a simple heuristic** (length, patterns, common words, estimated entropy), not a full estimator (e.g. zxcvbn), and it is enforced in the GUI and in the command-line `init` only. The protection of the private key ultimately depends on the password.
 * **DPAPI/keyring does not protect** against malware running as the same user; only the master password does. The key is not bound to a TPM/hardware.
 * **Backup is manual:** make it with `Export identity backup…` and keep it safe; the backup is protected by a separate password, so make that strong too.
 * **Secure delete:** `secure_delete_file` overwrites the file twice (random bytes, then zeros), which works against file-system level recovery but is not guaranteed physically on wear-levelled SSDs; forward secrecy therefore rests on software deletion.
@@ -728,7 +783,7 @@ cargo test --release --locked
 * **A single lock on the server's metadata:** meant for light load, not scalable; heavy operation would need a database. The admin commands (`enroll`, `delete-mailbox`) write the data directory without a file lock while the server is running (rare race, low risk).
 
 **Self-update**
-* **The secret release key is the weak point:** whoever obtains it can sign a malicious update. Keep it offline and back it up; if it is lost you cannot publish updates with the old key.
+* **The secret release key is the weak point:** whoever obtains it can sign a malicious update. **The secret half of the key used up to 0.8.2 was public in the repository, so it was replaced (0.8.4);** 0.8.2 and older copies keep trusting the old key until they update to 0.8.4, and an attacker would also need write access to the CDN. The new key is kept offline, outside the repository; if it is lost no update can be published.
 * The updater is **less exercised on Windows**: the automated tests run on Linux, the Windows branch (`.old` rename) needs a manual check.
 * Key rotation happens through a new release signed with the old key; the app has no other key-change mechanism.
 * Self-update reveals your IP address and the app version (`User-Agent`) to the CDN, nothing else.
@@ -736,10 +791,11 @@ cargo test --release --locked
 **Plans**
 * An external, independent security audit and a **formal model** of the protocol (Tamarin/ProVerif).
 * **Hybrid post-quantum TLS** (by changing the crypto provider).
-* **Hardware key storage** (TPM / Secure Enclave), integrity protection of `contacts.json`, device revocation.
+* **Hardware key storage** (TPM / Secure Enclave).
+* A demo of the server on a cheap, low-power device (e.g. ESP32).
 * Keep tracking the state of the `ml-kem` and `ml-dsa` crates; run `cargo audit` before releases.
 
 ## 🛡️ Security reports and license
-Please **do not report security bugs in a public issue**: see [SECURITY.md](SECURITY.md) (email: info@2bdevon.top, or a GitHub private advisory). Supported version: 0.8.x (latest 0.8.1).
+Please **do not report security bugs in a public issue**: see [SECURITY.md](SECURITY.md) (email: info@2bdevon.top, or a GitHub private advisory). Supported version: 0.8.x (latest 0.8.4). **The update-signing key of 0.8.2 and older releases leaked, see [SECURITY.md](SECURITY.md); please update to 0.8.4.**
 
 License: MIT (see the [LICENSE](LICENSE) file), © 2026 2BDeV Studio Inc.
