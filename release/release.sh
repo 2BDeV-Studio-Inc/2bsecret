@@ -13,7 +13,9 @@
 # Kapcsolók:
 #   --notes FÁJL       újdonságok            (alap: notes.txt)
 #   --warnings FÁJL    figyelmeztetések      (alap: warnings.txt, ha létezik)
-#   --key FÁJL         titkos kiadási kulcs  (alap: release.key)
+#   --key FÁJL         titkos kiadási kulcs  (alap: ~/release.key, a repón KÍVÜL; vagy RELEASE_KEY)
+#   --transition-key F kulcscsere: a jegyzéket EZZEL (a régi, a már telepített példányok által
+#                      ismert) kulccsal írja alá, miközben a programba az új --key kerül.
 #   --base-url URL     a CDN mappa címe      (alap: https://cdn.2bdevon.top/2bsecret)
 #   --windows-exe FÁJL egy Windowson fordított twobsecret.exe is kerüljön a jegyzékbe
 #   --skip-tests       a tesztek kihagyása (nem ajánlott)
@@ -30,7 +32,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TPL="$ROOT/release"
 cd "$ROOT"
 
-KEY="$ROOT/release.key"
+KEY="${RELEASE_KEY:-$HOME/release.key}"
+TRANSITION_KEY=""
 NOTES="$ROOT/notes.txt"
 WARNINGS="$ROOT/warnings.txt"
 BASE_URL="https://cdn.2bdevon.top/2bsecret"
@@ -45,6 +48,7 @@ while [ $# -gt 0 ]; do
     --notes) NOTES="$2"; shift 2 ;;
     --warnings) WARNINGS="$2"; shift 2 ;;
     --key) KEY="$2"; shift 2 ;;
+    --transition-key) TRANSITION_KEY="$2"; shift 2 ;;
     --base-url) BASE_URL="${2%/}"; shift 2 ;;
     --windows-exe) WIN_EXE="$2"; shift 2 ;;
     --skip-tests) SKIP_TESTS=1; shift ;;
@@ -70,6 +74,7 @@ command -v sha256sum >/dev/null || die "A sha256sum hiányzik."
 cargo deb --version >/dev/null 2>&1 || die "A cargo-deb hiányzik. Telepítés: cargo install cargo-deb"
 [ -f "$TPL/install.sh.tpl" ] && [ -f "$TPL/index.html.tpl" ] || die "Hiányoznak a sablonok a $TPL mappából."
 [ -f "$KEY" ] || die "Nincs kiadási kulcs: $KEY (létrehozás: cargo run --release --bin twobsecret-release -- keygen --out release.key)"
+[ -z "$TRANSITION_KEY" ] || [ -f "$TRANSITION_KEY" ] || die "Nincs átmeneti kulcs: $TRANSITION_KEY"
 [ -f "$NOTES" ] || die "Nincs újdonság-fájl: $NOTES (soronként egy újdonság)."
 if [ ! -f "$WARNINGS" ]; then warn "Nincs figyelmeztetés-fájl ($WARNINGS), figyelmeztetés nélkül adom ki."; WARNINGS=""; fi
 [ -z "$WIN_EXE" ] || [ -f "$WIN_EXE" ] || die "Nem találom a Windows exe-t: $WIN_EXE"
@@ -90,6 +95,15 @@ if [ "$DRY" = 0 ]; then
   Futtasd: cargo run --release --bin twobsecret-release -- pubkeys --key release.key
   és másold az eredményt a src/update_keys.rs UPDATE_KEYS tömbjébe."
   ok "A release.key megegyezik a programba fordított kulccsal."
+  if [ -n "$TRANSITION_KEY" ]; then
+    OLD_ED="$("$TOOL" pubkeys --key "$TRANSITION_KEY" | grep -o '"[A-Za-z0-9+/=]\{40,\}"' | sed -n 1p | tr -d '"')"
+    [ -n "$OLD_ED" ] || die "Az átmeneti kulcs nem olvasható."
+    [ "$OLD_ED" != "$ED_PK" ] || die "Az --transition-key ugyanaz, mint a --key: ilyenkor nincs szükség rá."
+    if grep -qF "$OLD_ED" src/update_keys.rs; then
+      die "A régi (átmeneti) kulcs még benne van a src/update_keys.rs fájlban: a kicserélendő kulcsot onnan ki kell venni, különben az új verzió is megbízna benne."
+    fi
+    warn "ÁTMENETI KIADÁS: a latest.json a régi kulccsal lesz aláírva, hogy a régi példányok elfogadják; az új verzió már csak az új kulcsot ismeri."
+  fi
 else
   TOOL="$ROOT/target/release/twobsecret-release"
 fi
@@ -128,13 +142,14 @@ else
   fi
   run mkdir -p "$OUT"
 
-  SIGN=("$TOOL" sign --key "$KEY" --version "$VERSION" --base-url "$BASE_URL"
+  SIGN_KEY="${TRANSITION_KEY:-$KEY}"
+  SIGN=("$TOOL" sign --key "$SIGN_KEY" --version "$VERSION" --base-url "$BASE_URL"
         --artifact "linux-x86_64:binary=$BIN" --artifact "linux-x86_64:deb=$DEB"
         --notes "$NOTES" --out "$OUT/latest.json")
   [ -z "$WARNINGS" ] || SIGN+=(--warnings "$WARNINGS")
   [ -z "$WIN_EXE" ] || SIGN+=(--artifact "windows-x86_64:binary=$WIN_EXE")
   run "${SIGN[@]}"
-  run "$TOOL" verify --key "$KEY" --file "$OUT/latest.json"
+  run "$TOOL" verify --key "$SIGN_KEY" --file "$OUT/latest.json"
 
   # ---- 4. a feltöltendő mappa összeállítása -----------------------------------
   say "4. Kimeneti mappa: $OUT"

@@ -1,9 +1,10 @@
 [package]
 name = "twobsecret"
-version = "0.8.3"
+version = "0.8.4"
 edition = "2021"
 authors = ["2BDeV_Studio <info@2bdevon.top>"]
 license = "MIT"
+description = "Post-quantum hybrid file encryption with a graphical interface"
 
 [build-dependencies]
 winres = "0.1"
