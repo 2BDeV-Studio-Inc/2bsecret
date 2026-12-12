@@ -203,6 +203,9 @@ csoportnak küldhet, és az admin mindezt távolról is kezelheti.
   a `twobsecret recover --share ...` offline gépen fejt vissza. Teszt: megosztás/újraegyesítés, hibás részek, kevés rész.
 - Elveszett eszköz kezelése: új eszköz újra beléptetve a régi fájlokat csak más eszköz vagy a helyreállítás tudja megnyitni.
 
+### 4.2b Külön TOTP-kulcs
+A 3a a TOTP-titkokat a szerver TLS-kulcsából levezetett kulccsal titkosítja, ezért a TLS-kulcs cseréje minden dolgozónál *Reset 2FA*-t von maga után. Itt külön `twofa.key` jön (átkódolással a régi kulcsról, amíg az megvan).
+
 ### 4.3 Hardveres kulcsvédelem és erős hitelesítés
 - Kutatási lépés: FIDO2/CTAP2 `hmac-secret` a helyi feloldáshoz (PIN kiváltása), Windows Hello / TPM 2.0 pecsételés. Függőségeket csak
   `cargo-deny`/`cargo-audit` átvilágítással (ellátási lánc). A WebAuthn böngésző-fogalmaira (origin) nincs szükség; natív CTAP2 elég,

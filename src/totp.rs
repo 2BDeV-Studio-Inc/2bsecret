@@ -92,9 +92,31 @@ pub fn normalize_code(input: &str) -> Option<String> {
 /// (visszajátszás). Mindhárom jelöltet mindig kiszámoljuk és összevetjük, így a futásidő nem
 /// függ attól, melyik (ha bármelyik) egyezett.
 pub fn verify_code(secret: &[u8], code: &str, now: u64, last_step: u64) -> Option<u64> {
-    let code = normalize_code(code)?;
+    match check_code(secret, code, now, last_step) {
+        CodeCheck::Accepted(step) => Some(step),
+        _ => None,
+    }
+}
+
+/// A kódellenőrzés eredménye.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeCheck {
+    /// Jó és friss kód: ez a lépés lesz az utolsó elfogadott.
+    Accepted(u64),
+    /// Jó kód, de egy már elfogadott (vagy korábbi) lépésé: visszajátszás vagy dupla beküldés.
+    /// Nem hibás próba (a kód ismerete nélkül ide nem lehet jutni), de belépést sem ad.
+    AlreadyUsed,
+    /// Rossz kód (vagy rossz formátum): hibás próbának számít.
+    Wrong,
+}
+
+/// Mint a [`verify_code`], de megkülönbözteti a már felhasznált jó kódot a rossztól. A tűrésablak
+/// mindhárom lépését mindig kiszámoljuk és állandó időben hasonlítjuk össze.
+pub fn check_code(secret: &[u8], code: &str, now: u64, last_step: u64) -> CodeCheck {
+    let Some(code) = normalize_code(code) else { return CodeCheck::Wrong };
     let now_step = step_of(now);
     let mut accepted: Option<u64> = None;
+    let mut used = false;
     for delta in [-1i64, 0, 1] {
         let step = (now_step as i64 + delta).max(0) as u64;
         let cand = hotp(Alg::Sha1, secret, step, DIGITS);
@@ -103,8 +125,13 @@ pub fn verify_code(secret: &[u8], code: &str, now: u64, last_step: u64) -> Optio
         if eq && fresh && accepted.is_none() {
             accepted = Some(step);
         }
+        used |= eq && !fresh;
     }
-    accepted
+    match accepted {
+        Some(step) => CodeCheck::Accepted(step),
+        None if used => CodeCheck::AlreadyUsed,
+        None => CodeCheck::Wrong,
+    }
 }
 
 /// Új, véletlen titok.
@@ -362,6 +389,40 @@ mod tests {
         }
         // Más titok.
         assert_eq!(verify_code(b"another secret 12345", &c, now, 0), None);
+        // A felhasznált jó kód nem hibás próba, a rossz igen.
+        assert_eq!(check_code(s, &code(st), now, st), CodeCheck::AlreadyUsed);
+        assert_eq!(check_code(s, &code(st - 1), now, st), CodeCheck::AlreadyUsed);
+        assert_eq!(check_code(s, &code(st + 2), now, st), CodeCheck::Wrong);
+        assert_eq!(check_code(s, "abc", now, st), CodeCheck::Wrong);
+    }
+
+    /// Óraeltérés: a telefon órája egy lépéssel siet vagy késik. A visszajátszás-védelem nem
+    /// utasíthatja el a következő jó kódot attól, hogy az előzőt a +1 (vagy −1) lépésből fogadtuk el.
+    #[test]
+    fn clock_skew_does_not_break_replay_protection() {
+        let s = RFC_SECRET;
+        let code = |step: u64| hotp(Alg::Sha1, s, step, DIGITS);
+        let t0 = 1_800_000_000u64; // lépéshatár
+        let st = step_of(t0);
+        for skew in [-1i64, 1] {
+            // A telefon a valós lépés + skew kódját mutatja.
+            let phone = |t: u64| (step_of(t) as i64 + skew) as u64;
+            let mut last = 0;
+            for k in 0..5u64 {
+                let t = t0 + k * STEP_SECS + 7;
+                let got = verify_code(s, &code(phone(t)), t, last);
+                assert_eq!(got, Some(phone(t)), "skew {skew}, login {k}");
+                last = got.unwrap();
+            }
+            // Ugyanabban a lépésben másodszor ugyanaz a kód: felhasznált, nem hibás.
+            let t = t0 + 4 * STEP_SECS + 20;
+            assert_eq!(check_code(s, &code(phone(t)), t, last), CodeCheck::AlreadyUsed);
+        }
+        // +1-ből elfogadott kód után a telefon órája helyreáll: a következő lépéstől újra megy.
+        let last = st + 1;
+        assert_eq!(check_code(s, &code(st), t0 + 5, last), CodeCheck::AlreadyUsed);
+        assert_eq!(verify_code(s, &code(st + 2), t0 + STEP_SECS + 5, last), Some(st + 2));
+        assert_eq!(verify_code(s, &code(st + 2), t0 + 2 * STEP_SECS + 5, last), Some(st + 2));
     }
 
     #[test]

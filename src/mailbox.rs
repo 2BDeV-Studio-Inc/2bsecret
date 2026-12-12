@@ -231,6 +231,7 @@ fn check_ok(r: Response) -> Result<Response> {
         Some(E_RATE) => "Too many attempts; wait a few minutes and try again.",
         Some(E_TOTP_REQUIRED) => "This server requires your two-factor code (Server tab → Two-factor login).",
         Some(E_TOTP_ENROLLED) => "Two-factor login is already set up for you; ask the administrator to reset it if you lost it.",
+        Some(E_TOTP_USED) => "This code was already used; wait for the next code in your authenticator app.",
         Some(E_TOTP_RESET) => "Your two-factor login cannot be used any more; ask the administrator to reset it (Reset 2FA).",
         _ => "The server reported an error.",
     };
@@ -3188,6 +3189,10 @@ mod phase2_tests {
         (0..1000u32).map(|i| format!("{:06}", i * 7919 % 1_000_000)).find(|c| !valid.contains(c)).unwrap()
     }
 
+    fn srv_state_clear(env: &Env) {
+        env.srv.as_ref().unwrap().state().clear_throttle();
+    }
+
     fn code_at(secret: &[u8], step: u64) -> String {
         crate::totp::hotp(crate::totp::Alg::Sha1, secret, step, crate::totp::DIGITS)
     }
@@ -3261,7 +3266,35 @@ mod phase2_tests {
         // Visszajátszás: a már elfogadott lépés kódja nem jó újra (más kapcsolaton sem).
         let mut i3 = open(&pa, &ka);
         let e = i3.conn.call(&Request::TotpVerify { code: code_at(&secret, step) }).unwrap_err();
-        assert_eq!(code_of(e), E_UNAUTHORIZED, "replayed code accepted");
+        assert_eq!(code_of(e), E_TOTP_USED, "replayed code accepted");
+        // …és nem számít hibás próbának.
+        let rec_path = data.join("totp").join(format!("{anna_id}.json"));
+        assert_eq!(crate::totp::TotpRecord::parse(&fs::read(&rec_path).unwrap()).unwrap().fails, 0);
+
+        // Zárolás mint DoS: Anna számlálóját csak Anna MAK-jával hitelesített kapcsolat érheti el.
+        // Hitelesítetlen kapcsolat, egy másik dolgozó és egy személyes postaláda tetszőleges számú
+        // rossz kódja sem számít Anna hibás próbái közé, és nem zárolja ki őt.
+        let fails = || crate::totp::TotpRecord::parse(&fs::read(&rec_path).unwrap()).unwrap().fails;
+        srv_state_clear(&env);
+        for _ in 0..2 * crate::totp::MAX_FAILS {
+            let mut c = Conn::open(&env.addr(), &env.pins()).unwrap();
+            let e = c.call(&Request::TotpVerify { code: wrong_code(&secret) }).unwrap_err();
+            assert_ne!(code_of(e), E_TOTP_USED);
+        }
+        srv_state_clear(&env);
+        let mut ib2 = open(&pb, &kb); // Béla: még nincs TOTP-ja, a kérés csak a sajátjára vonatkozhat
+        for _ in 0..2 * crate::totp::MAX_FAILS {
+            let e = ib2.conn.call(&Request::TotpVerify { code: wrong_code(&secret) }).unwrap_err();
+            assert_eq!(code_of(e), E_NOT_FOUND);
+        }
+        let mut ip2 = open(&pp, &kp);
+        for _ in 0..2 * crate::totp::MAX_FAILS {
+            let e = ip2.conn.call(&Request::TotpVerify { code: wrong_code(&secret) }).unwrap_err();
+            assert_eq!(code_of(e), E_NOT_FOUND);
+        }
+        srv_state_clear(&env);
+        assert_eq!(fails(), 0, "someone else's attempts counted against Anna");
+        assert_eq!(twofa::state_of(&data, &anna_id), twofa::TwoFaState::Active);
         // A következő lépés kódja (a tűrésablakon belül) jó.
         let mut i4 = open(&pa, &ka);
         i4.conn.call(&Request::TotpVerify { code: code_at(&secret, step + 1) }).unwrap();

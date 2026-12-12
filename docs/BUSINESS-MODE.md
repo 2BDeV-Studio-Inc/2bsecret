@@ -230,7 +230,12 @@ kódja is kell. **A TOTP a szerver felé azonosít, a helyi privát kulcsot nem 
 * SHA-1, 30 mp, 6 számjegy, ±1 lépés tűrés. A kódokat **állandó idejű összehasonlítás** veti össze, és a tűrésablak
   mindhárom lépését mindig kiszámoljuk.
 * **Visszajátszás ellen:** dolgozónként csak a legutóbb elfogadottnál nagyobb időlépés fogadható el, így egy kód
-  másik eszközről sem használható kétszer.
+  másik eszközről sem használható kétszer. Egy már felhasznált jó kód külön választ kap (`totp_code_used`: „várd meg a
+  következő kódot”), és nem számít hibás próbának. Az óraeltérést a ±1 lépés tűrés kezeli: ha egy kódot a +1 lépésből
+  fogadtunk el, a következő lépés kódja ugyanúgy jó (teszt: `clock_skew_does_not_break_replay_protection`).
+* **Ki próbálkozhat:** TOTP-kódot csak a dolgozó saját postaládakulcsával (MAK) hitelesített kapcsolat küldhet, a
+  számláló a hitelesítés mögött van. Hitelesítetlen kapcsolat, más dolgozó vagy személyes postaláda rossz kódjai nem
+  számítanak bele (teszt a `src/mailbox.rs`-ben).
 * **Zárolás:** dolgozónként 5 hibás kód után 15 perc. Zárolt állapotban a szerver a kódot **meg sem nézi**, és jó
   vagy rossz kódra ugyanazt feleli (`rate_limited`), így a zárolás alatt beküldött kódokból nem derül ki semmi.
   Ehhez jön a meglévő IP-nkénti lassítás és tiltás. TOTP-t csak sikeres postaláda-belépés után lehet próbálni.

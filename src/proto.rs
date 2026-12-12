@@ -203,6 +203,9 @@ pub const E_TOTP_REQUIRED: &str = "totp_required";
 pub const E_TOTP_ENROLLED: &str = "totp_enrolled";
 /// A TOTP-rekord nem használható (sérült, vagy megváltozott a szerverkulcs): „Reset 2FA” kell.
 pub const E_TOTP_RESET: &str = "totp_reset_needed";
+/// A kód jó, de már felhasználták (ugyanabban a 30 mp-es lépésben): a következőt kell beírni.
+/// Nem számít hibás próbának.
+pub const E_TOTP_USED: &str = "totp_code_used";
 
 // ───────────────────────── Keretezés ─────────────────────────
 

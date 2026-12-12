@@ -297,14 +297,17 @@ impl ServerState {
                 return reply(Response::err(E_TOTP_RESET));
             }
         };
-        match t::verify_code(&secret, code, now, rec.last_step) {
-            Some(step) => {
+        match t::check_code(&secret, code, now, rec.last_step) {
+            t::CodeCheck::Accepted(step) => {
                 rec.record_success(step);
                 save_record(&self.dir, &staff_id, &rec)?;
                 let info = self.issue_ticket(sess, &mid, &staff_id, &rec.generation);
                 reply(Response { totp: Some(info), ..Response::ok() })
             }
-            None => {
+            // Már felhasznált jó kód (dupla beküldés, másik eszköz ugyanabban a lépésben): nem ad
+            // belépést, és nem is hibás próba, mert a kód ismerete nélkül ide nem lehet jutni.
+            t::CodeCheck::AlreadyUsed => reply(Response::err(E_TOTP_USED)),
+            t::CodeCheck::Wrong => {
                 rec.record_failure(now);
                 save_record(&self.dir, &staff_id, &rec)?;
                 self.fail(sess.peer);
