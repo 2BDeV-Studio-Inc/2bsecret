@@ -7,6 +7,7 @@ use crate::mailbox::{
     adopt_server_org, forget_org, load_org_people, load_org_state, search_org_people, OrgPeople, load_server_profile, replenish_prekeys,
     revoke_issued_token, send_via_server_opts, submit_org_identity, sync_org_directory, ForwardSecrecy,
     Inbox, IssuedToken, OrgState, OrgSyncReport, SendReport, ServerProfile, PIN_FROM_SERVER,
+    is_totp_required, totp_enroll_begin, totp_enroll_finish, totp_status, totp_verify, TotpState,
 };
 use crate::proto::{is_hex_id, FileInfo, TokenInfo};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,6 +50,10 @@ enum TaskResult {
     OrgSubmitted(std::result::Result<String, String>),
     OrgSynced(std::result::Result<OrgSyncReport, String>),
     OrgAdopted(std::result::Result<Option<String>, String>),
+    TotpChecked(std::result::Result<TotpState, String>),
+    TotpSetup(std::result::Result<(Zeroizing<String>, Zeroizing<String>), String>),
+    /// A kód elfogadva (beállítás vagy belépés): a munkamenet lejárata.
+    TotpDone(std::result::Result<u64, String>),
 }
 
 /// Ennyi időnként frissül magától a cégkönyvtár (a „nincs változás” válasz olcsó).
@@ -83,6 +88,14 @@ pub(crate) struct ServerUi {
     org_people: OrgPeople,
     org_search: String,
     confirm_stale_send: bool,
+    /// 3a: a kétlépcsős belépés állapota (a szervertől; `None`: még nem kérdeztük).
+    totp: Option<TotpState>,
+    totp_checked: bool,
+    /// A szerver kódot kér (egy művelet `totp_required` hibával állt meg).
+    totp_needed: bool,
+    totp_code: String,
+    /// Folyamatban lévő beállítás: base32 titok és `otpauth://` hivatkozás (csak memóriában).
+    totp_setup: Option<(Zeroizing<String>, Zeroizing<String>)>,
 }
 
 impl ServerUi {
@@ -121,6 +134,11 @@ impl Default for ServerUi {
             org_people: OrgPeople::default(),
             org_search: String::new(),
             confirm_stale_send: false,
+            totp: None,
+            totp_checked: false,
+            totp_needed: false,
+            totp_code: String::new(),
+            totp_setup: None,
         }
     }
 }
@@ -138,6 +156,12 @@ fn human_size(n: u64) -> String {
     } else {
         format!("{v:.1} {}", UNITS[u])
     }
+}
+
+/// „még X óra Y perc” egy jövőbeli időpontig.
+fn until(unix: u64) -> String {
+    let left = unix.saturating_sub(now_unix_ui());
+    format!("{} h {} min left", left / 3600, (left % 3600) / 60)
 }
 
 fn ago(unix: u64) -> String {
@@ -485,6 +509,16 @@ impl App {
         let Some(result) = finished else { return };
         self.srv.busy = None;
         self.srv.rx = None;
+        self.handle_task_result(ctx, result);
+        // 3a: bármelyik művelet állt meg azzal, hogy a szerver kódot kér, a felület bekéri.
+        if is_totp_required(&self.status) {
+            self.srv.totp_needed = true;
+            self.srv.totp_checked = false; // az állapotot újra lekérjük (beállítva van-e már)
+            self.status = "This server requires your two-factor code: enter it on the Server tab.".to_string();
+        }
+    }
+
+    fn handle_task_result(&mut self, ctx: &egui::Context, result: TaskResult) {
         match result {
             TaskResult::Connected(Ok(p)) => {
                 self.status = format!("Connected to {} — your mailbox is ready.", p.addr);
@@ -607,7 +641,112 @@ impl App {
             }
             TaskResult::OrgAdopted(Ok(None)) => {}
             TaskResult::OrgAdopted(Err(e)) => self.status = format!("Company directory check failed: {e}"),
+            TaskResult::TotpChecked(Ok(s)) => self.srv.totp = Some(s),
+            TaskResult::TotpChecked(Err(e)) => self.status = format!("Two-factor status: {e}"),
+            TaskResult::TotpSetup(Ok(setup)) => {
+                self.srv.totp_setup = Some(setup);
+                self.status = "Add the key to your authenticator app, then type the first code to confirm.".to_string();
+            }
+            TaskResult::TotpSetup(Err(e)) => self.status = format!("Two-factor setup error: {e}"),
+            TaskResult::TotpDone(Ok(exp)) => {
+                self.srv.totp_setup = None;
+                self.srv.totp_needed = false;
+                self.srv.totp_code.clear();
+                if let Some(t) = self.srv.totp.as_mut() {
+                    t.enrolled = true;
+                    t.session_expires = Some(exp);
+                }
+                self.status = format!("Two-factor login accepted (valid for {}).", until(exp));
+                self.start_refresh(ctx);
+            }
+            TaskResult::TotpDone(Err(e)) => {
+                self.srv.totp_code.clear();
+                self.status = format!("Two-factor code not accepted: {e}");
+            }
         }
+    }
+
+    fn start_totp_check(&mut self, ctx: &egui::Context) {
+        self.srv.totp_checked = true;
+        let dir = self.device_dir.clone();
+        self.spawn_task(ctx, "Checking two-factor login…", move |_, _| {
+            TaskResult::TotpChecked(totp_status(&dir).map_err(|e| format!("{e:#}")))
+        });
+    }
+
+    fn start_totp_setup(&mut self, ctx: &egui::Context) {
+        let dir = self.device_dir.clone();
+        self.spawn_task(ctx, "Starting two-factor setup…", move |_, _| {
+            TaskResult::TotpSetup(totp_enroll_begin(&dir).map_err(|e| format!("{e:#}")))
+        });
+    }
+
+    fn start_totp_code(&mut self, ctx: &egui::Context) {
+        let dir = self.device_dir.clone();
+        let code = Zeroizing::new(self.srv.totp_code.clone());
+        let enroll = self.srv.totp_setup.is_some();
+        self.spawn_task(ctx, "Checking the code…", move |_, _| {
+            let r = if enroll { totp_enroll_finish(&dir, &code) } else { totp_verify(&dir, &code) };
+            TaskResult::TotpDone(r.map_err(|e| format!("{e:#}")))
+        });
+    }
+
+    /// 3a: kétlépcsős belépés (csak ha a szerver ismeri, és a dolgozónak kötelező vagy beállította).
+    fn totp_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some(st) = self.srv.totp.clone() else { return };
+        if !st.supported || !(st.required || st.enrolled || self.srv.totp_needed) {
+            return;
+        }
+        egui::CollapsingHeader::new("Two-factor login")
+            .default_open(true)
+            .show(ui, |ui| {
+                let enabled = self.srv.busy.is_none();
+                if let Some((secret, uri)) = self.srv.totp_setup.clone() {
+                    ui.label(
+                        "Add this key to your authenticator app (e.g. on your phone): type the key, or copy \
+                         the link into an app that accepts otpauth:// links. Keep it secret.",
+                    );
+                    ui.horizontal(|ui| {
+                        ui.monospace(secret.as_str());
+                        if ui.small_button("Copy key").clicked() {
+                            ui.output_mut(|o| o.copied_text = secret.to_string());
+                        }
+                        if ui.small_button("Copy link").clicked() {
+                            ui.output_mut(|o| o.copied_text = uri.to_string());
+                        }
+                    });
+                } else if !st.enrolled {
+                    ui.label("Your company requires a code from an authenticator app when you use the server.");
+                    if ui.add_enabled(enabled, egui::Button::new("Set up two-factor login")).clicked() {
+                        self.start_totp_setup(ctx);
+                    }
+                    return;
+                } else if let Some(exp) = st.session_expires.filter(|e| *e > now_unix_ui()) {
+                    if !self.srv.totp_needed {
+                        ui.colored_label(GOOD, format!("Two-factor session active ({}).", until(exp)));
+                        return;
+                    }
+                }
+                if self.srv.totp_setup.is_none() {
+                    ui.colored_label(WARN, "Enter the current code from your authenticator app to use the server.");
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Code:");
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.srv.totp_code)
+                            .hint_text("123456")
+                            .desired_width(90.0),
+                    );
+                    let ready = crate::totp::normalize_code(&self.srv.totp_code).is_some();
+                    let label = if self.srv.totp_setup.is_some() { "Confirm" } else { "Unlock" };
+                    let go = ui.add_enabled(enabled && ready, egui::Button::new(label)).clicked()
+                        || (ready && enabled && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                    if go {
+                        self.start_totp_code(ctx);
+                    }
+                });
+                ui.weak("The session lasts 12 hours and ends when you close the app.");
+            });
     }
 
     /// A régi, egyben kirajzolt felület (a tesztek használják); a fülek külön hívják a részeit.
@@ -634,7 +773,11 @@ impl App {
     pub(crate) fn server_background(&mut self, ctx: &egui::Context) {
         self.poll_server_task(ctx);
         // ── Automatikus lekérdezés ──
-        if self.srv.profile.is_some() && self.srv.auto_poll && self.srv.busy.is_none() {
+        // 3a: egyszer megnézzük, kér-e a szerver kétlépcsős belépést.
+        if self.srv.profile.is_some() && !self.srv.totp_checked && self.srv.busy.is_none() {
+            self.start_totp_check(ctx);
+        }
+        if self.srv.profile.is_some() && self.srv.auto_poll && self.srv.busy.is_none() && !self.srv.totp_needed {
             let due = self
                 .srv
                 .last_poll
@@ -755,6 +898,7 @@ impl App {
                     ui.colored_label(GOOD, "Connected");
                     ui.label(format!("{}  ·  mailbox {}", p.addr, &p.mailbox_id[..8]));
                 });
+                self.totp_ui(ui, &ctx);
                 if p.org_fp.is_some() || self.srv.org_state.is_some() || self.srv.org_error.is_some() {
                     self.org_directory_ui(ui, &ctx);
                 }
@@ -873,6 +1017,10 @@ impl App {
                                     self.srv.inbox.clear();
                                     self.srv.tokens.clear();
                                     self.srv.confirm_disconnect = false;
+                                    self.srv.totp = None;
+                                    self.srv.totp_checked = false;
+                                    self.srv.totp_needed = false;
+                                    self.srv.totp_setup = None;
                                     self.status = "Disconnected from the server.".to_string();
                                     self.refresh_server_state();
                                 }
@@ -1180,6 +1328,7 @@ mod tests {
         frame(&mut app); // nincs kapcsolat
 
         app.srv.profile = Some(fake_profile());
+        app.srv.totp_checked = true; // a teszt ne indítson hálózati feladatot
         app.srv.inbox = vec![FileInfo {
             fid: "cd".repeat(16),
             size: 5 << 20,
@@ -1203,6 +1352,26 @@ mod tests {
         app.srv.progress = (10, 100);
         frame(&mut app);
         app.srv.profile_error = Some("broken".into());
+        frame(&mut app);
+
+        // 3a: a kétlépcsős belépés minden állapota.
+        app.srv.totp_checked = true; // ne induljon hálózati feladat
+        app.srv.busy = None;
+        for (required, enrolled, session, needed, setup) in [
+            (true, false, None, false, false),
+            (true, false, None, false, true),
+            (true, true, None, false, false),
+            (true, true, Some(now_unix_ui() + 3600), false, false),
+            (true, true, Some(now_unix_ui() + 3600), true, false),
+            (false, false, None, true, false),
+        ] {
+            app.srv.totp = Some(TotpState { supported: true, required, enrolled, session_expires: session });
+            app.srv.totp_needed = needed;
+            app.srv.totp_setup = setup.then(|| (Zeroizing::new("GEZDGNBV".into()), Zeroizing::new("otpauth://totp/x".into())));
+            app.srv.totp_code = "123456".into();
+            frame(&mut app);
+        }
+        app.srv.totp = Some(TotpState::default()); // régi szerver: nincs blokk
         frame(&mut app);
     }
 

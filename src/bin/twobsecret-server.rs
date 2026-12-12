@@ -29,6 +29,12 @@ COMMANDS:
         Add an employee and print their one-time enrolment code (default 72 h).
   staff code NAME|ID [--hours N]
         New one-time code for an existing employee (additional device).
+  staff totp require on|off
+        Require two-factor login (authenticator app code) for employees (business
+        mode, 3a). The session lasts 12 hours and ends when the app is closed.
+  staff totp reset NAME|ID
+        Reset an employee's two-factor login (lost phone): they set it up again at
+        the next login. Confirm the person's identity first.
   staff disable NAME|ID  |  staff enable NAME|ID
         Block / unblock all of the employee's devices.
   staff remove NAME|ID
@@ -140,7 +146,7 @@ fn real_main() -> anyhow::Result<()> {
 }
 
 fn staff_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
-    use twobsecret::server::staff;
+    use twobsecret::server::{staff, twofa};
     let hours = |rest: &[String], default: u64| -> anyhow::Result<u64> {
         Ok(rest
             .iter()
@@ -159,10 +165,35 @@ fn staff_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
             if all.is_empty() {
                 println!("No employees yet. Add one: twobsecret-server staff add \"Name\"");
             }
+            if twofa::is_required(dir) {
+                println!("Two-factor login: REQUIRED");
+            }
             for s in all {
-                println!("{}  {:<28} {:<24} devices: {}", &s.id[..8], s.name, s.status(), s.devices);
+                println!(
+                    "{}  {:<28} {:<24} devices: {}  {}",
+                    &s.id[..8],
+                    s.name,
+                    s.status(),
+                    s.devices,
+                    twofa::state_of(dir, &s.id).label()
+                );
             }
         }
+        "totp" => match (rest.get(1).map(String::as_str), rest.get(2).map(String::as_str)) {
+            (Some("require"), Some(v @ ("on" | "off"))) => {
+                twofa::set_required(dir, v == "on")?;
+                println!("Two-factor login is {} for employees.", if v == "on" { "now required" } else { "no longer required" });
+            }
+            (Some("reset"), Some(k)) => {
+                let s = staff::find_staff(dir, k)?;
+                if twofa::reset(dir, &s.id)? {
+                    println!("Two-factor login of {} was reset: they set it up again at the next login.", s.name);
+                } else {
+                    println!("{} had no two-factor login set up.", s.name);
+                }
+            }
+            _ => println!("Usage: staff totp require on|off | staff totp reset NAME"),
+        },
         "add" => {
             let (s, code) = staff::add_staff(dir, &need()?, hours(rest, 72)?.saturating_mul(3600))?;
             println!("Added {} (id {}). One-time code (shown only now):\n\n{code}\n", s.name, &s.id[..8]);
@@ -183,7 +214,7 @@ fn staff_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
             println!("Removed {} and their mailboxes.", s.name);
             directory_hint(dir);
         }
-        _ => println!("Usage: staff list | add NAME | code NAME | disable NAME | enable NAME | remove NAME"),
+        _ => println!("Usage: staff list | add NAME | code NAME | disable NAME | enable NAME | remove NAME | totp require on|off | totp reset NAME"),
     }
     Ok(())
 }

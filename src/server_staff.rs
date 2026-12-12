@@ -295,6 +295,10 @@ pub fn remove_staff(dir: &Path, staff_id: &str) -> Result<()> {
             let _ = fs::remove_dir_all(dir.join("mailboxes").join(mid));
         }
     }
+    // 3a: a dolgozó TOTP-titka is megy (a zárat már tartjuk).
+    if is_hex_id(staff_id) {
+        let _ = fs::remove_file(dir.join("totp").join(format!("{staff_id}.json")));
+    }
     save_staff(dir, &sf)
 }
 

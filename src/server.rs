@@ -36,6 +36,10 @@ pub mod staff;
 #[path = "server_org.rs"]
 pub mod org;
 
+// TOTP a szerver felé (vállalati mód, 3a).
+#[path = "server_twofa.rs"]
+pub mod twofa;
+
 // ───────────────────────── Beállítások ─────────────────────────
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -267,16 +271,28 @@ pub struct ServerState {
     per_ip: Mutex<HashMap<IpAddr, usize>>,
     /// Csak tesztekhez: a `Ping` képességek nélkül felel, mint egy régebbi szerver.
     legacy_ping: AtomicBool,
+    /// TOTP-munkamenet-jegyek (csak memóriában): jegy-hash → jegy.
+    tickets: Mutex<HashMap<[u8; 32], twofa::Ticket>>,
+    /// A TOTP-titkok kulcsa (a szerver TLS-kulcsából); `None`, ha nem olvasható.
+    totp_key: Option<crate::totp::RecordKey>,
 }
 
 struct Session {
     peer: IpAddr,
     authed: Option<String>,
+    /// Ezen a kapcsolaton megvan-e a TOTP-munkamenet (kód vagy érvényes jegy).
+    step_up: bool,
     challenge: Option<(String, [u8; 32])>,
     exporter: [u8; 32],
 }
 
 impl ServerState {
+    /// Tesztekhez: az IP-nkénti hibaszámláló nullázása (sok szándékos hibát tartalmazó teszt).
+    #[cfg(test)]
+    pub(crate) fn clear_throttle(&self) {
+        self.throttle.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
     /// Tesztekhez: régebbi (képességeket nem jelentő) szerver utánzása.
     #[cfg(test)]
     pub(crate) fn emulate_legacy_ping(&self, on: bool) {
@@ -500,6 +516,10 @@ impl ServerState {
         {
             return Err(anyhow!("unexpected body"));
         }
+        // 3a: ha a TOTP kötelező, a dolgozói adatműveletekhez TOTP-munkamenet kell.
+        if twofa::needs_step_up(&req) && self.step_up_missing(sess) {
+            return reply(Response::err(E_TOTP_REQUIRED));
+        }
         match req {
             Request::Ping {} => {
                 if self.legacy_ping.load(Ordering::Relaxed) {
@@ -580,6 +600,11 @@ impl ServerState {
                 let mid = require_owner(sess)?;
                 self.op_org_info(&mid)
             }
+            Request::TotpStatus {} => self.op_totp_status(sess),
+            Request::TotpEnrollBegin {} => self.op_totp_enroll_begin(sess),
+            Request::TotpEnrollFinish { code } => self.op_totp_check(sess, &code, true),
+            Request::TotpVerify { code } => self.op_totp_check(sess, &code, false),
+            Request::AuthTicket { ticket_b64 } => self.op_auth_ticket(sess, &ticket_b64),
         }
     }
 
@@ -734,6 +759,8 @@ impl ServerState {
         .is_some();
         if ok {
             sess.authed = Some(mid);
+            // Új belépés: a TOTP-munkamenet nem öröklődik egy másik postaládáról.
+            sess.step_up = false;
             reply(Response::ok())
         } else {
             self.fail(sess.peer);
@@ -1293,6 +1320,7 @@ fn serve_connection(state: Arc<ServerState>, tls_cfg: Arc<rustls::ServerConfig>,
     let mut sess = Session {
         peer,
         authed: None,
+        step_up: false,
         challenge: None,
         exporter,
     };
@@ -1394,6 +1422,13 @@ pub fn start(data_dir: &Path, listen_override: Option<&str>) -> Result<RunningSe
     let addr = listener.local_addr()?;
     fs::create_dir_all(data_dir.join("mailboxes"))?;
 
+    let totp_key = match twofa::record_key(data_dir, &settings) {
+        Ok(k) => Some(k),
+        Err(e) => {
+            eprintln!("Two-factor login is unavailable: {e:#}");
+            None
+        }
+    };
     let state = Arc::new(ServerState {
         dir: data_dir.to_path_buf(),
         settings,
@@ -1402,6 +1437,8 @@ pub fn start(data_dir: &Path, listen_override: Option<&str>) -> Result<RunningSe
         active: AtomicUsize::new(0),
         per_ip: Mutex::new(HashMap::new()),
         legacy_ping: AtomicBool::new(false),
+        tickets: Mutex::new(HashMap::new()),
+        totp_key,
     });
     let stop = Arc::new(AtomicBool::new(false));
     let (st, sp) = (state.clone(), stop.clone());
@@ -1525,6 +1562,8 @@ pub fn status(data_dir: &Path) -> Result<String> {
         active: AtomicUsize::new(0),
         per_ip: Mutex::new(HashMap::new()),
         legacy_ping: AtomicBool::new(false),
+        tickets: Mutex::new(HashMap::new()),
+        totp_key: None,
     };
     let mut mailboxes = 0usize;
     let mut files = 0usize;

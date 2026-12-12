@@ -7,7 +7,7 @@
 //! az operációs rendszer fájljogosultságaira van bízva (a könyvtár legyen csak a szerver
 //! üzemeltetőjéé).
 
-use crate::server::{self, org, staff};
+use crate::server::{self, org, staff, twofa};
 use eframe::egui;
 use crate::org::RevokedCert;
 use org::{DeviceState, DeviceView, DirectoryInfo};
@@ -47,6 +47,11 @@ pub struct AdminApp {
     confirm_approve: Option<DeviceView>,
     confirm_revoke: Option<DeviceView>,
     revocations: Vec<RevokedCert>,
+    // ── 3a: TOTP ──
+    totp_required: bool,
+    /// Dolgozónként a kétlépcsős belépés állapota.
+    twofa: std::collections::HashMap<String, twofa::TwoFaState>,
+    confirm_reset_2fa: Option<(String, String)>,
 }
 
 fn now_unix() -> u64 {
@@ -87,6 +92,9 @@ impl AdminApp {
             confirm_approve: None,
             confirm_revoke: None,
             revocations: Vec::new(),
+            totp_required: false,
+            twofa: std::collections::HashMap::new(),
+            confirm_reset_2fa: None,
         };
         a.refresh();
         a
@@ -107,6 +115,8 @@ impl AdminApp {
         self.devices = org::list_devices(&self.dir).unwrap_or_default();
         self.dir_info = org::directory_info(&self.dir).map_err(|e| format!("{e:#}"));
         self.revocations = org::list_revocations(&self.dir).unwrap_or_default();
+        self.totp_required = twofa::is_required(&self.dir);
+        self.twofa = self.staff.iter().map(|s| (s.id.clone(), twofa::state_of(&self.dir, &s.id))).collect();
         if self.org_pw_used.map(|t| t.elapsed() > ORG_PW_IDLE).unwrap_or(false) {
             self.forget_org_password();
         }
@@ -470,15 +480,30 @@ impl AdminApp {
             ui.separator();
 
             ui.strong(format!("Employees ({})", self.staff.len()));
+            let mut req = self.totp_required;
+            if ui
+                .checkbox(&mut req, "Require two-factor login (authenticator app code) for employees")
+                .on_hover_text("Employees then need a code from an authenticator app to use the server. The session lasts 12 hours and ends when they close the app.")
+                .changed()
+            {
+                match twofa::set_required(&self.dir, req) {
+                    Ok(()) => {
+                        self.ok(if req { "Two-factor login is now required." } else { "Two-factor login is no longer required." });
+                        self.refresh();
+                    }
+                    Err(e) => self.err(e),
+                }
+            }
             if self.staff.is_empty() {
                 ui.label("Nobody yet. Add the first employee above: they get a one-time code, enter it in the app (Server tab) and are ready.");
             }
             let mut action: Option<(char, StaffView)> = None;
             egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
-                egui::Grid::new("staff_grid").striped(true).num_columns(4).spacing([14.0, 6.0]).show(ui, |ui| {
+                egui::Grid::new("staff_grid").striped(true).num_columns(5).spacing([14.0, 6.0]).show(ui, |ui| {
                     ui.strong("Name");
                     ui.strong("Status");
                     ui.strong("Devices");
+                    ui.strong("2FA");
                     ui.strong("");
                     ui.end_row();
                     for s in &self.staff {
@@ -496,6 +521,13 @@ impl AdminApp {
                         };
                         ui.colored_label(color, st);
                         ui.label(s.devices.to_string());
+                        let tf = self.twofa.get(&s.id).copied().unwrap_or(twofa::TwoFaState::Off);
+                        let tf_color = match tf {
+                            twofa::TwoFaState::Active => egui::Color32::from_rgb(40, 150, 70),
+                            twofa::TwoFaState::Locked | twofa::TwoFaState::Broken => egui::Color32::from_rgb(200, 60, 60),
+                            _ => egui::Color32::GRAY,
+                        };
+                        ui.colored_label(tf_color, tf.label());
                         ui.horizontal(|ui| {
                             if ui.add_enabled(!s.disabled, egui::Button::new("New code")).on_hover_text("A one-time code for another device or a replacement").clicked() {
                                 action = Some(('c', s.clone()));
@@ -503,6 +535,12 @@ impl AdminApp {
                             let label = if s.disabled { "Enable" } else { "Disable" };
                             if ui.button(label).on_hover_text("Blocks (or unblocks) all of this person's devices").clicked() {
                                 action = Some(('t', s.clone()));
+                            }
+                            if ui.add_enabled(tf != twofa::TwoFaState::Off, egui::Button::new("Reset 2FA…"))
+                                .on_hover_text("For a lost phone: the employee sets up two-factor login again at the next login")
+                                .clicked()
+                            {
+                                action = Some(('f', s.clone()));
                             }
                             if ui.button("Remove…").clicked() {
                                 action = Some(('r', s.clone()));
@@ -516,6 +554,7 @@ impl AdminApp {
                 Some(('c', s)) => self.new_code(&s),
                 Some(('t', s)) => self.toggle(&s),
                 Some(('r', s)) => self.confirm_remove = Some((s.id, s.name)),
+                Some(('f', s)) => self.confirm_reset_2fa = Some((s.id, s.name)),
                 _ => {}
             }
             ui.separator();
@@ -650,6 +689,41 @@ impl AdminApp {
         } else if cancel {
             self.confirm_remove = None;
         }
+
+        // 3a: Reset 2FA (elveszett telefon). Csak a személyazonosság ellenőrzése után.
+        let mut do_reset: Option<(String, String)> = None;
+        let mut cancel_reset = false;
+        if let Some((id, name)) = &self.confirm_reset_2fa {
+            egui::Window::new("Reset two-factor login?")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(format!(
+                        "{name}'s authenticator key is deleted, and their current sessions end. At the next login \
+                         they set up two-factor login again."
+                    ));
+                    ui.small("Do this only after you have confirmed that the request really comes from them (in person or by phone): whoever sets it up first after the reset owns it.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Reset 2FA").clicked() {
+                            do_reset = Some((id.clone(), name.clone()));
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel_reset = true;
+                        }
+                    });
+                });
+        }
+        if let Some((id, name)) = do_reset {
+            self.confirm_reset_2fa = None;
+            match twofa::reset(&self.dir, &id) {
+                Ok(_) => self.ok(format!("Two-factor login of {name} was reset.")),
+                Err(e) => self.err(e),
+            }
+            self.refresh();
+        } else if cancel_reset {
+            self.confirm_reset_2fa = None;
+        }
     }
 }
 
@@ -723,6 +797,35 @@ mod tests {
         frame(&mut app);
         app.remove(&s.id, &s.name);
         assert!(app.staff.is_empty());
+        frame(&mut app);
+
+        // 3a: kötelező TOTP, a 2FA oszlop állapotai és a Reset 2FA ablak.
+        app.new_name = "Tóth Ede".into();
+        app.add();
+        app.popup = None;
+        let ede = app.staff[0].clone();
+        twofa::set_required(&data, true).unwrap();
+        app.refresh();
+        assert!(app.totp_required);
+        assert_eq!(app.twofa.get(&ede.id), Some(&twofa::TwoFaState::Off));
+        let key = crate::totp::RecordKey::derive(b"test server key").unwrap();
+        let (rec, _) = crate::totp::TotpRecord::new(&key, &ede.id, 1).unwrap();
+        std::fs::write(data.join("totp").join(format!("{}.json", ede.id)), serde_json::to_vec(&rec).unwrap()).unwrap();
+        app.refresh();
+        assert_eq!(app.twofa.get(&ede.id), Some(&twofa::TwoFaState::Pending));
+        frame(&mut app);
+        app.confirm_reset_2fa = Some((ede.id.clone(), ede.name.clone()));
+        frame(&mut app);
+        assert!(twofa::reset(&data, &ede.id).unwrap());
+        app.refresh();
+        assert_eq!(app.twofa.get(&ede.id), Some(&twofa::TwoFaState::Off));
+        // A dolgozó törlése a TOTP-rekordot is viszi.
+        std::fs::write(data.join("totp").join(format!("{}.json", ede.id)), serde_json::to_vec(&rec).unwrap()).unwrap();
+        app.remove(&ede.id, &ede.name);
+        assert!(!data.join("totp").join(format!("{}.json", ede.id)).exists());
+        twofa::set_required(&data, false).unwrap();
+        app.confirm_reset_2fa = None;
+        app.refresh();
         frame(&mut app);
 
         // 2. fázis: cégkulcs a felületről (nem egyező, gyenge, majd jó jelszó)

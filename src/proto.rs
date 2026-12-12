@@ -75,6 +75,17 @@ pub enum Request {
     /// A gyökérkulcs publikus fele (a test: `org::OrgPublicKey` JSON). Csak az 1. fázisú
     /// (ujjlenyomat nélküli kóddal csatlakozott) eszközök átállásához; ellenőrzendő.
     OrgInfo {},
+    // ── 3a: TOTP a szerver felé (tulajdonosi belépés kell; képesség: `totp-v1`) ──
+    /// A dolgozó TOTP-állapota (`Response::totp`).
+    TotpStatus {},
+    /// Beállítás kezdete: új titok (`Response::totp`: base32 és `otpauth://`).
+    TotpEnrollBegin {},
+    /// Az első kód: megerősíti a titkot; siker esetén munkamenet-jegy.
+    TotpEnrollFinish { code: String },
+    /// Kód a munkamenethez; siker esetén munkamenet-jegy.
+    TotpVerify { code: String },
+    /// Korábban kapott munkamenet-jegy beváltása egy új kapcsolaton.
+    AuthTicket { ticket_b64: String },
 }
 
 /// Tagsági feltöltés jelzése: üres token a feltöltői kérésekben. Ilyenkor a szerver a
@@ -128,6 +139,30 @@ pub struct Response {
     /// `deny_unknown_fields` miatt sem törnek el.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caps: Option<Vec<String>>,
+    /// A TOTP-műveletek válasza (csak azokban; a régi kliensek nem hívják őket).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp: Option<TotpInfo>,
+}
+
+/// TOTP-állapot és -eredmény. A titok csak a `TotpEnrollBegin` válaszában van.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TotpInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrolled: Option<bool>,
+    /// Ezen a kapcsolaton megvan-e már a TOTP-munkamenet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_up: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_b32: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_unix: Option<u64>,
 }
 
 impl Response {
@@ -148,8 +183,10 @@ impl Response {
 
 /// Képesség: cégkönyvtár (2. fázis: `OrgInfo`, `SubmitIdentity`, `DirSnapshot`, `DirGet`, tagsági feltöltés).
 pub const CAP_ORG: &str = "org-v1";
+/// Képesség: TOTP a szerver felé (3a: `TotpStatus`, `TotpEnrollBegin`, `TotpEnrollFinish`, `TotpVerify`, `AuthTicket`).
+pub const CAP_TOTP: &str = "totp-v1";
 /// Amit ez a szerver a `Ping` válaszában bejelent. Új műveletcsoport = új képesség (a meglévők nem változnak).
-pub const SERVER_CAPS: &[&str] = &[CAP_ORG];
+pub const SERVER_CAPS: &[&str] = &[CAP_ORG, CAP_TOTP];
 
 // Hibakódok (a válaszban és a kliens hibaüzeneteiben).
 pub const E_UNAUTHORIZED: &str = "unauthorized";
@@ -160,6 +197,12 @@ pub const E_TOO_LARGE: &str = "too_large";
 pub const E_RATE: &str = "rate_limited";
 pub const E_BUSY: &str = "busy";
 pub const E_INTERNAL: &str = "internal";
+/// A művelethez TOTP-munkamenet kell (3a). A régebbi kliens általános hibát lát.
+pub const E_TOTP_REQUIRED: &str = "totp_required";
+/// A TOTP már be van állítva (újra csak „Reset 2FA” után).
+pub const E_TOTP_ENROLLED: &str = "totp_enrolled";
+/// A TOTP-rekord nem használható (sérült, vagy megváltozott a szerverkulcs): „Reset 2FA” kell.
+pub const E_TOTP_RESET: &str = "totp_reset_needed";
 
 // ───────────────────────── Keretezés ─────────────────────────
 

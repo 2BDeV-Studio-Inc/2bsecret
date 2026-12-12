@@ -46,3 +46,10 @@ path = "fuzz_targets/org_formats.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "totp_formats"
+path = "fuzz_targets/totp_formats.rs"
+test = false
+doc = false
+bench = false

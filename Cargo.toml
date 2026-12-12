@@ -36,6 +36,11 @@ rustls-pki-types = { version = "1", features = ["std"] }
 x509-parser = "0.18"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "crypto"] }
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
+# 3a TOTP (mind a négy már a Cargo.lock-ban volt, átmeneti függőségként).
+hmac = "0.12"
+sha1 = "0.10"
+subtle = "2.6"
+data-encoding = "2.11"
 
 [package.metadata.deb]
 maintainer = "2BDeV Studio <info@2bdevon.top>"
