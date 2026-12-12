@@ -3,9 +3,9 @@
 
 use super::*;
 use crate::mailbox::{
-    connect_with_server_code, create_invite_with_server, forget_server_profile, load_issued_tokens,
-    adopt_server_org, forget_org, load_org_people, load_org_state, search_org_people, OrgPeople, load_server_profile, replenish_prekeys,
-    revoke_issued_token, send_via_server_opts, submit_org_identity, sync_org_directory, ForwardSecrecy,
+    connect_with_server_code, create_invite_with_server_with, forget_server_profile, load_issued_tokens,
+    adopt_server_org, forget_org, load_org_people, load_org_state, search_org_people, OrgPeople, load_server_profile, replenish_prekeys_with,
+    revoke_issued_token, send_via_server_opts_with, submit_org_identity_with, sync_org_directory, ForwardSecrecy,
     Inbox, IssuedToken, OrgState, OrgSyncReport, SendReport, ServerProfile, PIN_FROM_SERVER,
     is_totp_required, totp_enroll_begin, totp_enroll_finish, totp_status, totp_verify, TotpState,
 };
@@ -319,7 +319,7 @@ impl App {
         let dir = self.device_dir.clone();
         // A mesterjelszó csak a memóriában lévő másolatból jön; ha nincs megadva,
         // az utántöltés kimarad (a prekey-ek aláírásához kell).
-        let pw = self.op_password();
+        let cred = self.op_credential();
         // PIN-nel feloldva a jelszó üres, a titok a munkamenetben van (3b).
         let can_sign = self.has_credential();
         self.srv.last_poll = Some(Instant::now());
@@ -330,7 +330,7 @@ impl App {
                 let tokens = inbox.list_tokens()?;
                 let (mut prekeys_added, mut prekey_error) = (0, None);
                 if can_sign {
-                    match replenish_prekeys(&dir, &pw) {
+                    match replenish_prekeys_with(&dir, cred.as_cred()) {
                         Ok(n) => prekeys_added = n,
                         Err(e) => prekey_error = Some(format!("{e:#}")),
                     }
@@ -344,7 +344,7 @@ impl App {
     /// Meghívó készítése a saját postaládával (háttérben, mert hálózatot használ).
     pub(crate) fn start_invite_with_server(&mut self, ctx: &egui::Context, out: PathBuf) {
         let dir = self.device_dir.clone();
-        let pw = self.op_password();
+        let cred = self.op_credential();
         let name = self.display_name.clone();
         let label = if self.srv.token_label.trim().is_empty() {
             "(unnamed invite)".to_string()
@@ -353,7 +353,7 @@ impl App {
         };
         self.spawn_task(ctx, "Creating the invite…", move |_, _| {
             TaskResult::Invited(
-                create_invite_with_server(&dir, &pw, &name, &out, &label)
+                create_invite_with_server_with(&dir, cred.as_cred(), &name, &out, &label)
                     .map(|_| out)
                     .map_err(|e| format!("{e:#}")),
             )
@@ -367,9 +367,9 @@ impl App {
             return;
         }
         let dir = self.device_dir.clone();
-        let pw = self.op_password();
+        let cred = self.op_credential();
         self.spawn_task(ctx, "Sending your identity to the administrator…", move |_, _| {
-            TaskResult::OrgSubmitted(submit_org_identity(&dir, &pw).map_err(|e| format!("{e:#}")))
+            TaskResult::OrgSubmitted(submit_org_identity_with(&dir, cred.as_cred()).map_err(|e| format!("{e:#}")))
         });
     }
 
@@ -414,11 +414,11 @@ impl App {
         }
         let dir = self.device_dir.clone();
         let save_dir = self.default_save_dir();
-        let pw = self.op_password();
+        let cred = self.op_credential();
         let delete_after = self.srv.delete_after_receive;
         self.spawn_task(ctx, "Receiving…", move |prog, cancel| {
             TaskResult::Received(
-                receive_one(&dir, &save_dir, &pw, &info, delete_after, prog, cancel)
+                receive_one(&dir, &save_dir, cred.as_cred(), &info, delete_after, prog, cancel)
                     .map_err(|e| format!("{e:#}")),
             )
         });
@@ -457,7 +457,7 @@ impl App {
         self.srv.confirm_stale_send = false;
         let _ = save_display_name(&self.device_dir, &self.display_name);
         let dir = self.device_dir.clone();
-        let pw = self.op_password();
+        let cred = self.op_credential();
         let (name, include_self, delete, fs_policy) = (
             self.display_name.clone(),
             self.include_self,
@@ -466,10 +466,10 @@ impl App {
         );
         self.spawn_task(ctx, "Sending…", move |prog, cancel| {
             TaskResult::Sent(
-                send_via_server_opts(
+                send_via_server_opts_with(
                     &path,
                     &dir,
-                    &pw,
+                    cred.as_cred(),
                     &chosen,
                     include_self,
                     &name,
@@ -1222,7 +1222,7 @@ fn summarize_send(rep: &SendReport) -> String {
 fn receive_one(
     device_dir: &Path,
     save_dir: &Path,
-    password: &[u8],
+    cred: crate::Credential<'_>,
     info: &FileInfo,
     delete_after: bool,
     progress: &mut dyn FnMut(u64, u64),
@@ -1239,7 +1239,7 @@ fn receive_one(
         i += 1;
     }
     inbox.download(info, &dest, progress, cancel)?;
-    match decrypt_v6(&dest, device_dir, password, SenderPolicy::ContactsOnly) {
+    match crate::decrypt_v6_with(&dest, device_dir, cred, SenderPolicy::ContactsOnly) {
         Ok(out) => {
             let _ = fs::remove_file(&dest);
             let server_note = if delete_after {

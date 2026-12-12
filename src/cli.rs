@@ -244,6 +244,8 @@ fn cmd_encrypt(a: &Args) -> Result<()> {
 /// Fájl VAGY mappa titkosítása. Mappánál előbb tar-archívum készül (a köztes fájl
 /// mindig törlődik, a mappát a program soha nem törli). Visszaadja a kimenetet és
 /// a kihagyott (link/különleges) elemek számát. A GUI is ezt használja.
+///
+/// Mesterjelszóval; üres vagy rossz jelszóval hibát ad. PIN-nel feloldott identitással: [`encrypt_path_with`].
 pub(crate) fn encrypt_path(
     input: &Path,
     device_dir: &Path,
@@ -253,9 +255,22 @@ pub(crate) fn encrypt_path(
     sender_name: &str,
     delete_original: bool,
 ) -> Result<(PathBuf, usize)> {
+    encrypt_path_with(input, device_dir, Credential::Password(password), recipients, include_self, sender_name, delete_original)
+}
+
+/// Mint a [`encrypt_path`], de [`Credential`]-lel: mesterjelszó vagy feloldott identitás ([`UnlockedIdentity`]).
+pub(crate) fn encrypt_path_with(
+    input: &Path,
+    device_dir: &Path,
+    cred: Credential<'_>,
+    recipients: &[Contact],
+    include_self: bool,
+    sender_name: &str,
+    delete_original: bool,
+) -> Result<(PathBuf, usize)> {
     let is_dir = fs::symlink_metadata(input)?.is_dir();
     if !is_dir {
-        let out = encrypt_for_contacts(input, device_dir, password, recipients, include_self, sender_name, delete_original)?;
+        let out = encrypt_for_contacts_with(input, device_dir, cred, recipients, include_self, sender_name, delete_original)?;
         return Ok((out, 0));
     }
     let base = input.canonicalize()?;
@@ -274,7 +289,7 @@ pub(crate) fn encrypt_path(
             return Err(e);
         }
     };
-    let res = encrypt_for_contacts(&tar_path, device_dir, password, recipients, include_self, sender_name, false);
+    let res = encrypt_for_contacts_with(&tar_path, device_dir, cred, recipients, include_self, sender_name, false);
     let _ = secure_delete_file(&tar_path);
     Ok((res?, skipped))
 }

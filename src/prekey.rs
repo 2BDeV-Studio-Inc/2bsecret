@@ -87,15 +87,26 @@ fn opk_aad(id: &str, created_unix: u64) -> Vec<u8> {
 /// `count` új prekey generálása és aláírása. A titkos felek a titkosított tárba
 /// kerülnek, a publikus (aláírt) felek visszaadódnak a feltöltéshez. A mesterjelszó
 /// kell (az aláíráshoz és a tár kulcsához).
+///
+/// Mesterjelszóval; üres vagy rossz jelszóval hibát ad. PIN-nel feloldott identitással: [`generate_prekeys_with`].
 pub fn generate_prekeys(
     device_dir: &Path,
     password: &[u8],
     count: usize,
 ) -> Result<Vec<PrekeyPublic>> {
+    generate_prekeys_with(device_dir, Credential::Password(password), count)
+}
+
+/// Mint a [`generate_prekeys`], de [`Credential`]-lel: mesterjelszó vagy feloldott identitás ([`UnlockedIdentity`]).
+pub fn generate_prekeys_with(
+    device_dir: &Path,
+    cred: Credential<'_>,
+    count: usize,
+) -> Result<Vec<PrekeyPublic>> {
     if count == 0 || count > PREKEY_BATCH {
         return Err(anyhow!("Invalid number of prekeys"));
     }
-    let (identity, secret) = ensure_signing_keys_inner(device_dir, password)?;
+    let (identity, secret) = ensure_signing_keys_inner(device_dir, cred)?;
     let own = load_own_keys(&identity, &secret)?;
     let signer = own.signer.as_ref().ok_or_else(|| anyhow!("Missing signing keys"))?;
     let owner_fp = own

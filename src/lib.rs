@@ -161,6 +161,8 @@ pub struct App {
 
 /// Ennyi tétlenség után a program törli a memóriából az összes beírt jelszót.
 const AUTO_LOCK_AFTER: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// 3b: a PIN-nel feloldott identitás ennyi tétlenség után zárol (a 3c házirendje majd állítja).
+pub(crate) const PIN_SESSION_IDLE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 impl Drop for App {
     fn drop(&mut self) {
@@ -170,20 +172,25 @@ impl Drop for App {
         self.rotate_new_password_confirm.zeroize();
         self.backup_password.zeroize();
         self.backup_password_confirm.zeroize();
-        pin::lock_session();
+        // Kilépéskor a feloldott kulcs is megy (a `Zeroizing` eldobáskor nulláz).
+        self.ui_state.pin.session = None;
     }
 }
 
 impl App {
-    /// Van-e a memóriában bármilyen beírt jelszó?
+    /// Van-e a memóriában bármilyen beírt jelszó, vagy feloldott identitás?
     fn has_unlocked_secrets(&self) -> bool {
+        self.has_typed_secrets() || self.ui_state.pin.session.is_some()
+    }
+
+    /// Van-e a memóriában beírt jelszó vagy PIN (a feloldott identitáson kívül)?
+    fn has_typed_secrets(&self) -> bool {
         !(self.master_password.is_empty()
             && self.master_password_confirm.is_empty()
             && self.rotate_new_password.is_empty()
             && self.rotate_new_password_confirm.is_empty()
             && self.backup_password.is_empty()
             && self.backup_password_confirm.is_empty()
-            && !self.ui_state.pin.unlocked
             && self.ui_state.pin.input.is_empty()
             && self.ui_state.pin.new.is_empty()
             && self.ui_state.pin.new2.is_empty())
@@ -193,7 +200,28 @@ impl App {
     /// belső állapotának törlése. Az utóbbi azért kell, mert az egui szövegmezői
     /// (a visszavonási előzmény miatt) a korábbi tartalmakról másolatot tarthatnak.
     fn lock(&mut self, ctx: &egui::Context, reason: &str) {
-        let had_secrets = self.has_unlocked_secrets();
+        self.lock_inner(ctx, reason, false);
+    }
+
+    /// Automatikus zárolás tétlenség esetén: a beírt jelszavak 5 perc, a PIN-nel feloldott
+    /// identitás 15 perc után megy.
+    fn idle_check(&mut self, ctx: &egui::Context, active: bool) {
+        if active {
+            self.last_activity = std::time::Instant::now();
+            return;
+        }
+        let idle = self.last_activity.elapsed();
+        if self.ui_state.pin.session.is_some() && idle >= PIN_SESSION_IDLE {
+            self.lock(ctx, "Locked after 15 minutes of inactivity: the unlocked key was cleared from memory.");
+        } else if self.has_typed_secrets() && idle >= AUTO_LOCK_AFTER {
+            self.lock_inner(ctx, "Locked after 5 minutes of inactivity: passwords were cleared from memory.", true);
+        }
+    }
+
+    /// `keep_session`: csak a beírt jelszavak mennek (5 perces szabály), a PIN-nel feloldott
+    /// identitás marad a saját, hosszabb tétlenségi idejéig.
+    fn lock_inner(&mut self, ctx: &egui::Context, reason: &str, keep_session: bool) {
+        let had_secrets = if keep_session { self.has_typed_secrets() } else { self.has_unlocked_secrets() };
         for field in [
             &mut self.master_password,
             &mut self.master_password_confirm,
@@ -210,9 +238,10 @@ impl App {
             field.zeroize();
             field.clear();
         }
-        self.ui_state.pin.unlocked = false;
+        if !keep_session {
+            self.ui_state.pin.session = None;
+        }
         self.ui_state.pin.status = None;
-        pin::lock_session();
         ctx.data_mut(|data| data.clear());
         self.ui_state.pw_check = None;
         // A korábbi állapotüzenetet (pl. egy hosszú művelet eredményét) nem
@@ -398,11 +427,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // ── Automatikus zárolás tétlenség esetén ──
         let active = ctx.input(|i| !i.events.is_empty() || i.pointer.delta() != egui::Vec2::ZERO);
-        if active {
-            self.last_activity = std::time::Instant::now();
-        } else if self.has_unlocked_secrets() && self.last_activity.elapsed() >= AUTO_LOCK_AFTER {
-            self.lock(ctx, "Locked after 5 minutes of inactivity: passwords were cleared from memory.");
-        }
+        self.idle_check(ctx, active);
         if self.has_unlocked_secrets() {
             // Enélkül az egui eseménytelen ablaknál nem futna le az update, és a
             // zárolás nem következne be.
@@ -1149,18 +1174,71 @@ fn unlock_identity_secret(
     )
 }
 
-/// A műveletek (visszafejtés, aláírás, előkulcsok) feloldása: üres jelszónál a PIN-nel feloldott
-/// munkamenet titkát használja, ha az ehhez az identitáshoz tartozik (3b), különben a mesterjelszót.
-/// A kulcsanyagot a nyilvános kulcsokkal mindig összeveti. A jelszócsere, a mentés és az
-/// identitás frissítése NEM ezt használja: azokhoz a valódi mesterjelszó kell.
-fn unlock_for_use(identity: &DeviceIdentity, password: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    if password.is_empty() {
-        if let Some(secret) = pin::session_secret(identity) {
-            check_key_material(&secret, &identity.public_key_b64, &identity.ml_kem_public_key_b64)?;
-            return Ok(secret);
+/// Feloldott identitás (3b): a titok egy kifejezett, a hívónál lévő objektumban, nem rejtett
+/// globális állapotban. `Zeroizing`: eldobáskor nullázódik. Szándékosan nincs `Debug` a titokra
+/// és nincs sorosítás. PIN-nel a [`pin::unlock_with_pin`] adja.
+#[derive(Clone)]
+pub struct UnlockedIdentity {
+    fingerprint: String,
+    secret: Zeroizing<Vec<u8>>,
+}
+
+impl UnlockedIdentity {
+    pub(crate) fn new(identity: &DeviceIdentity, secret: Zeroizing<Vec<u8>>) -> Result<UnlockedIdentity> {
+        check_key_material(&secret, &identity.public_key_b64, &identity.ml_kem_public_key_b64)?;
+        Ok(UnlockedIdentity { fingerprint: identity.fingerprint.clone(), secret })
+    }
+
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+}
+
+impl std::fmt::Debug for UnlockedIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "UnlockedIdentity({}, <secret>)", self.fingerprint)
+    }
+}
+
+/// Mivel oldjuk fel az identitást egy művelethez: mesterjelszóval (Argon2id, mint eddig), vagy
+/// egy már feloldott identitással. A régi, jelszót váró függvények `Password`-del hívják a
+/// `_with` változatot, így üres jelszóval ugyanúgy hibát adnak, mint eddig.
+#[derive(Clone, Copy, Debug)]
+pub enum Credential<'a> {
+    Password(&'a [u8]),
+    Unlocked(&'a UnlockedIdentity),
+}
+
+/// Birtokolt változat, háttérszálnak átadáshoz (a GUI ezt klónozza a feladatokba).
+#[derive(Clone)]
+pub enum OwnedCredential {
+    Password(Zeroizing<Vec<u8>>),
+    Unlocked(UnlockedIdentity),
+}
+
+impl OwnedCredential {
+    pub fn as_cred(&self) -> Credential<'_> {
+        match self {
+            OwnedCredential::Password(p) => Credential::Password(p),
+            OwnedCredential::Unlocked(u) => Credential::Unlocked(u),
         }
     }
-    unlock_identity_secret(identity, password)
+}
+
+/// A műveletek feloldása. Jelszóval pontosan az eddigi út; feloldott identitással az ujjlenyomatnak
+/// egyeznie kell, és a kulcsanyagot a nyilvános kulcsokkal mindig összevetjük. A jelszócsere, a
+/// mentés és az identitás frissítése NEM ezt használja: azokhoz a mesterjelszó kell.
+fn unlock_with(identity: &DeviceIdentity, cred: Credential<'_>) -> Result<Zeroizing<Vec<u8>>> {
+    match cred {
+        Credential::Password(pw) => unlock_identity_secret(identity, pw),
+        Credential::Unlocked(u) => {
+            if u.fingerprint != identity.fingerprint {
+                return Err(anyhow!("The unlocked key belongs to a different identity; unlock again"));
+            }
+            check_key_material(&u.secret, &identity.public_key_b64, &identity.ml_kem_public_key_b64)?;
+            Ok(u.secret.clone())
+        }
+    }
 }
 
 /// Biztonságos belépési pont a GUI számára: csak akkor generál új identitást,
@@ -2108,13 +2186,24 @@ pub fn encrypt_for_recipient(
     Ok(out_path)
 }
 
+///
+/// Mesterjelszóval; üres vagy rossz jelszóval hibát ad. PIN-nel feloldott identitással: [`decrypt_on_this_device_with`].
 pub fn decrypt_on_this_device(input: &Path, device_dir: &Path, password: &[u8]) -> Result<PathBuf> {
+    decrypt_on_this_device_with(input, device_dir, Credential::Password(password))
+}
+
+/// Mint a [`decrypt_on_this_device`], de [`Credential`]-lel: mesterjelszó vagy feloldott identitás ([`UnlockedIdentity`]).
+pub fn decrypt_on_this_device_with(
+    input: &Path,
+    device_dir: &Path,
+    cred: Credential<'_>,
+) -> Result<PathBuf> {
     // A v6 (többcímzetteses, aláírt) fájlokat a sharing modul fejti vissza. Itt
     // a biztonságos alapértelmezés (csak ismert névjegytől fogad el fájlt) él;
     // az ismeretlen feladó kezelését a hívó a `decrypt_v6` közvetlen hívásával
     // tudja másképp megoldani.
     if matches!(peek_file_version(input)?, 6 | 7) {
-        return decrypt_v6(input, device_dir, password, SenderPolicy::ContactsOnly)
+        return decrypt_v6_with(input, device_dir, cred, SenderPolicy::ContactsOnly)
             .map(|outcome| outcome.path);
     }
 
@@ -2122,7 +2211,7 @@ pub fn decrypt_on_this_device(input: &Path, device_dir: &Path, password: &[u8]) 
 
     // Mindkét védelmi réteg lehántása: DPAPI/keyring, majd Argon2id(jelszó) a
     // tárolt salt/paraméterekkel → nyers kombinált secret.
-    let combined_sk_raw = unlock_for_use(&identity, password)?;
+    let combined_sk_raw = unlock_with(&identity, cred)?;
 
     // A régi (v4-előtti, csak X25519) identity-k 32 byte-osak, az újak
     // (v5, kombinált X25519+ML-KEM) 96 byte-osak. Mindkettőt elfogadjuk,

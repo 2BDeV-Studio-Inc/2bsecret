@@ -279,10 +279,12 @@ Kód: `src/pin.rs`; felület: `src/ui.rs` (fejléc, Settings → *PIN unlock*). 
   mutatja a hátralévő próbákat. Sérült vagy hamisított számláló: zárt hiba.
 * **Zárolás:** 10 hibás PIN után a PIN-burok, a számláló és a bors törlődik. A mesterjelszóval tovább lehet lépni,
   és új PIN állítható be. Újra-beléptetés nem kell, mert a mesterjelszós burkolás mindig megvan.
-* **Munkamenet:** a PIN-nel feloldott titok csak a program memóriájában van, az identitás ujjlenyomatához kötve;
-  zároláskor (kézi vagy 5 perc tétlenség) és kilépéskor törlődik. A műveletek (visszafejtés, küldés, meghívó,
-  előkulcsok, céges beküldés) ezzel mennek; a **mesterjelszó cseréje, az identitás mentése és a visszavonási
-  tanúsítvány** továbbra is a mesterjelszót kéri.
+* **Munkamenet:** a PIN-es feloldás egy kifejezett `UnlockedIdentity` objektumot ad (a titok `Zeroizing`-ban, az
+  ujjlenyomathoz kötve); rejtett globális állapot nincs. A felület tartja a kezében, és `Credential::Unlocked`-ként adja
+  át a `*_with` függvényeknek (visszafejtés, küldés, meghívó, előkulcsok, céges beküldés). A régi, jelszót váró
+  nyilvános függvények változatlanok: üres jelszóval továbbra is hibát adnak (teszt). 15 perc tétlenség után (a 3c
+  házirendje majd állítja) és kilépéskor a kulcs törlődik a memóriából; a beírt jelszavak a régi, 5 perces szabály
+  szerint mennek. A **mesterjelszó cseréje, az identitás mentése és a visszavonási tanúsítvány** a mesterjelszót kéri.
 * **Biztonsági modell:** `SECURITY.md` (bors nélkül a PIN értelmetlen; a kulcstárhoz hozzáférő helyi támadó ellen a
   számláló nem véd; Windowson nincs kulcstár-tükör).
 

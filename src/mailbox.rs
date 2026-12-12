@@ -541,7 +541,17 @@ fn fetch_prekey_as(mailbox: &MailboxRef, member: Option<&MemberAuth>) -> Result<
 /// elveszett válasz) megtartjuk őket: a szerveren már ott lehetnek a publikus felek, és a
 /// titok nélkül az arra küldött fájlok elvesznének; a nem használtak a lejáratkor
 /// amúgy is törlődnek.
+///
+/// Mesterjelszóval; üres vagy rossz jelszóval hibát ad. PIN-nel feloldott identitással: [`replenish_prekeys_with`].
 pub fn replenish_prekeys(device_dir: &Path, password: &[u8]) -> Result<usize> {
+    replenish_prekeys_with(device_dir, Credential::Password(password))
+}
+
+/// Mint a [`replenish_prekeys`], de [`Credential`]-lel: mesterjelszó vagy feloldott identitás ([`UnlockedIdentity`]).
+pub fn replenish_prekeys_with(
+    device_dir: &Path,
+    cred: Credential<'_>,
+) -> Result<usize> {
     let _ = sweep_local_prekeys(device_dir);
     let mut inbox = Inbox::open(device_dir)?;
     let have = inbox.prekey_count()?;
@@ -553,7 +563,7 @@ pub fn replenish_prekeys(device_dir: &Path, password: &[u8]) -> Result<usize> {
         return Ok(0);
     }
     let want = PREKEY_BATCH - have;
-    let batch = generate_prekeys(device_dir, password, want)?;
+    let batch = generate_prekeys_with(device_dir, cred, want)?;
     match inbox.put_prekeys(&batch) {
         Ok(_) => Ok(batch.len()),
         Err(e) => {
@@ -773,9 +783,22 @@ fn save_issued_tokens(device_dir: &Path, tokens: Vec<IssuedToken>) -> Result<()>
 /// Meghívót készít a saját postaládával. Minden meghívóhoz KÜLÖN feltöltő-token
 /// tartozik, így egy kiszivárgott meghívó (vagy egy visszaélő partner) egyetlen
 /// tokent visszavonva kizárható, a többi névjegyet nem érinti.
+///
+/// Mesterjelszóval; üres vagy rossz jelszóval hibát ad. PIN-nel feloldott identitással: [`create_invite_with_server_with`].
 pub fn create_invite_with_server(
     device_dir: &Path,
     password: &[u8],
+    display_name: &str,
+    out_path: &Path,
+    token_label: &str,
+) -> Result<()> {
+    create_invite_with_server_with(device_dir, Credential::Password(password), display_name, out_path, token_label)
+}
+
+/// Mint a [`create_invite_with_server`], de [`Credential`]-lel: mesterjelszó vagy feloldott identitás ([`UnlockedIdentity`]).
+pub fn create_invite_with_server_with(
+    device_dir: &Path,
+    cred: Credential<'_>,
     display_name: &str,
     out_path: &Path,
     token_label: &str,
@@ -790,7 +813,7 @@ pub fn create_invite_with_server(
         member: false,
     };
     let hash_b64 = B64.encode(token_hash(&decode_token_b64url(&token)?));
-    match export_invite_with_mailbox(device_dir, password, display_name, out_path, Some(mr)) {
+    match export_invite_with_mailbox_with(device_dir, cred, display_name, out_path, Some(mr)) {
         Ok(()) => {
             let mut all = load_issued_tokens(device_dir);
             all.push(IssuedToken {
@@ -853,6 +876,8 @@ impl Drop for DirGuard {
 
 /// Mint [`send_via_server_opts`], előre titkosság nélkül (v6). A korábbi API megőrzése.
 #[allow(clippy::too_many_arguments)]
+///
+/// Mesterjelszóval; üres vagy rossz jelszóval hibát ad. PIN-nel feloldott identitással: [`send_via_server_with`].
 pub fn send_via_server(
     input: &Path,
     device_dir: &Path,
@@ -864,10 +889,26 @@ pub fn send_via_server(
     progress: &mut dyn FnMut(&str, u64, u64),
     cancel: &AtomicBool,
 ) -> Result<SendReport> {
-    send_via_server_opts(
+    send_via_server_with(input, device_dir, Credential::Password(password), recipients, include_self, sender_name, delete_original, progress, cancel)
+}
+
+/// Mint a [`send_via_server`], de [`Credential`]-lel: mesterjelszó vagy feloldott identitás ([`UnlockedIdentity`]).
+#[allow(clippy::too_many_arguments)]
+pub fn send_via_server_with(
+    input: &Path,
+    device_dir: &Path,
+    cred: Credential<'_>,
+    recipients: &[Contact],
+    include_self: bool,
+    sender_name: &str,
+    delete_original: bool,
+    progress: &mut dyn FnMut(&str, u64, u64),
+    cancel: &AtomicBool,
+) -> Result<SendReport> {
+    send_via_server_opts_with(
         input,
         device_dir,
-        password,
+        cred,
         recipients,
         include_self,
         sender_name,
@@ -886,10 +927,29 @@ pub fn send_via_server(
 /// titkos módban a feladó saját példánya nem készül (a `include_self` nem hat),
 /// mert a tartós kulcsra szóló slot az előre titkosságot lerontaná.
 #[allow(clippy::too_many_arguments)]
+///
+/// Mesterjelszóval; üres vagy rossz jelszóval hibát ad. PIN-nel feloldott identitással: [`send_via_server_opts_with`].
 pub fn send_via_server_opts(
     input: &Path,
     device_dir: &Path,
     password: &[u8],
+    recipients: &[Contact],
+    include_self: bool,
+    sender_name: &str,
+    delete_original: bool,
+    fs: ForwardSecrecy,
+    progress: &mut dyn FnMut(&str, u64, u64),
+    cancel: &AtomicBool,
+) -> Result<SendReport> {
+    send_via_server_opts_with(input, device_dir, Credential::Password(password), recipients, include_self, sender_name, delete_original, fs, progress, cancel)
+}
+
+/// Mint a [`send_via_server_opts`], de [`Credential`]-lel: mesterjelszó vagy feloldott identitás ([`UnlockedIdentity`]).
+#[allow(clippy::too_many_arguments)]
+pub fn send_via_server_opts_with(
+    input: &Path,
+    device_dir: &Path,
+    cred: Credential<'_>,
     recipients: &[Contact],
     include_self: bool,
     sender_name: &str,
@@ -1016,10 +1076,10 @@ pub fn send_via_server_opts(
 
     if !fs_group.is_empty() {
         let targets: Vec<PrekeyTarget> = fs_group.iter().map(|(_, t)| t.clone()).collect();
-        let staged = encrypt_forward_secret(
+        let staged = encrypt_forward_secret_with(
             input,
             device_dir,
-            password,
+            cred,
             &targets,
             sender_name,
             true,
@@ -1034,10 +1094,10 @@ pub fn send_via_server_opts(
         let owned: Vec<Contact> = static_group.iter().map(|c| (*c).clone()).collect();
         let static_stage = stage.join("static");
         fs::create_dir_all(&static_stage)?;
-        let staged = encrypt_for_contacts_to(
+        let staged = encrypt_for_contacts_to_with(
             input,
             device_dir,
-            password,
+            cred,
             &owned,
             include_self && fs == ForwardSecrecy::Off,
             sender_name,
@@ -1295,11 +1355,21 @@ pub fn adopt_server_org(device_dir: &Path) -> Result<Option<String>> {
 
 /// Az eszköz identitásának beküldése a cég admin általi jóváhagyásra. Vissza: a beküldött
 /// identitás ujjlenyomata (ezt kell az adminnal összevetni).
+///
+/// Mesterjelszóval; üres vagy rossz jelszóval hibát ad. PIN-nel feloldott identitással: [`submit_org_identity_with`].
 pub fn submit_org_identity(device_dir: &Path, password: &[u8]) -> Result<String> {
+    submit_org_identity_with(device_dir, Credential::Password(password))
+}
+
+/// Mint a [`submit_org_identity`], de [`Credential`]-lel: mesterjelszó vagy feloldott identitás ([`UnlockedIdentity`]).
+pub fn submit_org_identity_with(
+    device_dir: &Path,
+    cred: Credential<'_>,
+) -> Result<String> {
     let profile = load_server_profile(device_dir)?
         .ok_or_else(|| anyhow!("This device is not connected to a server yet."))?;
     let mut state = ensure_org_state(device_dir, &profile)?;
-    let claim = create_org_claim(device_dir, password, &profile.mailbox_id)?;
+    let claim = create_org_claim_with(device_dir, cred, &profile.mailbox_id)?;
     let fp = claim.verify()?;
     let mut inbox = Inbox::open(device_dir)?;
     inbox.conn.require_org_cap()?;

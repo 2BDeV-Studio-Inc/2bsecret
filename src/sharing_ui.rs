@@ -77,16 +77,16 @@ impl App {
                 return;
             }
         };
-        let (dir, pw) = (self.device_dir.clone(), self.op_password());
+        let (dir, cred) = (self.device_dir.clone(), self.op_credential());
         if version != 6 && version != 7 {
             self.pending_unknown = None;
             self.start_job("Decrypting…", move || {
-                JobResult::DecryptedLegacy(decrypt_on_this_device(&path, &dir, &pw))
+                JobResult::DecryptedLegacy(decrypt_on_this_device_with(&path, &dir, cred.as_cred()))
             });
             return;
         }
         self.start_job("Decrypting and verifying…", move || {
-            JobResult::DecryptedV6(decrypt_v6(&path, &dir, &pw, policy))
+            JobResult::DecryptedV6(decrypt_v6_with(&path, &dir, cred.as_cred(), policy))
         });
     }
 
@@ -290,9 +290,9 @@ impl App {
                         let ctx = ui.ctx().clone();
                         self.start_invite_with_server(&ctx, path);
                     } else {
-                        match export_invite(
+                        match export_invite_with(
                             &self.device_dir,
-                            &self.op_password(),
+                            self.op_credential().as_cred(),
                             &self.display_name,
                             &path,
                         ) {
@@ -575,11 +575,11 @@ impl App {
             } else if let Some(path) = self.selected_file.clone() {
                 let _ = save_display_name(&self.device_dir, &self.display_name);
                 let unverified = chosen.iter().filter(|c| !c.verified && c.org.is_none()).count();
-                let (dir, pw) = (self.device_dir.clone(), self.op_password());
+                let (dir, cred) = (self.device_dir.clone(), self.op_credential());
                 let (include_self, name, delete) =
                     (self.include_self, self.display_name.clone(), self.securely_delete_original);
                 self.start_job("Encrypting and signing…", move || JobResult::Encrypted {
-                    result: crate::cli::encrypt_path(&path, &dir, &pw, &chosen, include_self, &name, delete).map(|(p, _)| p),
+                    result: crate::cli::encrypt_path_with(&path, &dir, cred.as_cred(), &chosen, include_self, &name, delete).map(|(p, _)| p),
                     unverified,
                     contacts: true,
                 });

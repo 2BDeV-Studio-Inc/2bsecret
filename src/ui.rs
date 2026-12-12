@@ -51,8 +51,9 @@ pub(crate) struct PinUi {
     pub input: Zeroizing<String>,
     pub new: Zeroizing<String>,
     pub new2: Zeroizing<String>,
-    /// PIN-nel feloldva (a titok a `pin` modul munkamenetében van).
-    pub unlocked: bool,
+    /// PIN-nel feloldott identitás (kifejezett objektum; zároláskor és kilépéskor eldobva,
+    /// a `Zeroizing` nullázza). A feladatok ennek a klónját kapják `OwnedCredential`-ként.
+    pub session: Option<crate::UnlockedIdentity>,
     /// Gyorsítótár: a PIN állapota és a vállalati mód (`None`: újra kell olvasni).
     pub status: Option<(crate::pin::PinStatus, bool)>,
 }
@@ -187,21 +188,20 @@ impl App {
 
     /// Feloldva (mesterjelszóval vagy PIN-nel)?
     pub(crate) fn pw_verified(&self) -> bool {
-        self.ui_state.pin.unlocked || self.master_verified()
+        self.ui_state.pin.session.is_some() || self.master_verified()
     }
 
     /// Van-e mivel műveletet végezni: PIN-munkamenet, vagy beírt mesterjelszó.
     pub(crate) fn has_credential(&self) -> bool {
-        self.ui_state.pin.unlocked || !self.master_password.is_empty()
+        self.ui_state.pin.session.is_some() || !self.master_password.is_empty()
     }
 
-    /// A műveleteknek átadott jelszó: PIN-nel feloldva (és nem ellenőrzött mesterjelszó mellett)
-    /// üres, ilyenkor a műveletek a PIN-munkamenet titkát használják (`unlock_for_use`).
-    pub(crate) fn op_password(&self) -> Zeroizing<Vec<u8>> {
-        if self.ui_state.pin.unlocked && !self.master_verified() {
-            Zeroizing::new(Vec::new())
-        } else {
-            self.pw_copy()
+    /// A műveleteknek átadott hitelesítő: PIN-nel feloldva (és nem ellenőrzött mesterjelszó
+    /// mellett) a feloldott identitás, különben a beírt mesterjelszó.
+    pub(crate) fn op_credential(&self) -> OwnedCredential {
+        match &self.ui_state.pin.session {
+            Some(u) if !self.master_verified() => OwnedCredential::Unlocked(u.clone()),
+            _ => OwnedCredential::Password(self.pw_copy()),
         }
     }
 
@@ -222,8 +222,8 @@ impl App {
         let r = crate::pin::unlock_with_pin(&self.device_dir, &pin);
         self.ui_state.pin.status = None;
         match r {
-            Ok(()) => {
-                self.ui_state.pin.unlocked = true;
+            Ok(unlocked) => {
+                self.ui_state.pin.session = Some(unlocked);
                 self.refresh_sharing_state();
                 self.status = "Unlocked with your PIN.".to_string();
                 if self.srv_connected() && !self.srv_busy() {
@@ -231,7 +231,7 @@ impl App {
                 }
             }
             Err(e) => {
-                self.ui_state.pin.unlocked = false;
+                self.ui_state.pin.session = None;
                 self.status = format!("PIN unlock failed: {e:#}");
             }
         }
@@ -452,7 +452,7 @@ impl App {
                 if enter || clicked {
                     self.do_unlock(ctx);
                 }
-                if self.ui_state.pin.unlocked && !self.master_verified() {
+                if self.ui_state.pin.session.is_some() && !self.master_verified() {
                     ui.colored_label(GOOD, "Unlocked (PIN)");
                 } else if self.pw_verified() {
                     ui.colored_label(GOOD, "Unlocked");
@@ -1388,7 +1388,20 @@ mod tests {
         *app.ui_state.pin.input = "135790".into();
         app.do_pin_unlock(&ctx);
         assert!(app.pw_verified() && app.has_credential(), "{}", app.status);
-        assert!(app.op_password().is_empty(), "PIN session passes an empty password");
+        assert!(matches!(app.op_credential(), OwnedCredential::Unlocked(_)), "PIN session passes the unlocked identity");
+        // Rejtett globális állapot nincs: a nyilvános, jelszót váró API üres jelszóval továbbra is hibát ad.
+        assert!(crate::ensure_signing_keys(&app.device_dir, b"").is_err());
+        // Tétlenség: 5 perc után a beírt jelszavak mennek, a feloldott kulcs marad; 15 perc után az is.
+        app.master_password = Zeroizing::new("typed but not used".to_string());
+        app.last_activity = std::time::Instant::now() - AUTO_LOCK_AFTER - std::time::Duration::from_secs(1);
+        app.idle_check(&ctx, false);
+        assert!(app.master_password.is_empty() && app.ui_state.pin.session.is_some());
+        app.last_activity = std::time::Instant::now() - crate::PIN_SESSION_IDLE - std::time::Duration::from_secs(1);
+        app.idle_check(&ctx, false);
+        assert!(app.ui_state.pin.session.is_none() && app.status.contains("15 minutes"), "{}", app.status);
+        *app.ui_state.pin.input = "135790".into();
+        app.do_pin_unlock(&ctx);
+        assert!(app.ui_state.pin.session.is_some(), "{}", app.status);
         assert!(app.ui_state.pin.input.is_empty());
         for t in tabs {
             app.ui_state.tab = t;
@@ -1396,7 +1409,7 @@ mod tests {
         }
         app.lock(&ctx, "test");
         assert!(!app.pw_verified() && !app.has_credential());
-        assert!(!crate::pin::session_active(&app.device_dir));
+        assert!(app.ui_state.pin.session.is_none());
         crate::pin::remove_pin(&app.device_dir).unwrap();
         app.ui_state.pin.status = None;
         frame(&mut app);

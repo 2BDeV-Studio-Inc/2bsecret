@@ -387,10 +387,10 @@ fn load_own_keys(identity: &DeviceIdentity, secret: &[u8]) -> Result<OwnKeys> {
 /// továbbra is érvényes.
 fn ensure_signing_keys_inner(
     device_dir: &Path,
-    password: &[u8],
+    cred: Credential<'_>,
 ) -> Result<(DeviceIdentity, Zeroizing<Vec<u8>>)> {
     let identity = load_identity(device_dir)?;
-    let secret = unlock_for_use(&identity, password)?;
+    let secret = unlock_with(&identity, cred)?;
     check_key_material(&secret, &identity.public_key_b64, &identity.ml_kem_public_key_b64)?;
 
     if secret.len() == FULL_SK_LEN {
@@ -404,10 +404,10 @@ fn ensure_signing_keys_inner(
         ));
     }
 
-    if password.is_empty() {
-        // A frissítés újracsomagol: ehhez a mesterjelszó kell (PIN-nel nem megy).
+    // A frissítés újracsomagol: ehhez a mesterjelszó kell (feloldott identitással nem megy).
+    let Credential::Password(password) = cred else {
         return Err(anyhow!("Unlock once with the master password (this adds the signing keys)"));
-    }
+    };
     let seeds = generate_signing_seeds();
     let public = signing_public_from_seeds(seeds.as_slice())?;
     let mut new_secret = Zeroizing::new(Vec::with_capacity(FULL_SK_LEN));
@@ -463,8 +463,18 @@ fn ensure_signing_keys_inner(
 
 /// Nyilvános belépési pont: biztosítja, hogy az identitásnak legyenek aláíró
 /// kulcsai (lásd fent), és visszaadja a naprakész identitást.
+///
+/// Mesterjelszóval; üres vagy rossz jelszóval hibát ad. PIN-nel feloldott identitással: [`ensure_signing_keys_with`].
 pub fn ensure_signing_keys(device_dir: &Path, password: &[u8]) -> Result<DeviceIdentity> {
-    ensure_signing_keys_inner(device_dir, password).map(|(identity, _)| identity)
+    ensure_signing_keys_with(device_dir, Credential::Password(password))
+}
+
+/// Mint a [`ensure_signing_keys`], de [`Credential`]-lel: mesterjelszó vagy feloldott identitás ([`UnlockedIdentity`]).
+pub fn ensure_signing_keys_with(
+    device_dir: &Path,
+    cred: Credential<'_>,
+) -> Result<DeviceIdentity> {
+    ensure_signing_keys_inner(device_dir, cred).map(|(identity, _)| identity)
 }
 
 /// A saját publikus csomag (négy kulcs). Csak akkor működik, ha az identitás
@@ -594,22 +604,47 @@ fn invite_message(
 /// A meghívó hitelességét (hogy tényleg az illető küldte) NEM az aláírás
 /// igazolja, hanem a biztonsági szám/ujjlenyomat egyeztetése egy másik
 /// csatornán — lásd [`safety_number`].
+///
+/// Mesterjelszóval; üres vagy rossz jelszóval hibát ad. PIN-nel feloldott identitással: [`export_invite_with`].
 pub fn export_invite(
     device_dir: &Path,
     password: &[u8],
     display_name: &str,
     out_path: &Path,
 ) -> Result<()> {
-    export_invite_with_mailbox(device_dir, password, display_name, out_path, None)
+    export_invite_with(device_dir, Credential::Password(password), display_name, out_path)
+}
+
+/// Mint a [`export_invite`], de [`Credential`]-lel: mesterjelszó vagy feloldott identitás ([`UnlockedIdentity`]).
+pub fn export_invite_with(
+    device_dir: &Path,
+    cred: Credential<'_>,
+    display_name: &str,
+    out_path: &Path,
+) -> Result<()> {
+    export_invite_with_mailbox_with(device_dir, cred, display_name, out_path, None)
 }
 
 /// Mint [`export_invite`], de a meghívó a saját postaláda elérését is tartalmazza
 /// (az aláírás ezt is lefedi, így utólag nem cserélhető). FIGYELEM: a postaláda-
 /// hivatkozás feltöltési jogot adó titkot (token) tartalmaz, ezért az ilyen
 /// meghívót csak annak szabad átadni, akitől fájlokat várunk.
+///
+/// Mesterjelszóval; üres vagy rossz jelszóval hibát ad. PIN-nel feloldott identitással: [`export_invite_with_mailbox_with`].
 pub fn export_invite_with_mailbox(
     device_dir: &Path,
     password: &[u8],
+    display_name: &str,
+    out_path: &Path,
+    mailbox: Option<MailboxRef>,
+) -> Result<()> {
+    export_invite_with_mailbox_with(device_dir, Credential::Password(password), display_name, out_path, mailbox)
+}
+
+/// Mint a [`export_invite_with_mailbox`], de [`Credential`]-lel: mesterjelszó vagy feloldott identitás ([`UnlockedIdentity`]).
+pub fn export_invite_with_mailbox_with(
+    device_dir: &Path,
+    cred: Credential<'_>,
     display_name: &str,
     out_path: &Path,
     mailbox: Option<MailboxRef>,
@@ -621,7 +656,7 @@ pub fn export_invite_with_mailbox(
     if name.is_empty() {
         return Err(anyhow!("Please enter a display name for the invite"));
     }
-    let (identity, secret) = ensure_signing_keys_inner(device_dir, password)?;
+    let (identity, secret) = ensure_signing_keys_inner(device_dir, cred)?;
     let own = load_own_keys(&identity, &secret)?;
     let signer = own.signer.as_ref().ok_or_else(|| anyhow!("Missing signing keys"))?;
     let bundle = own.bundle.clone().ok_or_else(|| anyhow!("Missing public bundle"))?;
@@ -1044,14 +1079,26 @@ fn clean_label_max(raw: &str, max: usize) -> String {
 /// vagy kompromittálódik, a partnereid ezzel értesíthetők, hogy ne bízzanak a
 /// kulcsban. A fájl nem titok, de bárki, aki megkapja, visszavonhatja az
 /// identitásodat a saját gépén — csak azoknak add, akik tőled fájlt küldenek.
+///
+/// Mesterjelszóval; üres vagy rossz jelszóval hibát ad. PIN-nel feloldott identitással: [`export_revocation_with`].
 pub fn export_revocation(
     device_dir: &Path,
     password: &[u8],
     reason: &str,
     out_path: &Path,
 ) -> Result<()> {
+    export_revocation_with(device_dir, Credential::Password(password), reason, out_path)
+}
+
+/// Mint a [`export_revocation`], de [`Credential`]-lel: mesterjelszó vagy feloldott identitás ([`UnlockedIdentity`]).
+pub fn export_revocation_with(
+    device_dir: &Path,
+    cred: Credential<'_>,
+    reason: &str,
+    out_path: &Path,
+) -> Result<()> {
     let reason = clean_label_max(reason, REVOKE_REASON_MAX_CHARS);
-    let (identity, secret) = ensure_signing_keys_inner(device_dir, password)?;
+    let (identity, secret) = ensure_signing_keys_inner(device_dir, cred)?;
     let own = load_own_keys(&identity, &secret)?;
     let signer = own.signer.as_ref().ok_or_else(|| anyhow!("Missing signing keys"))?;
     let bundle = own.bundle.clone().ok_or_else(|| anyhow!("Missing public bundle"))?;
@@ -1305,12 +1352,23 @@ pub fn rename_contact(device_dir: &Path, fingerprint: &str, label: &str) -> Resu
 
 /// Identitás-igénylés a cégkönyvtárhoz: a saját identitás hibrid kulccsal aláírja, hogy
 /// ez a postaláda hozzá tartozik. A mesterjelszó kell (az aláíró kulcsokhoz).
+///
+/// Mesterjelszóval; üres vagy rossz jelszóval hibát ad. PIN-nel feloldott identitással: [`create_org_claim_with`].
 pub fn create_org_claim(
     device_dir: &Path,
     password: &[u8],
     mailbox_id: &str,
 ) -> Result<crate::org::IdentityClaim> {
-    let (identity, secret) = ensure_signing_keys_inner(device_dir, password)?;
+    create_org_claim_with(device_dir, Credential::Password(password), mailbox_id)
+}
+
+/// Mint a [`create_org_claim`], de [`Credential`]-lel: mesterjelszó vagy feloldott identitás ([`UnlockedIdentity`]).
+pub fn create_org_claim_with(
+    device_dir: &Path,
+    cred: Credential<'_>,
+    mailbox_id: &str,
+) -> Result<crate::org::IdentityClaim> {
+    let (identity, secret) = ensure_signing_keys_inner(device_dir, cred)?;
     let own = load_own_keys(&identity, &secret)?;
     let signer = own.signer.as_ref().ok_or_else(|| anyhow!("Missing signing keys"))?;
     let bundle = own.bundle.clone().ok_or_else(|| anyhow!("Missing public bundle"))?;
@@ -1775,6 +1833,8 @@ pub fn peek_file_version(path: &Path) -> Result<u8> {
 ///
 /// `delete_original`: a titkosított kimenetet az eredeti törlése előtt újraolvassa,
 /// teljesen visszafejti és az aláírást is ellenőrzi.
+///
+/// Mesterjelszóval; üres vagy rossz jelszóval hibát ad. PIN-nel feloldott identitással: [`encrypt_for_contacts_with`].
 pub fn encrypt_for_contacts(
     input: &Path,
     device_dir: &Path,
@@ -1784,10 +1844,23 @@ pub fn encrypt_for_contacts(
     sender_name: &str,
     delete_original: bool,
 ) -> Result<PathBuf> {
-    encrypt_for_contacts_to(
+    encrypt_for_contacts_with(input, device_dir, Credential::Password(password), recipients, include_self, sender_name, delete_original)
+}
+
+/// Mint a [`encrypt_for_contacts`], de [`Credential`]-lel: mesterjelszó vagy feloldott identitás ([`UnlockedIdentity`]).
+pub fn encrypt_for_contacts_with(
+    input: &Path,
+    device_dir: &Path,
+    cred: Credential<'_>,
+    recipients: &[Contact],
+    include_self: bool,
+    sender_name: &str,
+    delete_original: bool,
+) -> Result<PathBuf> {
+    encrypt_for_contacts_to_with(
         input,
         device_dir,
-        password,
+        cred,
         recipients,
         include_self,
         sender_name,
@@ -1802,6 +1875,8 @@ pub fn encrypt_for_contacts(
 /// kimenetet az eredeti törlése nélkül is újraolvassa és ellenőrzi (a törlést a
 /// hívó végzi, a sikeres kézbesítés után).
 #[allow(clippy::too_many_arguments)]
+///
+/// Mesterjelszóval; üres vagy rossz jelszóval hibát ad. PIN-nel feloldott identitással: [`encrypt_for_contacts_to_with`].
 pub fn encrypt_for_contacts_to(
     input: &Path,
     device_dir: &Path,
@@ -1813,10 +1888,26 @@ pub fn encrypt_for_contacts_to(
     verify_output: bool,
     out_dir: Option<&Path>,
 ) -> Result<PathBuf> {
+    encrypt_for_contacts_to_with(input, device_dir, Credential::Password(password), recipients, include_self, sender_name, delete_original, verify_output, out_dir)
+}
+
+/// Mint a [`encrypt_for_contacts_to`], de [`Credential`]-lel: mesterjelszó vagy feloldott identitás ([`UnlockedIdentity`]).
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_for_contacts_to_with(
+    input: &Path,
+    device_dir: &Path,
+    cred: Credential<'_>,
+    recipients: &[Contact],
+    include_self: bool,
+    sender_name: &str,
+    delete_original: bool,
+    verify_output: bool,
+    out_dir: Option<&Path>,
+) -> Result<PathBuf> {
     encrypt_core(
         input,
         device_dir,
-        password,
+        cred,
         RecipientSpec::Contacts {
             recipients,
             include_self,
@@ -1835,6 +1926,8 @@ pub fn encrypt_for_contacts_to(
 ///
 /// Minden prekey aláírását ellenőrizzük a címzett (névjegyben tárolt) identitásával,
 /// és csak friss prekey fogadható el.
+///
+/// Mesterjelszóval; üres vagy rossz jelszóval hibát ad. PIN-nel feloldott identitással: [`encrypt_forward_secret_with`].
 pub fn encrypt_forward_secret(
     input: &Path,
     device_dir: &Path,
@@ -1844,10 +1937,23 @@ pub fn encrypt_forward_secret(
     verify_output: bool,
     out_dir: Option<&Path>,
 ) -> Result<PathBuf> {
+    encrypt_forward_secret_with(input, device_dir, Credential::Password(password), targets, sender_name, verify_output, out_dir)
+}
+
+/// Mint a [`encrypt_forward_secret`], de [`Credential`]-lel: mesterjelszó vagy feloldott identitás ([`UnlockedIdentity`]).
+pub fn encrypt_forward_secret_with(
+    input: &Path,
+    device_dir: &Path,
+    cred: Credential<'_>,
+    targets: &[PrekeyTarget],
+    sender_name: &str,
+    verify_output: bool,
+    out_dir: Option<&Path>,
+) -> Result<PathBuf> {
     encrypt_core(
         input,
         device_dir,
-        password,
+        cred,
         RecipientSpec::Prekeys(targets),
         sender_name,
         false,
@@ -1868,7 +1974,7 @@ enum RecipientSpec<'a> {
 fn encrypt_core(
     input: &Path,
     device_dir: &Path,
-    password: &[u8],
+    cred: Credential<'_>,
     spec: RecipientSpec<'_>,
     sender_name: &str,
     delete_original: bool,
@@ -1892,7 +1998,7 @@ fn encrypt_core(
             ensure_none_revoked(device_dir, targets.iter().map(|t| &t.bundle))?
         }
     }
-    let (identity, secret) = ensure_signing_keys_inner(device_dir, password)?;
+    let (identity, secret) = ensure_signing_keys_inner(device_dir, cred)?;
     let own = load_own_keys(&identity, &secret)?;
     let signer = own.signer.as_ref().ok_or_else(|| anyhow!("Missing signing keys"))?;
     let own_bundle = own.bundle.clone().ok_or_else(|| anyhow!("Missing public bundle"))?;
@@ -2388,14 +2494,26 @@ pub struct V6Outcome {
 /// és a feladó hibrid aláírása is helyes; hibánál az ideiglenes fájl törlődik.
 /// A szabály ellenőrzése a visszafejtés előtt, a (még nem hitelesített)
 /// feladó-azonosítóval történik, így ismeretlen feladónál nem készül kimenet.
+///
+/// Mesterjelszóval; üres vagy rossz jelszóval hibát ad. PIN-nel feloldott identitással: [`decrypt_v6_with`].
 pub fn decrypt_v6(
     input: &Path,
     device_dir: &Path,
     password: &[u8],
     policy: SenderPolicy,
 ) -> Result<V6Outcome> {
+    decrypt_v6_with(input, device_dir, Credential::Password(password), policy)
+}
+
+/// Mint a [`decrypt_v6`], de [`Credential`]-lel: mesterjelszó vagy feloldott identitás ([`UnlockedIdentity`]).
+pub fn decrypt_v6_with(
+    input: &Path,
+    device_dir: &Path,
+    cred: Credential<'_>,
+    policy: SenderPolicy,
+) -> Result<V6Outcome> {
     let identity = load_identity(device_dir)?;
-    let secret = unlock_for_use(&identity, password)?;
+    let secret = unlock_with(&identity, cred)?;
     let own = load_own_keys(&identity, &secret)?;
 
     let mut fin = File::open(input)?;

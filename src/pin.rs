@@ -18,12 +18,13 @@
 //! A számlálót a próba ELŐTT növeljük, így a program megölése a próba közben sem nullázza. Sérült
 //! vagy hamisított számláló: zárt hiba (kimerültnek számít). [`MAX_PIN_FAILS`] hibás PIN után a
 //! PIN-burok és a bors törlődik; a mesterjelszóval tovább lehet lépni és új PIN-t beállítani.
+//! A feloldott identitás egy kifejezett [`UnlockedIdentity`] objektum (nincs globális munkamenet).
 //! A kulcstárhoz hozzáférő helyi támadó ellen a számláló nem véd (a fájlokat és a borsot is
 //! lemásolhatja, és offline próbálgathat); ezt a SECURITY.md kimondja.
 
 use crate::{
     check_key_material, derive_master_key, load_identity, unlock_identity_secret, write_file_atomic,
-    DeviceIdentity, ARGON2_LANES, ARGON2_MEM_KIB, ARGON2_SALT_LEN, ARGON2_TIME_COST, FULL_SK_LEN, NONCE_LEN,
+    UnlockedIdentity, ARGON2_LANES, ARGON2_MEM_KIB, ARGON2_SALT_LEN, ARGON2_TIME_COST, FULL_SK_LEN, NONCE_LEN,
 };
 use aes_gcm_siv::{
     aead::{Aead, KeyInit, Payload},
@@ -38,7 +39,6 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use zeroize::Zeroizing;
 
 /// Ennyi hibás PIN után a PIN-burok törlődik.
@@ -512,9 +512,10 @@ impl std::fmt::Display for PinError {
 }
 impl std::error::Error for PinError {}
 
-/// Feloldás PIN-nel. Siker: a titok a folyamat memóriájában, az identitáshoz kötve
-/// ([`session_active`]); a mesterjelszót váró műveletek üres jelszóval ezt használják.
-pub fn unlock_with_pin(dir: &Path, pin: &str) -> Result<()> {
+/// Feloldás PIN-nel. Siker: a feloldott identitás, amit a hívó tart a kezében, és a `_with`
+/// függvényeknek ad át ([`crate::Credential::Unlocked`]). Rejtett globális állapot nincs: a régi,
+/// jelszót váró függvények üres jelszóval továbbra is hibát adnak.
+pub fn unlock_with_pin(dir: &Path, pin: &str) -> Result<UnlockedIdentity> {
     let f = load_pin_file(dir)?.ok_or(PinError::NotConfigured)?;
     let identity = load_identity(dir)?;
     if identity.fingerprint != f.fingerprint {
@@ -530,10 +531,9 @@ pub fn unlock_with_pin(dir: &Path, pin: &str) -> Result<()> {
     write_fails(dir, &f, &pepper, fails + 1)?;
     match open_wrap(&f, pin, &pepper) {
         Ok(secret) => {
-            check_key_material(&secret, &identity.public_key_b64, &identity.ml_kem_public_key_b64)?;
+            let unlocked = UnlockedIdentity::new(&identity, secret)?;
             write_fails(dir, &f, &pepper, 0)?;
-            set_session(&identity, secret);
-            Ok(())
+            Ok(unlocked)
         }
         Err(_) if fails + 1 >= MAX_PIN_FAILS => {
             wipe(dir, &f.fingerprint);
@@ -548,39 +548,6 @@ pub fn has_counter_mirror() -> bool {
     os::HAS_MIRROR
 }
 
-// ───────────────────────── Feloldott munkamenet (memória) ─────────────────────────
-
-static SESSION: Mutex<Option<(String, Zeroizing<Vec<u8>>)>> = Mutex::new(None);
-
-fn set_session(identity: &DeviceIdentity, secret: Zeroizing<Vec<u8>>) {
-    *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = Some((identity.fingerprint.clone(), secret));
-}
-
-/// A PIN-nel feloldott munkamenet ehhez az identitáshoz tartozik?
-pub fn session_active(dir: &Path) -> bool {
-    let Ok(id) = load_identity(dir) else { return false };
-    SESSION
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|(fp, _)| *fp == id.fingerprint)
-}
-
-/// Lezárás: a PIN-nel feloldott titok törlése a memóriából.
-pub fn lock_session() {
-    *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = None;
-}
-
-/// A munkamenet titka, ha ehhez az identitáshoz tartozik (a hívó ellenőrzi a kulcsanyagot).
-pub(crate) fn session_secret(identity: &DeviceIdentity) -> Option<Zeroizing<Vec<u8>>> {
-    SESSION
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .filter(|(fp, _)| *fp == identity.fingerprint)
-        .map(|(_, s)| s.clone())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -589,7 +556,10 @@ mod tests {
     mod keystore {
         use super::super::*;
         use crate::phase0_tests::{keystore_available, KEYSTORE_LOCK};
-        use crate::{change_master_password, decrypt_on_this_device, encrypt_for_recipient, generate_device_identity, RecipientPublic};
+        use crate::{
+            change_master_password, decrypt_on_this_device, decrypt_on_this_device_with, encrypt_for_recipient,
+            generate_device_identity, Credential, RecipientPublic,
+        };
 
         const PW: &[u8] = b"correct horse battery staple 42";
         const PIN: &str = "135790";
@@ -599,7 +569,6 @@ mod tests {
             if !keystore_available() {
                 return None;
             }
-            lock_session();
             let t = tempfile::tempdir().unwrap();
             let dev = t.path().join("dev");
             generate_device_identity(&dev, PW).unwrap();
@@ -652,24 +621,31 @@ mod tests {
 
             let enc = sample(&dev);
             assert_eq!(remaining(unlock_with_pin(&dev, "246813").unwrap_err()), Some(MAX_PIN_FAILS - 1));
-            assert!(!session_active(&dev));
             assert_eq!(pin_status(&dev).remaining, Some(MAX_PIN_FAILS - 1));
-            unlock_with_pin(&dev, PIN).unwrap();
-            assert!(session_active(&dev));
+            let unlocked = unlock_with_pin(&dev, PIN).unwrap();
+            assert_eq!(unlocked.fingerprint(), load_identity(&dev).unwrap().fingerprint);
+            assert!(!format!("{unlocked:?}").contains(&B64.encode(&unlocked.secret[..8])), "Debug leaks the secret");
             assert_eq!(pin_status(&dev).remaining, Some(MAX_PIN_FAILS), "success resets the counter");
-            // A munkamenettel üres jelszóval is megy a visszafejtés…
-            let out = decrypt_on_this_device(&enc, &dev, b"").unwrap();
+            // A feloldott identitással, kifejezetten átadva megy a visszafejtés és az aláírás…
+            let out = decrypt_on_this_device_with(&enc, &dev, Credential::Unlocked(&unlocked)).unwrap();
             assert_eq!(fs::read(out).unwrap(), b"titkos");
-            // …de a mesterjelszó cseréjéhez a valódi jelszó kell.
-            assert!(change_master_password(&dev, b"", b"new long password 12345!", b"new long password 12345!").is_err());
-            lock_session();
-            assert!(!session_active(&dev));
+            crate::ensure_signing_keys_with(&dev, Credential::Unlocked(&unlocked)).unwrap();
+            // …de a nyilvános, jelszót váró API PIN-es feloldás után is ugyanúgy elutasítja az üres
+            // jelszót: nincs rejtett globális állapot.
             assert!(decrypt_on_this_device(&enc, &dev, b"").is_err());
+            assert!(crate::decrypt_v6(&enc, &dev, b"", crate::SenderPolicy::ContactsOnly).is_err());
+            assert!(crate::ensure_signing_keys(&dev, b"").is_err());
+            assert!(change_master_password(&dev, b"", b"new long password 12345!", b"new long password 12345!").is_err());
+            // Másik identitás feloldott kulcsa nem használható.
+            let other = tempfile::tempdir().unwrap();
+            let odev = other.path().join("dev");
+            generate_device_identity(&odev, PW).unwrap();
+            assert!(decrypt_on_this_device_with(&sample(&odev), &odev, Credential::Unlocked(&unlocked)).is_err());
+            drop(unlocked);
             // A mesterjelszó mellette is működik; jelszócsere után a PIN is.
             decrypt_on_this_device(&enc, &dev, PW).unwrap();
             change_master_password(&dev, PW, b"new long password 12345!", b"new long password 12345!").unwrap();
             unlock_with_pin(&dev, PIN).unwrap();
-            lock_session();
             remove_pin(&dev).unwrap();
             assert_eq!(pin_status(&dev), PinStatus::default());
             assert!(os::pepper_load(&dev, &load_identity(&dev).unwrap().fingerprint).unwrap().is_none());
@@ -691,7 +667,6 @@ mod tests {
             fs::remove_file(state_path(&dev)).unwrap();
             assert_eq!(pin_status(&dev).remaining, Some(MAX_PIN_FAILS - 4));
             unlock_with_pin(&dev, PIN).unwrap();
-            lock_session();
             // Hamisított számláló (MAC nélkül átírt érték): zárt hiba, a PIN-burok törlődik.
             let mut st = PinState::parse(&fs::read(state_path(&dev)).unwrap()).unwrap();
             st.fails = 0;
@@ -705,11 +680,9 @@ mod tests {
             f.created_unix += 1; // nem része az AAD-nek: továbbra is jó
             fs::write(pin_path(&dev), serde_json::to_vec(&f).unwrap()).unwrap();
             unlock_with_pin(&dev, PIN).unwrap();
-            lock_session();
             f.wrap_id = "f".repeat(32); // a tükörrel sem egyezik: zárt hiba
             fs::write(pin_path(&dev), serde_json::to_vec(&f).unwrap()).unwrap();
             assert!(unlock_with_pin(&dev, PIN).is_err());
-            assert!(!session_active(&dev));
             remove_pin(&dev).unwrap();
         }
 
@@ -733,7 +706,6 @@ mod tests {
             set_pin(&dev, PW, "246813").unwrap();
             assert_eq!(pin_status(&dev).remaining, Some(MAX_PIN_FAILS));
             unlock_with_pin(&dev, "246813").unwrap();
-            lock_session();
             remove_pin(&dev).unwrap();
         }
 
@@ -747,11 +719,9 @@ mod tests {
             assert!(e.contains("missing from the OS keyring") && e.contains("master password"), "{e}");
             let st = pin_status(&dev);
             assert!(st.configured && st.remaining.is_none() && st.problem.is_some());
-            assert!(!session_active(&dev));
             // A mesterjelszó megy, és egy új PIN új borsot kap.
             set_pin(&dev, PW, PIN).unwrap();
             unlock_with_pin(&dev, PIN).unwrap();
-            lock_session();
             remove_pin(&dev).unwrap();
         }
     }

@@ -77,7 +77,9 @@ Plan: `docs/PHASE3-PLAN.md`. Stop points: report after each part; permission mat
 - 3b PIN DONE 2026-12-12: `src/pin.rs`. Second wrapping `HKDF(Argon2id(PIN,salt) ‖ pepper)`, pepper only in keyring
   (`pin-pepper-<fp>`) / DPAPI file; counter `pin_state.json` (HMAC from pepper) + keyring mirror (`pin-fails-<fp>`),
   max wins, incremented before the attempt; 10 fails → PIN wrap + pepper erased, master password still works.
-  PIN session = secret in process memory (`pin::SESSION`); `unlock_for_use` uses it when the password is EMPTY.
+  No global state: `unlock_with_pin` returns an explicit `UnlockedIdentity` (Zeroizing); the GUI holds it and passes
+  `Credential::Unlocked` to the `*_with` functions. The old password functions wrap `*_with(Credential::Password)` and
+  still fail on an empty password (tested). Auto-lock: typed passwords 5 min, unlocked identity 15 min idle (3c policy later).
   Change password / backup / revocation still need the real master password (`unlock_identity_secret`).
   Default in company mode, optional in personal mode.
 Planned: phase 3 TOTP login, local PIN unlock, signed policies (incl. `max_directory_age`, unknown-sender policy),
