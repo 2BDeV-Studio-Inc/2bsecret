@@ -23,7 +23,9 @@ keyring. Server: TLS 1.3 with SPKI pinning, enrolment codes (`2bsrv1:`), prekeys
 
 ## Hard rules
 - **Never read, print, copy or ask for release key files** (`~/release.key`, `~/release-old.key`, any `*.key`/`*.pem`).
-  Do not run `release/kiadas.sh` or `release/release.sh` yourself; prepare everything and tell the owner the command.
+  Do not run `release/kiadas.sh` or `release/release.sh` yourself in ANY form: not even `--help`, `--dry-run` or any
+  other flag. Read the files instead. Prepare everything and tell the owner the command.
+  (`release/build-old-glibc.sh` may be run: it builds in a container and never touches keys.)
 - **Do not `git push`.** The owner pushes himself. Commits are fine when asked.
 - Do not break public APIs used by `tests/cross_platform.rs` and `tests/tests_windows_gui.rs`.
 - Password strength is enforced in the GUI and in CLI `init` only, not in the crypto API.
