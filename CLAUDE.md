@@ -1,0 +1,80 @@
+# 2BSecret: notes for Claude Code
+
+Owner: Benyaa (2BDeV Studio), independent developer, Hungarian. **Reply in Hungarian**, concise:
+outcome, files changed, caveats, one next step. Code, comments in existing files and commit messages
+follow the style already in the repo (mixed Hungarian/English; keep what is there).
+
+## What this is
+Rust/egui file-encryption app (crate `twobsecret`, currently 0.8.5) with three more binaries:
+`twobsecret-server` (E2E mailbox server), `twobsecret-admin` (egui admin panel for the server's
+employee registry), `twobsecret-release` (maintainer tool: keygen|sign|verify|pubkeys).
+
+Crypto: hybrid X25519 + ML-KEM-768, AES-256-GCM-SIV in 1 MiB chunks, Argon2id, hybrid signatures
+Ed25519 + ML-DSA-65, file formats v5/v6/v7. Private keys are protected by DPAPI (Windows) or the OS
+keyring. Server: TLS 1.3 with SPKI pinning, enrolment codes (`2bsrv1:`), prekeys, ALPN `2bsp/1`.
+
+## Commands
+- Build: `cargo build --release --locked`
+- Tests: `cargo test --release --locked` (about 106 lib + 36 integration; slow Argon2/ML-DSA tests, 4-5 min).
+  Some tests need a real OS keyring. On a headless box run them under
+  `dbus-run-session` with gnome-keyring unlocked (see `.github/workflows/ci.yml`).
+- Server panel: `twobsecret-admin --dir <server-data-dir>`; CLI: `twobsecret-server --dir D staff list|add|code|disable|enable|remove`.
+- Release: `bash release/kiadas.sh [--skip-tests] [--upload] [--no-transition]`. Run by the OWNER, not by you.
+
+## Hard rules
+- **Never read, print, copy or ask for release key files** (`~/release.key`, `~/release-old.key`, any `*.key`/`*.pem`).
+  Do not run `release/kiadas.sh` or `release/release.sh` yourself; prepare everything and tell the owner the command.
+- **Do not `git push`.** The owner pushes himself. Commits are fine when asked.
+- Do not break public APIs used by `tests/cross_platform.rs` and `tests/tests_windows_gui.rs`.
+- Password strength is enforced in the GUI and in CLI `init` only, not in the crypto API.
+- Never put passwords on the command line; use prompt, `--password-file` or `TWOBSECRET_PASSWORD_FILE`.
+- Fail closed on integrity problems (contacts seal, revocation list, manifests).
+- Keep `Cargo.lock` in sync and build with `--locked`. RustSec exceptions (webbrowser RUSTSEC-2026-0257,
+  curve25519-dalek AVX-512 RUSTSEC-2026-0620) are documented in `.cargo/audit.toml` / `deny.toml`.
+- Binaries and release artefacts are not committed (`.gitignore`): no `*.deb`, `release-out/`, keys, `*.pem`.
+
+## Update signing key (important state)
+- `src/update_keys.rs` (`UPDATE_KEYS`) holds only the NEW public key since 0.8.4. The old release key leaked
+  via the public repo (commit history), so it is being retired.
+- Installed 0.8.2 clients trust only the old key. Releases made while `~/release-old.key` exists are
+  **transitional**: `latest.json` is signed with the old key, the app embeds only the new key.
+  After a grace period of a few weeks the owner makes a release with `--no-transition` and destroys the old key.
+- A manifest is valid if ANY entry of `UPDATE_KEYS` verifies both signatures; the version in `latest.json`
+  must equal the version in `Cargo.toml`. Never publish the same version twice with different hashes.
+
+## Business mode (phase 1 done in 0.8.5; phase 2 done 2026-12-12, uncommitted at time of writing)
+Phase 1, `src/server_staff.rs` (child of `server.rs`): employees added by name, one-time enrolment
+code bound to the employee, devices (max 5), disable/enable via a `disabled` marker file in the mailbox
+dir, `admin.lock` file lock for `staff.json`/`enroll.json`. UI: `src/staff_ui.rs`, binary `src/bin/twobsecret-admin.rs`.
+The admin panel has no own login; whoever can write the data dir is admin.
+
+Phase 2 follows the roadmap's OrgCert design (owner decided 2026-12-12: KEEP it). Facts are in the code; docs:
+`docs/BUSINESS-MODE.md`, status per item in `docs/BUSINESS-ROADMAP.md`.
+- `src/org.rs`: org key (`org.key.json`, separate admin password, running server never unlocks it), `IdentityClaim`,
+  per-device `OrgCert v1` (12 months, serial, role member|admin, renewed in last 30 days), signed snapshot with
+  revocation list, strictly increasing version, roots list (`MAX_ROOTS` = 4, cross-signing supported).
+- `src/server_org.rs`: approve by fingerprint, revoke device, publish (re-sign); `org init|status|devices|certs|approve|revoke|publish`.
+- Client (`src/mailbox.rs`): pins org fp from `v2` codes; `org.json` sealed (`ORG_SEAL_DOMAIN`); auto-sync every 15 min;
+  stale after `max_age_secs` (7 days) = WARNING + explicit confirmation before sending to colleagues, NEVER rejection;
+  phase-1 devices migrate via `adopt_server_org` = TOFU from the server (`pin_source = server`, permanent UI warning,
+  admin must compare the fingerprint; documented in SECURITY.md threat model). Unknown sender refused in GUI company mode.
+- Member uploads use an empty token + owner auth (no `OrgUploadBegin`); guest tokens still work.
+- Known gaps: no `caps` in `Ping`; CLI `decrypt --allow-unknown` overrides company mode; `fetch_staff_certs` (DirGet)
+  not used by the UI; no delegated issuing key (intentional).
+- Root rotation TOOLING (second root key file, dual-signing command) is phase 4; the format already supports it.
+
+Planned: phase 3 TOTP login, local PIN unlock, signed policies (incl. `max_directory_age`, unknown-sender policy),
+groups (new v8 format, v6 caps at 64 recipients), authenticated remote admin, CSV import; phase 4 hash-chained
+metadata log, optional company recovery (Shamir), hardware keys/passkeys, root rotation tooling, packaging, threat model, SBOM.
+Recovery key for the company is OPTIONAL and must be visible in the UI when on (it breaks zero-trust).
+
+## Open items
+- SECURITY.md leaked-key notice: DONE (draft 2026-12-12). Affected: 0.8.2 AND 0.8.3 (0.8.3 still embeds the old key). Transition end date 2027-01-15 CONFIRMED by owner (may be pushed out if many old installs remain; keep SECURITY.md in sync).
+- The `.deb` currently requires glibc >= 2.43 (built on a very new system); the self-updater replaces the binary,
+  so build releases on an older base (Debian 12 container or cargo-zigbuild) before wider distribution.
+- Desktop icon for the `.desktop` file; OpenSSF badge; external audit; ESP32 server demo (HiLetgo ESP-WROOM-32,
+  needs TLS 1.3 exporter support in mbedTLS); real Windows updater and rsync upload paths are untested.
+
+2. fázis (KÉSZ, 2026-12-12), cégkönyvtár: a cég hibrid gyökérkulcsa (jelszóval titkosítva, a futó szerver nem oldja fel) aláírja a dolgozók tanúsítványait. A szerver nem tud kulcsot hamisítani. A dolgozók névvel keresnek egymásra, importálás és ujjlenyomat-egyeztetés nélkül. Az új dolgozót az admin hagyja jóvá. A visszavonás a fázis 1 letiltással össze van kötve. Ez a legnagyobb darab.
+3. fázis, belépés és kezelés: TOTP, PIN-es helyi feloldás, aláírt házirend, csoportok, távoli admin műveletek, CSV-import. A csoportokhoz új v8 fájlformátum kell, mert a v6 legfeljebb 64 címzettet enged.
+4. fázis, érettség: hash-láncolt metaadat-napló, opcionális és látható vállalati helyreállítás (Shamir-féle küszöbös megosztással), hardveres kulcsok, gyökérkulcs-váltás, szerver-csomagolás, fenyegetésmodell, SBOM és külső audit előkészítése. A régi glibc-re épülő kiadás itt kötelező.

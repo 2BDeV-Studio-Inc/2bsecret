@@ -113,3 +113,4 @@ release-old.key
 # szerkesztők, naplók
 .vs/
 *.log
+eddig.md
