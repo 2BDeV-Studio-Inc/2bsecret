@@ -1502,6 +1502,9 @@ pub fn search_org_people<'a>(people: &'a OrgPeople, query: &str) -> Vec<&'a OrgP
 
 /// Egy dolgozó tanúsítványai közvetlenül a szervertől (`DirGet`), a rögzített gyökerekkel és
 /// a helyi visszavonási listával ellenőrizve. Hibás tanúsítvány: hiba.
+///
+/// A felület szándékosan nem használja: a szerver ugyanabból a kiadott könyvtárból szolgál ki, mint a
+/// teljes szinkron, így nem ad frissebb adatot. Nagy cégnél (csoportok, 3. fázis) válhat hasznossá.
 pub fn fetch_staff_certs(device_dir: &Path, staff_id: &str) -> Result<Vec<crate::org::OrgCert>> {
     let state = load_org_state(device_dir)?.ok_or_else(no_org_error)?;
     let now = now_secs();

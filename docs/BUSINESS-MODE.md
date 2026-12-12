@@ -131,8 +131,8 @@ nem újabb a már elfogadottnál. A lejárt tanúsítványú eszköz egyszerűen
   kijelöli, és a küldő saját többi eszközét is, hogy a fájl ott is olvasható legyen.
 * **Ismeretlen feladó:** ha az eszközön van céges állapot (`org.json`), az ismeretlen feladótól jött fájlt a program
   **nem nyitja meg** (*Refused: unknown sender*). Megnyitja viszont a cégkönyvtárban szereplő kollégák és a
-  kézzel felvett névjegyek fájljait. A parancssori `decrypt` alapból szintén csak ismert feladótól nyit meg fájlt,
-  de a `--allow-unknown` kapcsoló vállalati módban is felülírja ezt. A 3. fázis házirendje fogja tiltani.
+  kézzel felvett névjegyek fájljait. A parancssori `decrypt` is így működik:
+  vállalati módban a `--allow-unknown` kapcsoló hibát ad, és a fájl nem nyílik meg.
 * **Küldés kollégának:** meghívótoken helyett a saját postaláda-belépéssel (üres token + tulajdonosi hitelesítés).
   A szerver ellenőrzi, hogy a feladó és a címzett is aktív dolgozó. A napi korlátok kollégánként külön számolódnak.
   A külső vendégek a meglévő tokenes feltöltéssel továbbra is küldhetnek.
@@ -193,5 +193,9 @@ eszköz újra csatlakozik.
 ## Nem része a 2. fázisnak
 * TOTP-belépés, házirendek (pl. állítható `max_directory_age`), csoportok, távoli admin (3. fázis).
 * Napló, céges helyreállítási kulcs, passkey, gyökérkulcs-váltás eszköze (4. fázis).
+* A `DirGet` (egy dolgozó tanúsítványai) a kliensben megvan (`fetch_staff_certs`, tesztelt), de a felület
+  **szándékosan nem használja**. Ugyanabból a kiadott könyvtárból szolgál ki, mint a teljes szinkron, és a helyi
+  visszavonási listával ellenőriz, ezért a 15 percenkénti szinkronhoz képest nem ad frissebb vagy biztonságosabb
+  adatot. Nagy cégnél (3e, csoportok) lehet hasznos, ha a teljes könyvtár letöltése túl drága.
 * Delegált kiadókulcs („gyors mód”): szándékosan nincs. A roadmap is csak opcióként említi, mert a szerver feltörése
   ilyenkor hamis identitást adhatna ki.

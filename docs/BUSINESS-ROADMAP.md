@@ -70,7 +70,7 @@ Ellenőrzés: aláírás, `org_id`, idő (a kliens órájához tűréssel), ninc
 5. A kliens a tanúsítványt a kapcsolódáskor lekéri és eltárolja (lemezen **pecsételve**, mint a `contacts.seal`).
 
 ### 2.4 Címtár-pillanatkép (Directory Snapshot)
-**[KÉSZ]** `DirSnapshot{ since: u64 }` (0 = nincs még), `DirGet`, szigorúan növekvő változat. Elavulás: 7 nap után figyelmeztetés, és kollégának csak megerősítéssel küld. Elutasítás nincs. A `max_directory_age` állítása a 3. fázis házirendjével jön. A `DirGet` kliensfüggvénye (`fetch_staff_certs`) kész és tesztelt, de a felület még nem használja.
+**[KÉSZ]** `DirSnapshot{ since: u64 }` (0 = nincs még), `DirGet`, szigorúan növekvő változat. Elavulás: 7 nap után figyelmeztetés, és kollégának csak megerősítéssel küld. Elutasítás nincs. A `max_directory_age` állítása a 3. fázis házirendjével jön. A `DirGet` kliensfüggvénye (`fetch_staff_certs`) kész és tesztelt, a felület szándékosan nem használja (a teljes szinkron ugyanazt adja; lásd `docs/BUSINESS-MODE.md`).
 - Új szerverműveletek: `DirSnapshot{ since: Option<u64> }`, `DirGet{ staff_id }`.
 - A pillanatkép tartalma: `version` (szigorúan növekvő), `issued_at`, az érvényes `OrgCert`-ek, a **visszavonási lista**
   (serial + ok + időpont), a csoportok (3. fázis), a házirend (3. fázis). A pillanatképet a gyökér hibrid aláírása hitelesíti.
@@ -80,7 +80,7 @@ Ellenőrzés: aláírás, `org_id`, idő (a kliens órájához tűréssel), ninc
 - A szerver gyorsítótárból szolgál ki; az aláírást nem kell ismernie, csak tárolnia.
 
 ### 2.5 Kliens: vállalati mód
-**[KÉSZ]** Névkeresés, egy személy minden eszköze és a saját többi eszköz is címzett. Vállalati módban az ismeretlen feladó a felületen: Refuse. A CLI `decrypt --allow-unknown` ezt még felülírja; a 3. fázis házirendje zárja le. Eltérés: a felület nem vált külön módra. A személyes funkciók megmaradnak, a kollégák [company] névjegyként jelennek meg.
+**[KÉSZ]** Névkeresés, egy személy minden eszköze és a saját többi eszköz is címzett. Vállalati módban az ismeretlen feladó: Refuse, a felületen és a CLI-ben is (a `--allow-unknown` ott hibát ad). Eltérés: a felület nem vált külön módra. A személyes funkciók megmaradnak, a kollégák [company] névjegyként jelennek meg.
 - Üzemmód futásidőben: ha van pecsételt `org.json` (org profil), a felület vállalati módra vált; különben személyes.
 - Nincs importálás és biztonsági szám: a címzett kiválasztása **névkereséssel** a címtárból. Egy személy minden érvényes
   eszközére titkosít (legfeljebb 5), plusz a küldő saját eszközeire. A v6/v7 címzettlistát a tanúsítványokból építsd.
