@@ -49,6 +49,15 @@ includes twobsecret-server, an optional end-to-end encrypted mailbox server."""
 depends = "$auto, libxcb-render0, libxcb-shape0, libxcb-xfixes0, libxkbcommon0"
 section = "utils"
 priority = "optional"
+assets = [
+  ["target/release/twobsecret", "usr/bin/", "755"],
+  ["target/release/twobsecret-server", "usr/bin/", "755"],
+  ["target/release/twobsecret-admin", "usr/bin/", "755"],
+  ["packaging/linux/twobsecret.desktop", "usr/share/applications/", "644"],
+  ["packaging/linux/twobsecret-mime.xml", "usr/share/mime/packages/twobsecret.xml", "644"],
+  ["packaging/linux/twobsecret-dolphin.desktop", "usr/share/kio/servicemenus/twobsecret.desktop", "755"],
+  ["README.md", "usr/share/doc/twobsecret/README", "644"],
+]
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-dpapi = "0.2"

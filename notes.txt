@@ -1,2 +1,10 @@
-Kiadási kulcs frissítése.Minden felhasználónak érdemes frissíteni!
-Release key updating.Every user must update the app!
+Business server: employees are added by name with a one-time enrolment code
+New admin panel (twobsecret-admin) and command line (twobsecret-server staff ...)
+Disable, enable or remove an employee; up to 5 devices per employee
+Write lock for the server's employee registry (admin.lock)
+Update-signing key rotation: this release moves existing installs to the new key
+Vállalati szerver: dolgozók felvétele névvel, egyszer használatos csatlakozási kóddal
+Új admin felület (twobsecret-admin) és parancssor (twobsecret-server staff ...)
+Dolgozó letiltása, engedélyezése, törlése; dolgozónként legfeljebb 5 eszköz
+Írási zár a szerver dolgozói nyilvántartásához (admin.lock)
+Frissítés-aláíró kulcs cseréje: ez a kiadás a meglévő telepítéseket az új kulcsra viszi át
