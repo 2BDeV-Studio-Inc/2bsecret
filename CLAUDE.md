@@ -70,8 +70,8 @@ Recovery key for the company is OPTIONAL and must be visible in the UI when on (
 
 ## Open items
 - SECURITY.md leaked-key notice: DONE (draft 2026-12-12). Affected: 0.8.2 AND 0.8.3 (0.8.3 still embeds the old key). Transition end date 2027-01-15 CONFIRMED by owner (may be pushed out if many old installs remain; keep SECURITY.md in sync).
-- The `.deb` currently requires glibc >= 2.43 (built on a very new system); the self-updater replaces the binary,
-  so build releases on an older base (Debian 12 container or cargo-zigbuild) before wider distribution.
+- glibc: host builds need glibc 2.43. Release with `bash release/kiadas.sh --old-glibc` (Debian 12 container via
+  `release/build-old-glibc.sh`, verified GLIBC_2.35 with objdump on 2026-12-12). The kiadas.sh post-check now FAILS above 2.36.
 - Desktop icon for the `.desktop` file; OpenSSF badge; external audit; ESP32 server demo (HiLetgo ESP-WROOM-32,
   needs TLS 1.3 exporter support in mbedTLS); real Windows updater and rsync upload paths are untested.
 

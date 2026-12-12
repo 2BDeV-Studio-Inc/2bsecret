@@ -19,6 +19,8 @@
 #   --base-url URL     a CDN mappa címe      (alap: https://cdn.2bdevon.top/2bsecret)
 #   --windows-exe FÁJL egy Windowson fordított twobsecret.exe is kerüljön a jegyzékbe
 #   --skip-tests       a tesztek kihagyása (nem ajánlott)
+#   --prebuilt MAPPA   nem fordít: a MAPPA/twobsecret és MAPPA/twobsecret_<verzió>-1_amd64.deb kerül a
+#                      kiadásba (release/build-old-glibc.sh kimenete: target/old-glibc/dist)
 #   --upload           építés után feltöltés rsync-kel az UPLOAD_TARGET címre (pl. user@host:/var/www/2bsecret/)
 #   --upload-only      nem épít újra: a már kész release-out/<verzió> mappát tölti fel
 #   --dry-run          csak kiírja a lépéseket, nem épít és nem ír alá
@@ -43,6 +45,7 @@ SKIP_TESTS=0
 UPLOAD=0
 UPLOAD_ONLY=0
 DRY=0
+PREBUILT=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -56,7 +59,8 @@ while [ $# -gt 0 ]; do
     --upload) UPLOAD=1; shift ;;
     --upload-only) UPLOAD=1; UPLOAD_ONLY=1; shift ;;
     --dry-run) DRY=1; shift ;;
-    -h|--help) sed -n '2,28p' "$SELF"; exit 0 ;;
+    --prebuilt) PREBUILT="${2%/}"; shift 2 ;;
+    -h|--help) sed -n '2,30p' "$SELF"; exit 0 ;;
     *) echo "Ismeretlen kapcsoló: $1 (lásd: bash release/release.sh --help)" >&2; exit 2 ;;
   esac
 done
@@ -121,13 +125,18 @@ else
   if [ "$SKIP_TESTS" = 1 ]; then warn "A tesztek kihagyva."; else run cargo test --release --locked; fi
 
   # ---- 2. fordítás és csomag ---------------------------------------------------
-  say "2. Fordítás és .deb csomag"
-  run cargo build --release --locked
-  run cargo deb --locked --no-build
-
-  BIN="$ROOT/target/release/twobsecret"
   DEB_NAME="twobsecret_${VERSION}-1_amd64.deb"
-  DEB="$ROOT/target/debian/$DEB_NAME"
+  if [ -n "$PREBUILT" ]; then
+    say "2. Előre fordított bináris és .deb: $PREBUILT"
+    BIN="$PREBUILT/twobsecret"
+    DEB="$PREBUILT/$DEB_NAME"
+  else
+    say "2. Fordítás és .deb csomag"
+    run cargo build --release --locked
+    run cargo deb --locked --no-build
+    BIN="$ROOT/target/release/twobsecret"
+    DEB="$ROOT/target/debian/$DEB_NAME"
+  fi
   if [ "$DRY" = 0 ]; then
     [ -f "$BIN" ] || die "Hiányzik a bináris: $BIN"
     [ -f "$DEB" ] || die "Hiányzik a csomag: $DEB (a cargo-deb másik nevet adott? lásd: ls target/debian/)"
