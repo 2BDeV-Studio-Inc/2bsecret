@@ -293,6 +293,22 @@ impl App {
     }
 }
 
+/// A feladó-szabály a `decrypt` parancshoz. Vállalati módban (van `org.json`) az ismeretlen feladó
+/// fájlja a parancssorból sem nyitható meg, ahogy a felületen sem: a `--allow-unknown` ilyenkor hiba,
+/// még a visszafejtés (és egy v7 előkulcs felhasználása) előtt.
+fn sender_policy(device_dir: &Path, allow_unknown: bool) -> Result<SenderPolicy> {
+    if !allow_unknown {
+        return Ok(SenderPolicy::ContactsOnly);
+    }
+    if crate::mailbox::is_enterprise(device_dir) {
+        return Err(anyhow!(
+            "Ez az eszköz vállalati módban van: ismeretlen feladó fájlja nem nyitható meg, a --allow-unknown \
+             itt nem használható. Frissítsd a cégkönyvtárat (Server fül), vagy kérdezd az adminisztrátort."
+        ));
+    }
+    Ok(SenderPolicy::AcceptUnknown)
+}
+
 fn cmd_decrypt(a: &Args) -> Result<()> {
     let [input] = a.positional.as_slice() else {
         return Err(anyhow!("decrypt: pontosan egy fájl kell"));
@@ -302,7 +318,7 @@ fn cmd_decrypt(a: &Args) -> Result<()> {
     let pw = read_password(a)?;
     let version = peek_file_version(input)?;
     let out = if version == 6 || version == 7 {
-        let policy = if a.flag("--allow-unknown") { SenderPolicy::AcceptUnknown } else { SenderPolicy::ContactsOnly };
+        let policy = sender_policy(&dd, a.flag("--allow-unknown"))?;
         match decrypt_v6(input, &dd, pw.as_bytes(), policy) {
             Ok(o) => {
                 match (&o.sender.contact_label, o.sender.verified) {
@@ -324,6 +340,13 @@ fn cmd_decrypt(a: &Args) -> Result<()> {
             }
             Err(e) => {
                 if let Some(u) = e.downcast_ref::<UnknownSenderError>() {
+                    if crate::mailbox::is_enterprise(&dd) {
+                        return Err(anyhow!(
+                            "Ismeretlen feladó: \"{}\" [{}]. Vállalati módban csak a cégkönyvtár kollégáitól és a saját névjegyeidtől nyitható meg fájl; frissítsd a cégkönyvtárat, vagy kérdezd az adminisztrátort.",
+                            u.claimed_name,
+                            &u.fingerprint[..16.min(u.fingerprint.len())]
+                        ));
+                    }
                     return Err(anyhow!(
                         "Ismeretlen feladó: \"{}\" [{}]. Importáld a meghívóját (import-invite), vagy használd a --allow-unknown kapcsolót.",
                         u.claimed_name,
@@ -529,6 +552,56 @@ mod tests {
         b.append_link(&mut h, "x", "/etc/passwd").unwrap();
         b.finish().unwrap();
         assert!(unpack_tar(&linkt, &root.path().join("d2")).is_err());
+    }
+
+    #[test]
+    fn allow_unknown_policy_depends_on_company_mode() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(matches!(sender_policy(d.path(), false).unwrap(), SenderPolicy::ContactsOnly));
+        assert!(matches!(sender_policy(d.path(), true).unwrap(), SenderPolicy::AcceptUnknown));
+        fs::write(d.path().join("org.json"), b"{}").unwrap();
+        assert!(crate::mailbox::is_enterprise(d.path()));
+        assert!(matches!(sender_policy(d.path(), false).unwrap(), SenderPolicy::ContactsOnly));
+        assert!(sender_policy(d.path(), true).is_err());
+    }
+
+    #[test]
+    fn decrypt_allow_unknown_is_refused_in_company_mode() {
+        let _g = KEYSTORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !keystore_available() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let (alice, bob) = (root.path().join("alice"), root.path().join("bob"));
+        let pwfile = root.path().join("pw");
+        fs::write(&pwfile, "Correct-Horse-Battery-9!x\n").unwrap();
+        let (pwf, ad, bd) = (pwfile.to_str().unwrap(), alice.to_str().unwrap(), bob.to_str().unwrap());
+        for d in [ad, bd] {
+            assert_eq!(run_cli(&s(&["init", "--password-file", pwf, "--device-dir", d])), Some(0));
+        }
+        // Alice ismeri Bobot, Bob Alice-t nem: Bobnak Alice ismeretlen feladó.
+        let inv_b = root.path().join("b.2binvite");
+        assert_eq!(run_cli(&s(&["invite", "--name", "Bob", "--out", inv_b.to_str().unwrap(), "--password-file", pwf, "--device-dir", bd])), Some(0));
+        assert_eq!(run_cli(&s(&["import-invite", inv_b.to_str().unwrap(), "--device-dir", ad])), Some(0));
+        let f = root.path().join("memo.txt");
+        fs::write(&f, b"from alice").unwrap();
+        assert_eq!(run_cli(&s(&["encrypt", f.to_str().unwrap(), "--to", "bob", "--password-file", pwf, "--device-dir", ad])), Some(0));
+        fs::remove_file(&f).unwrap();
+        let enc = fs::read_dir(root.path()).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.extension().and_then(|e| e.to_str()) == Some("2brecip")).expect("encrypted file");
+        let e = enc.to_str().unwrap();
+        let decrypted = || [f.clone(), root.path().join("decrypted_memo.txt")].into_iter().any(|p| p.exists());
+
+        // Személyes mód: kapcsoló nélkül elutasít, --allow-unknown-nal megnyitja.
+        assert_eq!(run_cli(&s(&["decrypt", e, "--password-file", pwf, "--device-dir", bd])), Some(1));
+        assert!(!decrypted());
+        // Vállalati mód: a --allow-unknown sem nyitja meg.
+        fs::write(bob.join("org.json"), b"{}").unwrap();
+        assert_eq!(run_cli(&s(&["decrypt", e, "--allow-unknown", "--password-file", pwf, "--device-dir", bd])), Some(1));
+        assert_eq!(run_cli(&s(&["decrypt", e, "--password-file", pwf, "--device-dir", bd])), Some(1));
+        assert!(!decrypted(), "company mode must not open a file from an unknown sender");
+        fs::remove_file(bob.join("org.json")).unwrap();
+        assert_eq!(run_cli(&s(&["decrypt", e, "--allow-unknown", "--password-file", pwf, "--device-dir", bd])), Some(0));
+        assert!(decrypted());
     }
 
     #[test]
