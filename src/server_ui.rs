@@ -319,7 +319,9 @@ impl App {
         let dir = self.device_dir.clone();
         // A mesterjelszó csak a memóriában lévő másolatból jön; ha nincs megadva,
         // az utántöltés kimarad (a prekey-ek aláírásához kell).
-        let pw = Zeroizing::new(self.master_password.as_bytes().to_vec());
+        let pw = self.op_password();
+        // PIN-nel feloldva a jelszó üres, a titok a munkamenetben van (3b).
+        let can_sign = self.has_credential();
         self.srv.last_poll = Some(Instant::now());
         self.spawn_task(ctx, "Checking the server…", move |_, _| {
             TaskResult::Refreshed((|| {
@@ -327,7 +329,7 @@ impl App {
                 let files = inbox.list()?;
                 let tokens = inbox.list_tokens()?;
                 let (mut prekeys_added, mut prekey_error) = (0, None);
-                if !pw.is_empty() {
+                if can_sign {
                     match replenish_prekeys(&dir, &pw) {
                         Ok(n) => prekeys_added = n,
                         Err(e) => prekey_error = Some(format!("{e:#}")),
@@ -342,7 +344,7 @@ impl App {
     /// Meghívó készítése a saját postaládával (háttérben, mert hálózatot használ).
     pub(crate) fn start_invite_with_server(&mut self, ctx: &egui::Context, out: PathBuf) {
         let dir = self.device_dir.clone();
-        let pw = Zeroizing::new(self.master_password.as_bytes().to_vec());
+        let pw = self.op_password();
         let name = self.display_name.clone();
         let label = if self.srv.token_label.trim().is_empty() {
             "(unnamed invite)".to_string()
@@ -360,12 +362,12 @@ impl App {
 
     /// Az identitás beküldése a cég admin általi jóváhagyásra.
     fn start_org_submit(&mut self, ctx: &egui::Context) {
-        if self.master_password.is_empty() {
-            self.status = "Enter the master password first (it signs your identity for the company).".to_string();
+        if !self.has_credential() {
+            self.status = "Unlock first: PIN or master password (it signs your identity for the company).".to_string();
             return;
         }
         let dir = self.device_dir.clone();
-        let pw = Zeroizing::new(self.master_password.as_bytes().to_vec());
+        let pw = self.op_password();
         self.spawn_task(ctx, "Sending your identity to the administrator…", move |_, _| {
             TaskResult::OrgSubmitted(submit_org_identity(&dir, &pw).map_err(|e| format!("{e:#}")))
         });
@@ -406,13 +408,13 @@ impl App {
     }
 
     fn start_receive(&mut self, ctx: &egui::Context, info: FileInfo) {
-        if self.master_password.is_empty() {
-            self.status = "Enter the master password first (it opens the received file).".to_string();
+        if !self.has_credential() {
+            self.status = "Unlock first: PIN or master password (it opens the received file).".to_string();
             return;
         }
         let dir = self.device_dir.clone();
         let save_dir = self.default_save_dir();
-        let pw = Zeroizing::new(self.master_password.as_bytes().to_vec());
+        let pw = self.op_password();
         let delete_after = self.srv.delete_after_receive;
         self.spawn_task(ctx, "Receiving…", move |prog, cancel| {
             TaskResult::Received(
@@ -437,8 +439,8 @@ impl App {
             self.status = "Fix the contact list problem shown above first.".to_string();
             return;
         }
-        if self.master_password.is_empty() {
-            self.status = "Enter the master password first (it signs the file).".to_string();
+        if !self.has_credential() {
+            self.status = "Unlock first: PIN or master password (it signs the file).".to_string();
             return;
         }
         if chosen.is_empty() {
@@ -455,7 +457,7 @@ impl App {
         self.srv.confirm_stale_send = false;
         let _ = save_display_name(&self.device_dir, &self.display_name);
         let dir = self.device_dir.clone();
-        let pw = Zeroizing::new(self.master_password.as_bytes().to_vec());
+        let pw = self.op_password();
         let (name, include_self, delete, fs_policy) = (
             self.display_name.clone(),
             self.include_self,
@@ -525,7 +527,7 @@ impl App {
                 self.srv.code_input.clear();
                 self.refresh_server_state();
                 // Céges kód: az identitás rögtön megy jóváhagyásra (ha a jelszó megvan).
-                if p.org_fp.is_some() && !self.master_password.is_empty() {
+                if p.org_fp.is_some() && self.has_credential() {
                     self.start_org_submit(ctx);
                 } else {
                     self.start_refresh(ctx);
@@ -635,7 +637,7 @@ impl App {
                     format_fingerprint(&fp)
                 );
                 self.refresh_server_state();
-                if !self.master_password.is_empty() {
+                if self.has_credential() {
                     self.start_org_submit(ctx);
                 }
             }

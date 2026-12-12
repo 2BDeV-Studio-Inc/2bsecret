@@ -53,3 +53,10 @@ path = "fuzz_targets/totp_formats.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "pin_formats"
+path = "fuzz_targets/pin_formats.rs"
+test = false
+doc = false
+bench = false

@@ -66,8 +66,8 @@ impl App {
             self.status = "Select a file first.".to_string();
             return;
         };
-        if self.master_password.is_empty() {
-            self.status = "Enter the master password first.".to_string();
+        if !self.has_credential() {
+            self.status = "Unlock first (PIN or master password, top of the window).".to_string();
             return;
         }
         let version = match peek_file_version(&path) {
@@ -77,7 +77,7 @@ impl App {
                 return;
             }
         };
-        let (dir, pw) = (self.device_dir.clone(), Zeroizing::new(self.master_password.as_bytes().to_vec()));
+        let (dir, pw) = (self.device_dir.clone(), self.op_password());
         if version != 6 && version != 7 {
             self.pending_unknown = None;
             self.start_job("Decrypting…", move || {
@@ -274,8 +274,8 @@ impl App {
         });
         ui.horizontal(|ui| {
             if ui.button("Create my invite…").clicked() {
-                if self.master_password.is_empty() {
-                    self.status = "Enter the master password first (it signs your invite) — field at the top of the window.".to_string();
+                if !self.has_credential() {
+                    self.status = "Unlock first (it signs your invite): PIN or master password, top of the window.".to_string();
                 } else if self.display_name.trim().is_empty() {
                     self.status = "Enter your name first (field above the button).".to_string();
                 } else if let Some(path) = FileDialog::new()
@@ -292,7 +292,7 @@ impl App {
                     } else {
                         match export_invite(
                             &self.device_dir,
-                            self.master_password.as_bytes(),
+                            &self.op_password(),
                             &self.display_name,
                             &path,
                         ) {
@@ -568,14 +568,14 @@ impl App {
                 self.status = "Fix the contact list problem shown on the Contacts tab first.".to_string();
             } else if self.selected_file.is_none() {
                 self.status = "Select a file first.".to_string();
-            } else if self.master_password.is_empty() {
-                self.status = "Enter the master password first (it signs the file) — field at the top of the window.".to_string();
+            } else if !self.has_credential() {
+                self.status = "Unlock first (it signs the file): PIN or master password, top of the window.".to_string();
             } else if chosen.is_empty() && !self.include_self {
                 self.status = "Tick at least one contact (or \"encrypt for myself\").".to_string();
             } else if let Some(path) = self.selected_file.clone() {
                 let _ = save_display_name(&self.device_dir, &self.display_name);
                 let unverified = chosen.iter().filter(|c| !c.verified && c.org.is_none()).count();
-                let (dir, pw) = (self.device_dir.clone(), Zeroizing::new(self.master_password.as_bytes().to_vec()));
+                let (dir, pw) = (self.device_dir.clone(), self.op_password());
                 let (include_self, name, delete) =
                     (self.include_self, self.display_name.clone(), self.securely_delete_original);
                 self.start_job("Encrypting and signing…", move || JobResult::Encrypted {

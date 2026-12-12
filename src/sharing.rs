@@ -390,7 +390,7 @@ fn ensure_signing_keys_inner(
     password: &[u8],
 ) -> Result<(DeviceIdentity, Zeroizing<Vec<u8>>)> {
     let identity = load_identity(device_dir)?;
-    let secret = unlock_identity_secret(&identity, password)?;
+    let secret = unlock_for_use(&identity, password)?;
     check_key_material(&secret, &identity.public_key_b64, &identity.ml_kem_public_key_b64)?;
 
     if secret.len() == FULL_SK_LEN {
@@ -404,6 +404,10 @@ fn ensure_signing_keys_inner(
         ));
     }
 
+    if password.is_empty() {
+        // A frissítés újracsomagol: ehhez a mesterjelszó kell (PIN-nel nem megy).
+        return Err(anyhow!("Unlock once with the master password (this adds the signing keys)"));
+    }
     let seeds = generate_signing_seeds();
     let public = signing_public_from_seeds(seeds.as_slice())?;
     let mut new_secret = Zeroizing::new(Vec::with_capacity(FULL_SK_LEN));
@@ -2391,7 +2395,7 @@ pub fn decrypt_v6(
     policy: SenderPolicy,
 ) -> Result<V6Outcome> {
     let identity = load_identity(device_dir)?;
-    let secret = unlock_identity_secret(&identity, password)?;
+    let secret = unlock_for_use(&identity, password)?;
     let own = load_own_keys(&identity, &secret)?;
 
     let mut fin = File::open(input)?;

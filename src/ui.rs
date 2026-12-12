@@ -41,6 +41,20 @@ pub(crate) struct UiState {
     last_seen: String,
     show_log: bool,
     pub(crate) upd: crate::update_ui::UpdateUi,
+    /// 3b: PIN-es feloldás.
+    pub(crate) pin: PinUi,
+}
+
+/// A PIN-es feloldás felületi állapota. A beírt PIN-ek csak memóriában, zároláskor nullázódnak.
+#[derive(Default)]
+pub(crate) struct PinUi {
+    pub input: Zeroizing<String>,
+    pub new: Zeroizing<String>,
+    pub new2: Zeroizing<String>,
+    /// PIN-nel feloldva (a titok a `pin` modul munkamenetében van).
+    pub unlocked: bool,
+    /// Gyorsítótár: a PIN állapota és a vállalati mód (`None`: újra kell olvasni).
+    pub status: Option<(crate::pin::PinStatus, bool)>,
 }
 
 impl Default for UiState {
@@ -54,6 +68,7 @@ impl Default for UiState {
             last_seen: String::new(),
             show_log: false,
             upd: crate::update_ui::UpdateUi::default(),
+            pin: PinUi::default(),
         }
     }
 }
@@ -170,8 +185,82 @@ impl App {
         Zeroizing::new(self.master_password.as_bytes().to_vec())
     }
 
-    /// A beírt mesterjelszót ebben a munkamenetben már sikeresen ellenőriztük?
+    /// Feloldva (mesterjelszóval vagy PIN-nel)?
     pub(crate) fn pw_verified(&self) -> bool {
+        self.ui_state.pin.unlocked || self.master_verified()
+    }
+
+    /// Van-e mivel műveletet végezni: PIN-munkamenet, vagy beírt mesterjelszó.
+    pub(crate) fn has_credential(&self) -> bool {
+        self.ui_state.pin.unlocked || !self.master_password.is_empty()
+    }
+
+    /// A műveleteknek átadott jelszó: PIN-nel feloldva (és nem ellenőrzött mesterjelszó mellett)
+    /// üres, ilyenkor a műveletek a PIN-munkamenet titkát használják (`unlock_for_use`).
+    pub(crate) fn op_password(&self) -> Zeroizing<Vec<u8>> {
+        if self.ui_state.pin.unlocked && !self.master_verified() {
+            Zeroizing::new(Vec::new())
+        } else {
+            self.pw_copy()
+        }
+    }
+
+    /// A PIN állapota és a vállalati mód (gyorsítótárból; a kulcstárat nem olvassuk minden képkockán).
+    pub(crate) fn pin_state(&mut self) -> (crate::pin::PinStatus, bool) {
+        if self.ui_state.pin.status.is_none() {
+            let st = if self.identity_exists() { crate::pin::pin_status(&self.device_dir) } else { Default::default() };
+            self.ui_state.pin.status = Some((st, crate::mailbox::is_enterprise(&self.device_dir)));
+        }
+        self.ui_state.pin.status.clone().unwrap_or_default()
+    }
+
+    /// Feloldás PIN-nel.
+    pub(crate) fn do_pin_unlock(&mut self, ctx: &egui::Context) {
+        let pin = Zeroizing::new(self.ui_state.pin.input.trim().to_string());
+        self.ui_state.pin.input.zeroize();
+        self.ui_state.pin.input.clear();
+        let r = crate::pin::unlock_with_pin(&self.device_dir, &pin);
+        self.ui_state.pin.status = None;
+        match r {
+            Ok(()) => {
+                self.ui_state.pin.unlocked = true;
+                self.refresh_sharing_state();
+                self.status = "Unlocked with your PIN.".to_string();
+                if self.srv_connected() && !self.srv_busy() {
+                    self.start_refresh(ctx);
+                }
+            }
+            Err(e) => {
+                self.ui_state.pin.unlocked = false;
+                self.status = format!("PIN unlock failed: {e:#}");
+            }
+        }
+    }
+
+    /// PIN beállítása (a fejlécben beírt mesterjelszóval).
+    fn do_set_pin(&mut self) {
+        if self.ui_state.pin.new.as_str() != self.ui_state.pin.new2.as_str() {
+            self.status = "The two PINs do not match.".to_string();
+            return;
+        }
+        if self.master_password.is_empty() {
+            self.status = "Type your master password at the top first: setting a PIN needs it.".to_string();
+            return;
+        }
+        let r = crate::pin::set_pin(&self.device_dir, self.master_password.as_bytes(), self.ui_state.pin.new.trim());
+        for f in [&mut self.ui_state.pin.new, &mut self.ui_state.pin.new2] {
+            f.zeroize();
+            f.clear();
+        }
+        self.ui_state.pin.status = None;
+        match r {
+            Ok(()) => self.status = "PIN set. Next time you can unlock with it; the master password keeps working too.".to_string(),
+            Err(e) => self.status = format!("Could not set the PIN: {e:#}"),
+        }
+    }
+
+    /// A beírt mesterjelszót ebben a munkamenetben már sikeresen ellenőriztük?
+    fn master_verified(&self) -> bool {
         !self.master_password.is_empty()
             && self
                 .ui_state
@@ -197,6 +286,11 @@ impl App {
                 self.ui_state.pw_check = Some(self.pw_copy());
                 self.refresh_sharing_state();
                 self.status = "Unlocked: the master password is correct.".to_string();
+                // 3b: vállalati módban a napi feloldás PIN-nel az alapértelmezett.
+                let (pin, company) = self.pin_state();
+                if company && !pin.configured {
+                    self.status.push_str(" | Your company uses PIN unlock: set a PIN on the Settings tab for daily use.");
+                }
                 if self.srv_connected() && !self.srv_busy() {
                     // Csatlakozva a jelszó megvan: töltsük fel az egyszer használatos kulcsokat.
                     self.start_refresh(ctx);
@@ -309,7 +403,41 @@ impl App {
                 ui.heading("2BSecret");
                 ui.weak(format!("v{}", env!("CARGO_PKG_VERSION")));
                 ui.separator();
-                ui.label("Master password:");
+                // 3b: ha van PIN, az a napi feloldás; a mesterjelszó mellette marad.
+                let (pin, company) = if self.identity_exists() { self.pin_state() } else { Default::default() };
+                if pin.configured && !self.pw_verified() {
+                    ui.label("PIN:");
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut *self.ui_state.pin.input)
+                            .password(true)
+                            .hint_text("PIN")
+                            .desired_width(90.0),
+                    );
+                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (ui.button("Unlock with PIN").clicked() || enter) && !self.ui_state.pin.input.is_empty() {
+                        self.do_pin_unlock(ctx);
+                    }
+                    match (pin.remaining, &pin.problem) {
+                        (_, Some(p)) => {
+                            ui.colored_label(WARN, "PIN not available").on_hover_text(p.as_str());
+                        }
+                        (Some(n), None) if n < crate::pin::MAX_PIN_FAILS => {
+                            ui.colored_label(WARN, format!("{n} attempts left"));
+                        }
+                        _ => {}
+                    }
+                    ui.separator();
+                    ui.label("or master password:");
+                } else {
+                    if company
+                        && !pin.configured
+                        && self.master_verified()
+                        && ui.small_button("Set up PIN…").on_hover_text("Your company uses PIN unlock for daily use").clicked()
+                    {
+                        self.ui_state.tab = Tab::Settings;
+                    }
+                    ui.label("Master password:");
+                }
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut *self.master_password)
                         .password(true)
@@ -324,7 +452,9 @@ impl App {
                 if enter || clicked {
                     self.do_unlock(ctx);
                 }
-                if self.pw_verified() {
+                if self.ui_state.pin.unlocked && !self.master_verified() {
+                    ui.colored_label(GOOD, "Unlocked (PIN)");
+                } else if self.pw_verified() {
                     ui.colored_label(GOOD, "Unlocked");
                 } else if !self.master_password.is_empty() {
                     ui.colored_label(WARN, "typed, not checked yet");
@@ -563,7 +693,7 @@ impl App {
                 ui,
                 &[
                     ("your identity (Identity tab)", self.identity_exists()),
-                    ("unlock with the master password (top)", self.pw_verified() || !self.master_password.is_empty()),
+                    ("unlock (PIN or master password, top)", self.pw_verified() || self.has_credential()),
                     ("your name", !self.display_name.trim().is_empty()),
                 ],
             );
@@ -623,7 +753,7 @@ impl App {
                 &[
                     ("a selected file", self.selected_file.is_some()),
                     ("at least one ticked contact", any),
-                    ("the master password (top)", !self.master_password.is_empty()),
+                    ("unlocked (PIN or master password, top)", self.has_credential()),
                 ],
             );
             ui.checkbox(
@@ -648,7 +778,7 @@ impl App {
                 ui,
                 &[
                     ("a selected file", self.selected_file.is_some()),
-                    ("the master password (top)", !self.master_password.is_empty()),
+                    ("unlocked (PIN or master password, top)", self.has_credential()),
                 ],
             );
             ui.horizontal(|ui| {
@@ -748,8 +878,8 @@ impl App {
                      leak of your keys cannot open that file. New keys are published automatically while you \
                      are unlocked and press Check mailbox now (or leave automatic checking on).",
                 );
-                if self.master_password.is_empty() {
-                    ui.colored_label(WARN, "Unlock with the master password (top) so that keys can be published.");
+                if !self.has_credential() {
+                    ui.colored_label(WARN, "Unlock (PIN or master password, top) so that keys can be published.");
                 } else if n == 0 {
                     ui.colored_label(WARN, "None yet: press Check mailbox now above to publish a batch.");
                 }
@@ -759,10 +889,74 @@ impl App {
 
     // ───────────────────────── Beállítások ─────────────────────────
 
+    /// 3b: PIN beállítása, cseréje, kikapcsolása.
+    fn pin_card(&mut self, ui: &mut egui::Ui) {
+        if !self.identity_exists() {
+            ui.weak("Create your identity first (Identity tab).");
+            return;
+        }
+        let (pin, company) = self.pin_state();
+        if company {
+            ui.label("Your company uses PIN unlock for daily use. The master password keeps working, and you need it to set or change the PIN.");
+        } else {
+            ui.label("Optional: unlock with a short PIN instead of the master password. The master password keeps working.");
+        }
+        ui.weak(format!(
+            "At least {} digits; easy patterns (123456, 000000, 121212) are refused. After {} wrong PINs the PIN is erased and \
+             you unlock with the master password. The PIN only works on this computer and user account: part of its key \
+             is kept in the operating system's key store.",
+            crate::pin::MIN_PIN_DIGITS,
+            crate::pin::MAX_PIN_FAILS
+        ));
+        match (&pin.problem, pin.configured, pin.remaining) {
+            (Some(p), _, _) => {
+                ui.colored_label(WARN, format!("PIN unlock is not available: {p}"));
+            }
+            (None, true, Some(n)) => {
+                ui.colored_label(GOOD, format!("PIN is set ({n} of {} attempts left).", crate::pin::MAX_PIN_FAILS));
+            }
+            (None, false, _) => {
+                ui.label("No PIN is set on this device.");
+            }
+            _ => {}
+        }
+        ui.horizontal(|ui| {
+            ui.label(if pin.configured { "New PIN:" } else { "PIN:" });
+            ui.add(egui::TextEdit::singleline(&mut *self.ui_state.pin.new).password(true).desired_width(110.0));
+            ui.label("Again:");
+            ui.add(egui::TextEdit::singleline(&mut *self.ui_state.pin.new2).password(true).desired_width(110.0));
+        });
+        if let Err(e) = crate::pin::check_pin_rules(self.ui_state.pin.new.trim()) {
+            if !self.ui_state.pin.new.is_empty() {
+                ui.colored_label(WARN, format!("{e}"));
+            }
+        }
+        ui.horizontal(|ui| {
+            let label = if pin.configured { "Change PIN" } else { "Set PIN" };
+            if ui
+                .add_enabled(!self.ui_state.pin.new.is_empty(), egui::Button::new(label))
+                .on_hover_text("Uses the master password typed at the top of the window")
+                .clicked()
+            {
+                self.do_set_pin();
+            }
+            if pin.configured && ui.button("Turn off PIN").clicked() {
+                match crate::pin::remove_pin(&self.device_dir) {
+                    Ok(()) => self.status = "PIN turned off: unlock with the master password.".to_string(),
+                    Err(e) => self.status = format!("Could not turn off the PIN: {e:#}"),
+                }
+                self.ui_state.pin.status = None;
+            }
+        });
+    }
+
     fn settings_tab(&mut self, ui: &mut egui::Ui) {
         ui.heading("Settings");
         card(ui, "Updates", |ui| {
             self.updates_card(ui);
+        });
+        card(ui, "PIN unlock", |ui| {
+            self.pin_card(ui);
         });
         card(ui, "Change master password", |ui| {
             ui.label("Uses the password typed at the top of the window as your current one. Your keys and fingerprint stay the same.");
@@ -1162,6 +1356,49 @@ mod tests {
         assert!(app.is_locked());
         frame(&mut app);
         app.ui_state.show_log = true;
+        frame(&mut app);
+
+        // 3b: PIN beállítása a Settings fülön (mesterjelszóval), feloldás PIN-nel, zárolás.
+        app.ui_state.tab = Tab::Settings;
+        frame(&mut app);
+        *app.ui_state.pin.new = "135790".into();
+        *app.ui_state.pin.new2 = "135790".into();
+        app.do_set_pin();
+        assert!(app.status.contains("Type your master password"), "{}", app.status);
+        app.master_password = Zeroizing::new("correct horse battery staple 42".to_string());
+        *app.ui_state.pin.new = "123456".into();
+        *app.ui_state.pin.new2 = "123456".into();
+        frame(&mut app);
+        app.do_set_pin();
+        assert!(app.status.contains("Could not set the PIN"), "{}", app.status);
+        *app.ui_state.pin.new = "135790".into();
+        *app.ui_state.pin.new2 = "135790".into();
+        app.do_set_pin();
+        assert!(app.status.starts_with("PIN set"), "{}", app.status);
+        assert!(app.ui_state.pin.new.is_empty());
+        app.lock(&ctx, "test");
+        for t in tabs {
+            app.ui_state.tab = t;
+            frame(&mut app); // fejléc PIN-mezővel
+        }
+        *app.ui_state.pin.input = "246813".into();
+        app.do_pin_unlock(&ctx);
+        assert!(app.status.contains("attempts left") && !app.pw_verified(), "{}", app.status);
+        frame(&mut app); // „N attempts left”
+        *app.ui_state.pin.input = "135790".into();
+        app.do_pin_unlock(&ctx);
+        assert!(app.pw_verified() && app.has_credential(), "{}", app.status);
+        assert!(app.op_password().is_empty(), "PIN session passes an empty password");
+        assert!(app.ui_state.pin.input.is_empty());
+        for t in tabs {
+            app.ui_state.tab = t;
+            frame(&mut app);
+        }
+        app.lock(&ctx, "test");
+        assert!(!app.pw_verified() && !app.has_credential());
+        assert!(!crate::pin::session_active(&app.device_dir));
+        crate::pin::remove_pin(&app.device_dir).unwrap();
+        app.ui_state.pin.status = None;
         frame(&mut app);
     }
 }

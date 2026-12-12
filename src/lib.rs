@@ -51,6 +51,8 @@ pub mod staff_ui;
 // Vállalati mód, 2. fázis: cégkulcs, cégkönyvtár.
 pub mod org;
 pub mod totp;
+/// 3b: helyi feloldás PIN-nel (második burkolás, bors az OS-kulcstárban).
+pub mod pin;
 
 #[cfg(not(target_os = "windows"))]
 use keyring::Entry as KeyringEntry;
@@ -168,6 +170,7 @@ impl Drop for App {
         self.rotate_new_password_confirm.zeroize();
         self.backup_password.zeroize();
         self.backup_password_confirm.zeroize();
+        pin::lock_session();
     }
 }
 
@@ -179,7 +182,11 @@ impl App {
             && self.rotate_new_password.is_empty()
             && self.rotate_new_password_confirm.is_empty()
             && self.backup_password.is_empty()
-            && self.backup_password_confirm.is_empty())
+            && self.backup_password_confirm.is_empty()
+            && !self.ui_state.pin.unlocked
+            && self.ui_state.pin.input.is_empty()
+            && self.ui_state.pin.new.is_empty()
+            && self.ui_state.pin.new2.is_empty())
     }
 
     /// Lezárás: az összes jelszómező nullázása és ürítése, valamint az egui
@@ -198,6 +205,14 @@ impl App {
             field.zeroize();
             field.clear();
         }
+        // 3b: a PIN-nel feloldott titok és a beírt PIN-ek is mennek.
+        for field in [&mut self.ui_state.pin.input, &mut self.ui_state.pin.new, &mut self.ui_state.pin.new2] {
+            field.zeroize();
+            field.clear();
+        }
+        self.ui_state.pin.unlocked = false;
+        self.ui_state.pin.status = None;
+        pin::lock_session();
         ctx.data_mut(|data| data.clear());
         self.ui_state.pw_check = None;
         // A korábbi állapotüzenetet (pl. egy hosszú művelet eredményét) nem
@@ -1132,6 +1147,20 @@ fn unlock_identity_secret(
         identity.argon2_time_cost,
         identity.argon2_lanes,
     )
+}
+
+/// A műveletek (visszafejtés, aláírás, előkulcsok) feloldása: üres jelszónál a PIN-nel feloldott
+/// munkamenet titkát használja, ha az ehhez az identitáshoz tartozik (3b), különben a mesterjelszót.
+/// A kulcsanyagot a nyilvános kulcsokkal mindig összeveti. A jelszócsere, a mentés és az
+/// identitás frissítése NEM ezt használja: azokhoz a valódi mesterjelszó kell.
+fn unlock_for_use(identity: &DeviceIdentity, password: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    if password.is_empty() {
+        if let Some(secret) = pin::session_secret(identity) {
+            check_key_material(&secret, &identity.public_key_b64, &identity.ml_kem_public_key_b64)?;
+            return Ok(secret);
+        }
+    }
+    unlock_identity_secret(identity, password)
 }
 
 /// Biztonságos belépési pont a GUI számára: csak akkor generál új identitást,
@@ -2093,7 +2122,7 @@ pub fn decrypt_on_this_device(input: &Path, device_dir: &Path, password: &[u8]) 
 
     // Mindkét védelmi réteg lehántása: DPAPI/keyring, majd Argon2id(jelszó) a
     // tárolt salt/paraméterekkel → nyers kombinált secret.
-    let combined_sk_raw = unlock_identity_secret(&identity, password)?;
+    let combined_sk_raw = unlock_for_use(&identity, password)?;
 
     // A régi (v4-előtti, csak X25519) identity-k 32 byte-osak, az újak
     // (v5, kombinált X25519+ML-KEM) 96 byte-osak. Mindkettőt elfogadjuk,
