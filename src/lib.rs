@@ -48,6 +48,8 @@ pub mod mailbox;
 pub mod proto;
 pub mod server;
 pub mod staff_ui;
+// Vállalati mód, 2. fázis: cégkulcs, cégkönyvtár.
+pub mod org;
 
 #[cfg(not(target_os = "windows"))]
 use keyring::Entry as KeyringEntry;

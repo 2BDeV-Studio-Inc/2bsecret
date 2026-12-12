@@ -4,8 +4,9 @@
 use super::*;
 use crate::mailbox::{
     connect_with_server_code, create_invite_with_server, forget_server_profile, load_issued_tokens,
-    load_server_profile, replenish_prekeys, revoke_issued_token, send_via_server_opts, ForwardSecrecy,
-    Inbox, IssuedToken, SendReport, ServerProfile,
+    adopt_server_org, forget_org, load_org_people, load_org_state, search_org_people, OrgPeople, load_server_profile, replenish_prekeys,
+    revoke_issued_token, send_via_server_opts, submit_org_identity, sync_org_directory, ForwardSecrecy,
+    Inbox, IssuedToken, OrgState, OrgSyncReport, SendReport, ServerProfile, PIN_FROM_SERVER,
 };
 use crate::proto::{is_hex_id, FileInfo, TokenInfo};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,7 +46,13 @@ enum TaskResult {
     Sent(std::result::Result<SendReport, String>),
     Invited(std::result::Result<PathBuf, String>),
     Revoked(std::result::Result<(), String>),
+    OrgSubmitted(std::result::Result<String, String>),
+    OrgSynced(std::result::Result<OrgSyncReport, String>),
+    OrgAdopted(std::result::Result<Option<String>, String>),
 }
+
+/// Ennyi időnként frissül magától a cégkönyvtár (a „nincs változás” válasz olcsó).
+const ORG_AUTO_SYNC: Duration = Duration::from_secs(15 * 60);
 
 /// A szerveres felület állapota (az `App` egy mezőjében).
 pub(crate) struct ServerUi {
@@ -67,6 +74,15 @@ pub(crate) struct ServerUi {
     progress: (u64, u64),
     cancel: Arc<AtomicBool>,
     rx: Option<Receiver<Msg>>,
+    org_state: Option<OrgState>,
+    org_error: Option<String>,
+    own_fp: Option<String>,
+    last_org_sync: Option<Instant>,
+    org_adopt_tried: bool,
+    confirm_forget_org: bool,
+    org_people: OrgPeople,
+    org_search: String,
+    confirm_stale_send: bool,
 }
 
 impl ServerUi {
@@ -96,6 +112,15 @@ impl Default for ServerUi {
             progress: (0, 0),
             cancel: Arc::new(AtomicBool::new(false)),
             rx: None,
+            org_state: None,
+            org_error: None,
+            own_fp: None,
+            last_org_sync: None,
+            org_adopt_tried: false,
+            confirm_forget_org: false,
+            org_people: OrgPeople::default(),
+            org_search: String::new(),
+            confirm_stale_send: false,
         }
     }
 }
@@ -156,6 +181,72 @@ impl App {
             }
         }
         self.srv.issued = load_issued_tokens(&self.device_dir);
+        match load_org_state(&self.device_dir) {
+            Ok(s) => {
+                self.srv.org_state = s;
+                self.srv.org_error = None;
+            }
+            Err(e) => {
+                self.srv.org_state = None;
+                self.srv.org_error = Some(format!("{e:#}"));
+            }
+        }
+        self.srv.own_fp = own_identity_fingerprint(&self.device_dir).ok();
+        self.srv.org_people = if self.srv.org_state.is_some() {
+            load_org_people(&self.device_dir).unwrap_or_default()
+        } else {
+            OrgPeople::default()
+        };
+    }
+
+    /// Vállalati mód: kolléga keresése név szerint. Egy személy kijelölése az összes eszközét
+    /// kijelöli, és a saját többi eszközünket is (hogy ott is olvasható legyen a fájl).
+    pub(crate) fn org_people_picker_ui(&mut self, ui: &mut egui::Ui) {
+        if self.srv.org_people.people.is_empty() {
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.label("Find a colleague:");
+            ui.add(egui::TextEdit::singleline(&mut self.srv.org_search).hint_text("name").desired_width(200.0));
+        });
+        if self.srv.org_people.stale {
+            ui.colored_label(WARN, "The company directory is out of date (ask the administrator to re-sign it).");
+        }
+        let known: std::collections::HashSet<String> = self.contacts.iter().map(|c| c.fingerprint.clone()).collect();
+        let mut pick: Option<Vec<String>> = None;
+        let people = self.srv.org_people.clone();
+        let hits = search_org_people(&people, &self.srv.org_search);
+        let total = hits.len();
+        for p in hits.into_iter().take(8) {
+            ui.horizontal(|ui| {
+                let all_selected = p.fingerprints.iter().all(|f| self.selected_contacts.contains(f));
+                ui.label(&p.name);
+                ui.weak(format!("{} device(s)", p.fingerprints.len()));
+                if !all_selected && ui.small_button("Select").clicked() {
+                    pick = Some(p.fingerprints.clone());
+                }
+                if all_selected {
+                    ui.colored_label(GOOD, "selected");
+                }
+            });
+        }
+        if total > 8 {
+            ui.weak(format!("… and {} more: type more of the name.", total - 8));
+        }
+        if let Some(fps) = pick {
+            for f in fps.into_iter().chain(people.own_other_devices.iter().cloned()) {
+                if known.contains(&f) {
+                    self.selected_contacts.insert(f);
+                }
+            }
+        }
+        if !people.own_other_devices.is_empty() {
+            ui.weak(format!(
+                "Selecting a colleague also selects your {} other device(s), so you can open the file there too.",
+                people.own_other_devices.len()
+            ));
+        }
+        ui.separator();
     }
 
     pub(crate) fn srv_connected(&self) -> bool {
@@ -243,6 +334,53 @@ impl App {
         });
     }
 
+    /// Az identitás beküldése a cég admin általi jóváhagyásra.
+    fn start_org_submit(&mut self, ctx: &egui::Context) {
+        if self.master_password.is_empty() {
+            self.status = "Enter the master password first (it signs your identity for the company).".to_string();
+            return;
+        }
+        let dir = self.device_dir.clone();
+        let pw = Zeroizing::new(self.master_password.as_bytes().to_vec());
+        self.spawn_task(ctx, "Sending your identity to the administrator…", move |_, _| {
+            TaskResult::OrgSubmitted(submit_org_identity(&dir, &pw).map_err(|e| format!("{e:#}")))
+        });
+    }
+
+    fn start_org_sync(&mut self, ctx: &egui::Context) {
+        self.srv.last_org_sync = Some(Instant::now());
+        let dir = self.device_dir.clone();
+        self.spawn_task(ctx, "Updating the company directory…", move |_, _| {
+            TaskResult::OrgSynced(sync_org_directory(&dir).map_err(|e| format!("{e:#}")))
+        });
+    }
+
+    /// 1. fázisú eszköz: a szerver gyökérkulcsának átvétele (ujjlenyomat-egyeztetéssel).
+    fn start_org_adopt(&mut self, ctx: &egui::Context) {
+        self.srv.org_adopt_tried = true;
+        let dir = self.device_dir.clone();
+        self.spawn_task(ctx, "Checking for a company directory…", move |_, _| {
+            TaskResult::OrgAdopted(adopt_server_org(&dir).map_err(|e| format!("{e:#}")))
+        });
+    }
+
+    /// A frissítés után: céges eszközön a könyvtár időnként magától frissül; 1. fázisú
+    /// eszközön egyszer megnézzük, van-e már cégkulcs a szerveren.
+    fn org_after_refresh(&mut self, ctx: &egui::Context) {
+        let Some(p) = &self.srv.profile else { return };
+        if self.srv.org_error.is_some() {
+            return;
+        }
+        if p.org_fp.is_some() || self.srv.org_state.is_some() {
+            let due = self.srv.last_org_sync.map(|t| t.elapsed() >= ORG_AUTO_SYNC).unwrap_or(true);
+            if due {
+                self.start_org_sync(ctx);
+            }
+        } else if !self.srv.org_adopt_tried {
+            self.start_org_adopt(ctx);
+        }
+    }
+
     fn start_receive(&mut self, ctx: &egui::Context, info: FileInfo) {
         if self.master_password.is_empty() {
             self.status = "Enter the master password first (it opens the received file).".to_string();
@@ -260,7 +398,7 @@ impl App {
         });
     }
 
-    fn start_send(&mut self, ctx: &egui::Context) {
+    fn start_send(&mut self, ctx: &egui::Context, stale_ok: bool) {
         let chosen: Vec<Contact> = self
             .contacts
             .iter()
@@ -283,6 +421,14 @@ impl App {
             self.status = "Tick at least one contact above.".to_string();
             return;
         }
+        // Elavult cégkönyvtár: a kollégáknak küldés csak kifejezett megerősítéssel.
+        let stale = self.srv.org_state.as_ref().map(|s| s.stale(now_unix_ui())).unwrap_or(false);
+        if stale && !stale_ok && chosen.iter().any(|c| c.org.is_some()) {
+            self.srv.confirm_stale_send = true;
+            self.status = "The company directory is out of date: confirm below to send anyway.".to_string();
+            return;
+        }
+        self.srv.confirm_stale_send = false;
         let _ = save_display_name(&self.device_dir, &self.display_name);
         let dir = self.device_dir.clone();
         let pw = Zeroizing::new(self.master_password.as_bytes().to_vec());
@@ -344,7 +490,12 @@ impl App {
                 self.status = format!("Connected to {} — your mailbox is ready.", p.addr);
                 self.srv.code_input.clear();
                 self.refresh_server_state();
-                self.start_refresh(ctx);
+                // Céges kód: az identitás rögtön megy jóváhagyásra (ha a jelszó megvan).
+                if p.org_fp.is_some() && !self.master_password.is_empty() {
+                    self.start_org_submit(ctx);
+                } else {
+                    self.start_refresh(ctx);
+                }
             }
             TaskResult::Connected(Err(e)) => self.status = format!("Connect error: {e}"),
             TaskResult::Refreshed(Ok(r)) => {
@@ -367,6 +518,7 @@ impl App {
                     self.status
                         .push_str(&format!(" | Could not refresh one-time keys: {e}"));
                 }
+                self.org_after_refresh(ctx);
             }
             TaskResult::Refreshed(Err(e)) => self.status = format!("Server error: {e}"),
             TaskResult::Received(Ok(Received::Decrypted { path, summary, server_note })) => {
@@ -409,6 +561,52 @@ impl App {
                 self.start_refresh(ctx);
             }
             TaskResult::Revoked(Err(e)) => self.status = format!("Revoke error: {e}"),
+            TaskResult::OrgSubmitted(Ok(fp)) => {
+                self.status = format!(
+                    "Identity sent for approval. Read this fingerprint to your administrator: {}",
+                    format_fingerprint(&fp)
+                );
+                self.start_refresh(ctx);
+            }
+            TaskResult::OrgSubmitted(Err(e)) => self.status = format!("Company identity error: {e}"),
+            TaskResult::OrgSynced(Ok(r)) => {
+                let m = &r.merge;
+                if r.changed {
+                    self.status = format!(
+                        "Company directory updated (version {}): {} device(s); {} added, {} updated, {} no longer listed.",
+                        r.version, r.entries, m.added, m.updated, m.removed
+                    );
+                    if m.skipped_revoked > 0 {
+                        self.status.push_str(&format!(" {} revoked identity(ies) skipped.", m.skipped_revoked));
+                    }
+                } else {
+                    self.status = "Company directory checked: no changes.".to_string();
+                }
+                if r.stale {
+                    self.status.push_str(" WARNING: the directory is older than the company allows; ask the administrator to re-sign it.");
+                }
+                if !r.own_cert {
+                    self.status.push_str(" Your device is not approved yet.");
+                }
+                self.refresh_server_state();
+                self.refresh_sharing_state();
+            }
+            TaskResult::OrgSynced(Err(e)) => {
+                self.status = format!("Company directory error: {e}");
+                self.refresh_server_state();
+            }
+            TaskResult::OrgAdopted(Ok(Some(fp))) => {
+                self.status = format!(
+                    "This server now has a company directory. Compare the organisation fingerprint with your administrator: {}",
+                    format_fingerprint(&fp)
+                );
+                self.refresh_server_state();
+                if !self.master_password.is_empty() {
+                    self.start_org_submit(ctx);
+                }
+            }
+            TaskResult::OrgAdopted(Ok(None)) => {}
+            TaskResult::OrgAdopted(Err(e)) => self.status = format!("Company directory check failed: {e}"),
         }
     }
 
@@ -469,10 +667,27 @@ impl App {
                 .add_enabled(enabled, egui::Button::new("Send selected file to selected contacts"))
                 .clicked()
             {
-                self.start_send(&ctx);
+                self.start_send(&ctx, false);
             }
             ui.label(format!("({with_mailbox} of {selected} selected contact(s) have a mailbox)"));
         });
+        if self.srv.confirm_stale_send {
+            ui.group(|ui| {
+                ui.colored_label(
+                    WARN,
+                    "The company directory is older than your company allows. A colleague who was removed or \
+                     whose device was revoked recently may still be listed. Send anyway?",
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Send anyway").clicked() {
+                        self.start_send(&ctx, true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.srv.confirm_stale_send = false;
+                    }
+                });
+            });
+        }
         ui.horizontal(|ui| {
             ui.label("Forward secrecy:");
             let cur = self.srv.forward_secrecy;
@@ -540,6 +755,9 @@ impl App {
                     ui.colored_label(GOOD, "Connected");
                     ui.label(format!("{}  ·  mailbox {}", p.addr, &p.mailbox_id[..8]));
                 });
+                if p.org_fp.is_some() || self.srv.org_state.is_some() || self.srv.org_error.is_some() {
+                    self.org_directory_ui(ui, &ctx);
+                }
                 ui.horizontal(|ui| {
                     let enabled = self.srv.busy.is_none();
                     if ui.add_enabled(enabled, egui::Button::new("Check mailbox now")).clicked() {
@@ -671,6 +889,125 @@ impl App {
             }
         }
 
+    }
+
+    /// Céges szerver: a saját identitás jóváhagyása és a cégkönyvtár.
+    fn org_directory_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        egui::CollapsingHeader::new("Company directory")
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.label(
+                    "Your company's administrator approves each device once. After that the app \
+                     lists your colleagues automatically, and you can send to them by name without invites. \
+                     Files from senders outside the company directory are refused.",
+                );
+                if let Some(e) = self.srv.org_error.clone() {
+                    ui.colored_label(BAD, e);
+                }
+                let org_fp = self
+                    .srv
+                    .org_state
+                    .as_ref()
+                    .map(|s| s.org_fp().to_string())
+                    .or_else(|| self.srv.profile.as_ref().and_then(|p| p.org_fp.clone()));
+                if let Some(fp) = &org_fp {
+                    ui.horizontal(|ui| {
+                        ui.label("Organisation key:");
+                        ui.monospace(format_fingerprint(fp));
+                    });
+                }
+                if self.srv.org_state.as_ref().map(|s| s.pin_source == PIN_FROM_SERVER).unwrap_or(false) {
+                    ui.colored_label(
+                        WARN,
+                        "This organisation key came from the server, not from a company enrolment code. \
+                         Compare it with your administrator (in person or by phone) before trusting the directory.",
+                    );
+                }
+                if let Some(fp) = &self.srv.own_fp {
+                    ui.label("Your identity fingerprint (read it to the administrator when they approve you):");
+                    ui.monospace(format_fingerprint(fp));
+                }
+                ui.horizontal(|ui| {
+                    let enabled = self.srv.busy.is_none() && self.srv.org_error.is_none();
+                    if ui
+                        .add_enabled(enabled, egui::Button::new("Send my identity for approval"))
+                        .on_hover_text("Needed once per device (again only if you reset your identity)")
+                        .clicked()
+                    {
+                        self.start_org_submit(ctx);
+                    }
+                    if ui.add_enabled(enabled, egui::Button::new("Update company directory")).clicked() {
+                        self.start_org_sync(ctx);
+                    }
+                    if ui
+                        .add_enabled(self.srv.busy.is_none(), egui::Button::new("Forget company directory…"))
+                        .clicked()
+                    {
+                        self.srv.confirm_forget_org = true;
+                    }
+                });
+                if self.srv.confirm_forget_org {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(
+                            WARN,
+                            "Forget the organisation key and directory? Contacts stay, but lose their company mark.",
+                        );
+                        if ui.button("Forget").clicked() {
+                            self.srv.confirm_forget_org = false;
+                            self.srv.org_adopt_tried = true;
+                            self.status = match forget_org(&self.device_dir) {
+                                Ok(()) => "Company directory forgotten.".to_string(),
+                                Err(e) => format!("Could not forget the company directory: {e:#}"),
+                            };
+                            self.refresh_server_state();
+                            self.refresh_sharing_state();
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.srv.confirm_forget_org = false;
+                        }
+                    });
+                }
+                let now = now_unix_ui();
+                match &self.srv.org_state {
+                    Some(st) if st.snapshot_version > 0 => {
+                        if st.stale(now) {
+                            ui.colored_label(
+                                BAD,
+                                format!(
+                                    "The directory is out of date (signed {}): ask the administrator to re-sign it. \
+                                     Sending to colleagues asks for confirmation until then.",
+                                    ago(st.issued_unix)
+                                ),
+                            );
+                        } else {
+                            ui.weak(format!(
+                                "Directory version {}, signed {}, checked {}: {} device(s).",
+                                st.snapshot_version,
+                                ago(st.issued_unix),
+                                ago(st.synced_unix),
+                                st.entries
+                            ));
+                        }
+                        match &st.own_cert {
+                            Some(c) if c.not_after > now => {
+                                let days = (c.not_after - now) / 86_400;
+                                let text = format!("Your device is approved as {} (certificate valid {} more day(s)).", c.display_name, days);
+                                if days < 30 {
+                                    ui.colored_label(WARN, text);
+                                } else {
+                                    ui.colored_label(GOOD, text);
+                                }
+                            }
+                            _ => {
+                                ui.weak("Your device is not in the directory yet (waiting for the administrator).");
+                            }
+                        }
+                    }
+                    _ => {
+                        ui.weak("Not updated yet. After the administrator approved you, press Update.");
+                    }
+                }
+            });
     }
 
     /// Folyamatjelző a háttérfeladathoz.
@@ -826,6 +1163,7 @@ mod tests {
             protection_mode: String::new(),
             mak_protected_b64: String::new(),
             enrolled_unix: 0,
+            org_fp: None,
         }
     }
 
@@ -898,4 +1236,11 @@ mod tests {
         assert_eq!(human_size(5 << 20), "5.0 MiB");
         assert_eq!(ago(0).contains("days ago"), true);
     }
+}
+
+fn now_unix_ui() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }

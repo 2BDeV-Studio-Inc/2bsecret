@@ -77,6 +77,16 @@ struct StaffRec {
     disabled: bool,
     #[serde(default)]
     mailboxes: Vec<String>,
+    /// A cégkönyvtárba jóváhagyott eszközök (2. fázis): postaláda → identitás-ujjlenyomat.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    approved: Vec<ApprovedDevice>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct ApprovedDevice {
+    mailbox_id: String,
+    fingerprint: String,
+    approved_unix: u64,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -203,6 +213,7 @@ pub fn add_staff(dir: &Path, name: &str, ttl_secs: u64) -> Result<(StaffView, St
         created_unix: now_unix(),
         disabled: false,
         mailboxes: Vec::new(),
+        approved: Vec::new(),
     });
     save_staff(dir, &sf)?;
     drop(_l);
@@ -334,12 +345,19 @@ pub(super) fn create_enroll_code_locked(dir: &Path, ttl_secs: u64, staff_id: Opt
         staff_id: staff_id.map(str::to_string),
     });
     save_enroll(dir, &ef)?;
+    // Dolgozói kód vállalati szerveren: a cégkulcs ujjlenyomata is belekerül (a kliens ezt
+    // rögzíti). Sérült cégkulcs-fájlnál nem adunk ki kódot (fail closed).
+    let org_fp = match staff_id {
+        Some(_) => super::org::org_fingerprint(dir)?,
+        None => None,
+    };
     ServerCode {
-        v: 1,
+        v: if org_fp.is_some() { 2 } else { 1 },
         addr: settings.public_addr,
         pins,
         enroll_token_b64: encode_b64url(&token),
         expires_unix: expires,
+        org_fp,
     }
     .encode()
 }
@@ -364,6 +382,93 @@ pub(super) fn link_mailbox(dir: &Path, staff_id: &str, mid: &str) -> Result<()> 
         save_staff(dir, &sf)?;
     }
     Ok(())
+}
+
+// ───────────────────────── Vállalati mód, 2. fázis (a `server::org` modulnak) ─────────────────────────
+
+/// Egy dolgozó egy eszköze (postaládája) a cégkönyvtár szempontjából.
+#[derive(Clone, Debug)]
+pub(super) struct StaffDevice {
+    pub staff_id: String,
+    pub name: String,
+    pub staff_disabled: bool,
+    pub mailbox_id: String,
+    /// A jóváhagyott identitás ujjlenyomata és ideje, ha van.
+    pub approved: Option<(String, u64)>,
+}
+
+/// Az összes dolgozó összes létező postaládája.
+pub(super) fn staff_devices(dir: &Path) -> Vec<StaffDevice> {
+    let sf = load_staff(dir);
+    let mut v = Vec::new();
+    for s in &sf.staff {
+        for mid in s.mailboxes.iter().filter(|m| mailbox_exists(dir, m)) {
+            v.push(StaffDevice {
+                staff_id: s.id.clone(),
+                name: s.name.clone(),
+                staff_disabled: s.disabled || mailbox_is_disabled(dir, mid),
+                mailbox_id: mid.clone(),
+                approved: s
+                    .approved
+                    .iter()
+                    .find(|a| &a.mailbox_id == mid)
+                    .map(|a| (a.fingerprint.clone(), a.approved_unix)),
+            });
+        }
+    }
+    v
+}
+
+/// Aktív (nem letiltott) dolgozó postaládája-e? Vissza: (dolgozó azonosító, név).
+pub(super) fn active_member(dir: &Path, mid: &str) -> Option<(String, String)> {
+    if !mailbox_exists(dir, mid) || mailbox_is_disabled(dir, mid) {
+        return None;
+    }
+    let sf = load_staff(dir);
+    sf.staff
+        .iter()
+        .find(|s| !s.disabled && s.mailboxes.iter().any(|m| m == mid))
+        .map(|s| (s.id.clone(), s.name.clone()))
+}
+
+/// Egy eszköz identitásának jóváhagyása (a hívó tartja a `DirLock`-ot).
+pub(super) fn set_approval_locked(dir: &Path, mid: &str, fingerprint: &str) -> Result<()> {
+    let mut sf = load_staff(dir);
+    let s = sf
+        .staff
+        .iter_mut()
+        .find(|s| s.mailboxes.iter().any(|m| m == mid))
+        .ok_or_else(|| anyhow!("This device does not belong to an employee"))?;
+    if s.disabled {
+        return Err(anyhow!("The employee is disabled; enable them first"));
+    }
+    s.approved.retain(|a| a.mailbox_id != mid);
+    s.approved.push(ApprovedDevice {
+        mailbox_id: mid.to_string(),
+        fingerprint: fingerprint.to_string(),
+        approved_unix: now_unix(),
+    });
+    // A már nem létező postaládák jóváhagyásai feleslegesek.
+    let live: Vec<String> = s.mailboxes.iter().filter(|m| mailbox_exists(dir, m)).cloned().collect();
+    s.approved.retain(|a| live.contains(&a.mailbox_id));
+    save_staff(dir, &sf)
+}
+
+/// Egy eszköz jóváhagyásának visszavonása (a tanúsítványa a következő aláíráskor a
+/// visszavonási listára kerül). A dolgozó többi eszköze érintetlen.
+pub(super) fn remove_approval_locked(dir: &Path, mid: &str) -> Result<()> {
+    let mut sf = load_staff(dir);
+    let s = sf
+        .staff
+        .iter_mut()
+        .find(|s| s.mailboxes.iter().any(|m| m == mid))
+        .ok_or_else(|| anyhow!("This device does not belong to an employee"))?;
+    let before = s.approved.len();
+    s.approved.retain(|a| a.mailbox_id != mid);
+    if s.approved.len() == before {
+        return Err(anyhow!("This device is not approved"));
+    }
+    save_staff(dir, &sf)
 }
 
 #[cfg(test)]
@@ -493,6 +598,7 @@ mod tests {
                 pins: srv.pins.clone(),
                 enroll_token_b64: c.enroll_token_b64,
                 expires_unix: c.expires_unix,
+                org_fp: None,
             }
             .encode()
             .unwrap()

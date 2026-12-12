@@ -715,6 +715,11 @@ pub struct Contact {
     /// (a névjegy által aláírt) meghívó írhatja felül, régi nem játszható vissza.
     #[serde(default)]
     pub mailbox_unix: u64,
+    /// Ha a névjegy egy cégkönyvtárból jön: a könyvtárat aláíró cégkulcs ujjlenyomata.
+    /// Ez a cég igazolása (az admin jóváhagyta az identitást), nem a saját biztonsági
+    /// szám-egyeztetésünk (`verified`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -800,7 +805,7 @@ fn check_contacts_seal(device_dir: &Path, contacts_bytes: &[u8]) -> ContactsSeal
     check_seal(&contacts_seal_path(device_dir), CONTACTS_SEAL_DOMAIN, contacts_bytes)
 }
 
-fn write_seal(seal_path: &Path, domain: &[u8], data: &[u8]) -> Result<()> {
+pub(crate) fn write_seal(seal_path: &Path, domain: &[u8], data: &[u8]) -> Result<()> {
     let digest = seal_digest(domain, data);
     let blob = protect_private_key(&digest)?;
     let seal = SealFile {
@@ -811,7 +816,7 @@ fn write_seal(seal_path: &Path, domain: &[u8], data: &[u8]) -> Result<()> {
     write_file_atomic(seal_path, &serde_json::to_vec(&seal)?)
 }
 
-fn check_seal(seal_path: &Path, domain: &[u8], contacts_bytes: &[u8]) -> ContactsSeal {
+pub(crate) fn check_seal(seal_path: &Path, domain: &[u8], contacts_bytes: &[u8]) -> ContactsSeal {
     let raw = match fs::read(seal_path) {
         Ok(r) if r.len() <= 4096 => r,
         Ok(_) => return ContactsSeal::Mismatch,
@@ -1245,6 +1250,7 @@ pub fn add_contact_with_mailbox(
         added_unix: unix_now(),
         mailbox_unix: if mailbox.is_some() { mailbox_unix } else { 0 },
         mailbox,
+        org: None,
     };
     contacts.push(contact.clone());
     save_contacts(device_dir, &contacts)?;
@@ -1291,6 +1297,134 @@ pub fn rename_contact(device_dir: &Path, fingerprint: &str, label: &str) -> Resu
         return Err(anyhow!("The name cannot be empty"));
     }
     update_contact(device_dir, fingerprint, |c| c.label = label)
+}
+
+/// Identitás-igénylés a cégkönyvtárhoz: a saját identitás hibrid kulccsal aláírja, hogy
+/// ez a postaláda hozzá tartozik. A mesterjelszó kell (az aláíró kulcsokhoz).
+pub fn create_org_claim(
+    device_dir: &Path,
+    password: &[u8],
+    mailbox_id: &str,
+) -> Result<crate::org::IdentityClaim> {
+    let (identity, secret) = ensure_signing_keys_inner(device_dir, password)?;
+    let own = load_own_keys(&identity, &secret)?;
+    let signer = own.signer.as_ref().ok_or_else(|| anyhow!("Missing signing keys"))?;
+    let bundle = own.bundle.clone().ok_or_else(|| anyhow!("Missing public bundle"))?;
+    let created_unix = unix_now();
+    let msg = crate::org::claim_message(mailbox_id, &bundle, created_unix);
+    let (ed, dsa) = signer.sign(&msg)?;
+    let claim = crate::org::IdentityClaim {
+        mailbox_id: mailbox_id.to_string(),
+        bundle,
+        created_unix,
+        sig_ed25519_b64: B64.encode(ed),
+        sig_ml_dsa_b64: B64.encode(dsa),
+    };
+    claim.verify().context("Self-check failed: the identity claim is invalid")?;
+    Ok(claim)
+}
+
+/// Egy cégkönyvtárból átvett névjegy (a hívó már ellenőrizte a könyvtár aláírását).
+pub struct OrgContact {
+    pub fingerprint: String,
+    pub label: String,
+    pub bundle: PublicBundle,
+    pub mailbox: MailboxRef,
+}
+
+/// A cégkönyvtár változásai a névjegylistában.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct OrgMerge {
+    pub added: usize,
+    pub updated: usize,
+    /// Már nem szerepel a könyvtárban (letiltott/törölt dolgozó vagy eszköz): a céges
+    /// jelölés és a céges postaláda lekerül róla, de a névjegy megmarad.
+    pub removed: usize,
+    /// Helyben visszavont identitások, amelyeket kihagytunk.
+    pub skipped_revoked: usize,
+}
+
+/// Egy ellenőrzött cégkönyvtár beolvasztása a névjegyek közé. Meglévő névjegy címkéje és
+/// saját megerősítése (`verified`) nem változik; a személyes meghívóból kapott postaláda
+/// (tokenes) is megmarad, a céges postaláda csak akkor kerül rá, ha nincs másik.
+/// Mindent vagy semmit: hibánál a névjegylista nem változik.
+pub fn apply_org_directory(device_dir: &Path, org_fp: &str, entries: &[OrgContact]) -> Result<OrgMerge> {
+    let own = own_identity_fingerprint(device_dir).ok();
+    let mut contacts = load_contacts(device_dir)?;
+    let mut merge = OrgMerge::default();
+    let now = unix_now();
+    let mut listed = std::collections::HashSet::new();
+    for e in entries {
+        if Some(&e.fingerprint) == own.as_ref() {
+            continue;
+        }
+        // Az ujjlenyomatot mindig a kulcsokból számoljuk (a hívó ezt már ellenőrizte; itt
+        // újra, hogy a függvény önmagában is biztonságos legyen).
+        if e.bundle.fingerprint()? != e.fingerprint {
+            return Err(anyhow!("Directory entry fingerprint mismatch"));
+        }
+        e.mailbox.validate()?;
+        if is_revoked(device_dir, &e.fingerprint)? {
+            merge.skipped_revoked += 1;
+            continue;
+        }
+        listed.insert(e.fingerprint.clone());
+        match contacts.iter_mut().find(|c| c.fingerprint == e.fingerprint) {
+            Some(c) => {
+                let mut changed = false;
+                if c.org.as_deref() != Some(org_fp) {
+                    c.org = Some(org_fp.to_string());
+                    changed = true;
+                }
+                let take_mailbox = match &c.mailbox {
+                    None => true,
+                    Some(m) => m.member && *m != e.mailbox,
+                };
+                if take_mailbox {
+                    c.mailbox = Some(e.mailbox.clone());
+                    c.mailbox_unix = 0;
+                    changed = true;
+                }
+                if changed {
+                    merge.updated += 1;
+                }
+            }
+            None => {
+                if contacts.len() >= CONTACTS_MAX_COUNT {
+                    return Err(anyhow!("Too many contacts to add the organisation directory"));
+                }
+                let mut label = clean_label(&e.label);
+                if label.is_empty() {
+                    label = format!("Contact {}", &e.fingerprint[..8]);
+                }
+                contacts.push(Contact {
+                    fingerprint: e.fingerprint.clone(),
+                    label,
+                    bundle: e.bundle.clone(),
+                    verified: false,
+                    added_unix: now,
+                    mailbox: Some(e.mailbox.clone()),
+                    mailbox_unix: 0,
+                    org: Some(org_fp.to_string()),
+                });
+                merge.added += 1;
+            }
+        }
+    }
+    for c in contacts.iter_mut() {
+        if c.org.as_deref() == Some(org_fp) && !listed.contains(&c.fingerprint) {
+            c.org = None;
+            if c.mailbox.as_ref().map(|m| m.member).unwrap_or(false) {
+                c.mailbox = None;
+                c.mailbox_unix = 0;
+            }
+            merge.removed += 1;
+        }
+    }
+    if merge != OrgMerge::default() {
+        save_contacts(device_dir, &contacts)?;
+    }
+    Ok(merge)
 }
 
 pub fn remove_contact(device_dir: &Path, fingerprint: &str) -> Result<()> {
@@ -2480,6 +2614,7 @@ mod phase1_tests {
             added_unix: 0,
             mailbox: None,
             mailbox_unix: 0,
+            org: None,
         }
     }
 
@@ -3174,7 +3309,7 @@ mod phase1_tests {
         let many: Vec<Contact> = (0..MAX_RECIPIENTS)
             .map(|i| {
                 let b = fake_bundle();
-                Contact { fingerprint: b.fingerprint().unwrap(), label: format!("c{i}"), bundle: b, verified: false, added_unix: 0, mailbox: None, mailbox_unix: 0 }
+                Contact { fingerprint: b.fingerprint().unwrap(), label: format!("c{i}"), bundle: b, verified: false, added_unix: 0, mailbox: None, mailbox_unix: 0, org: None }
             })
             .collect();
         fs::write(&src, b"x").unwrap();

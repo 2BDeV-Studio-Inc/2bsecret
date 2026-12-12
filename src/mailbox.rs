@@ -17,6 +17,7 @@ use ed25519_dalek::{Signer as _, SigningKey as EdSigningKey};
 use rustls::{ClientConnection, StreamOwned};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashMap;
 use std::time::Duration;
 
 const SERVER_PROFILE_VERSION: u32 = 1;
@@ -38,6 +39,9 @@ pub struct ServerProfile {
     pub protection_mode: String,
     pub mak_protected_b64: String,
     pub enrolled_unix: u64,
+    /// Vállalati szerveren: a csatlakozási kódból rögzített cégkulcs-ujjlenyomat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_fp: Option<String>,
 }
 
 fn server_profile_path(device_dir: &Path) -> PathBuf {
@@ -62,6 +66,9 @@ pub fn load_server_profile(device_dir: &Path) -> Result<Option<ServerProfile>> {
     validate_pins(&p.pins)?;
     if !is_hex_id(&p.mailbox_id) {
         return Err(anyhow!("server.json has an invalid mailbox id"));
+    }
+    if let Some(fp) = &p.org_fp {
+        crate::org::validate_org_fp(fp)?;
     }
     Ok(Some(p))
 }
@@ -261,6 +268,7 @@ pub fn connect_with_server_code(device_dir: &Path, code: &str) -> Result<ServerP
         protection_mode: default_protection_mode(),
         mak_protected_b64: B64.encode(protected),
         enrolled_unix: now_secs(),
+        org_fp: code.org_fp,
     };
     fs::create_dir_all(device_dir)?;
     write_file_atomic_new(
@@ -466,8 +474,12 @@ pub enum ForwardSecrecy {
 /// Egy címzett prekey-ének kikérése a postaládájából (a feltöltő-tokennel). A szerver
 /// a prekey-t kiadás után törli. `Ok(None)`: nincs több prekey.
 pub fn fetch_prekey(mailbox: &MailboxRef) -> Result<Option<PrekeyPublic>> {
+    fetch_prekey_as(mailbox, None)
+}
+
+fn fetch_prekey_as(mailbox: &MailboxRef, member: Option<&MemberAuth>) -> Result<Option<PrekeyPublic>> {
     mailbox.validate()?;
-    let mut conn = Conn::open(&mailbox.addr, &mailbox.pins)?;
+    let mut conn = open_uploader(mailbox, member)?;
     let (resp, len) = conn.call_raw(
         &Request::FetchPrekey {
             mailbox_id: mailbox.mailbox_id.clone(),
@@ -543,6 +555,48 @@ pub fn upload_file(
     progress: &mut dyn FnMut(u64, u64),
     cancel: &AtomicBool,
 ) -> Result<String> {
+    upload_file_as(mailbox, None, path, progress, cancel)
+}
+
+/// Tagsági feltöltéshez (cégkönyvtárból kapott postaláda): a saját postaláda belépése.
+pub(crate) struct MemberAuth {
+    profile: ServerProfile,
+    mak: EdSigningKey,
+}
+
+impl MemberAuth {
+    pub(crate) fn load(device_dir: &Path) -> Result<MemberAuth> {
+        let profile = load_server_profile(device_dir)?
+            .ok_or_else(|| anyhow!("This device is not connected to the company server."))?;
+        let mak = mak_from_profile(&profile)?;
+        Ok(MemberAuth { profile, mak })
+    }
+}
+
+/// Kapcsolat a feltöltéshez. Tagsági postaládánál előbb a saját postaládánkkal lépünk be,
+/// és csak ugyanarra a szerverre (cím és kulcs-pinek egyezése) küldünk így.
+fn open_uploader(mailbox: &MailboxRef, member: Option<&MemberAuth>) -> Result<Conn> {
+    if !mailbox.member {
+        return Conn::open(&mailbox.addr, &mailbox.pins);
+    }
+    let m = member.ok_or_else(|| {
+        anyhow!("Sending to a colleague needs this device's connection to the company server")
+    })?;
+    if m.profile.addr != mailbox.addr || m.profile.pins != mailbox.pins {
+        return Err(anyhow!("This colleague is on a different server than this device"));
+    }
+    let mut conn = Conn::open(&m.profile.addr, &m.profile.pins)?;
+    conn.authenticate(&m.profile.mailbox_id, &m.mak)?;
+    Ok(conn)
+}
+
+fn upload_file_as(
+    mailbox: &MailboxRef,
+    member: Option<&MemberAuth>,
+    path: &Path,
+    progress: &mut dyn FnMut(u64, u64),
+    cancel: &AtomicBool,
+) -> Result<String> {
     mailbox.validate()?;
     let total = fs::metadata(path)
         .with_context(|| format!("Cannot read {}", path.display()))?
@@ -556,7 +610,7 @@ pub fn upload_file(
     }
     let mut file = File::open(path)?;
 
-    let mut conn = Conn::open(&mailbox.addr, &mailbox.pins)?;
+    let mut conn = open_uploader(mailbox, member)?;
     let r = conn.call(&Request::UploadBegin {
         mailbox_id: mailbox.mailbox_id.clone(),
         token_b64: mailbox.upload_token_b64.clone(),
@@ -620,7 +674,7 @@ pub fn upload_file(
                         return Err(anyhow!("The upload keeps failing: {e}"));
                     }
                     std::thread::sleep(Duration::from_millis(500 * errors as u64));
-                    conn = Conn::open(&mailbox.addr, &mailbox.pins)?;
+                    conn = open_uploader(mailbox, member)?;
                     let st = conn.call(&Request::UploadStatus {
                         mailbox_id: mailbox.mailbox_id.clone(),
                         token_b64: mailbox.upload_token_b64.clone(),
@@ -699,6 +753,7 @@ pub fn create_invite_with_server(
         pins: inbox.profile.pins.clone(),
         mailbox_id: inbox.profile.mailbox_id.clone(),
         upload_token_b64: token.clone(),
+        member: false,
     };
     let hash_b64 = B64.encode(token_hash(&decode_token_b64url(&token)?));
     match export_invite_with_mailbox(device_dir, password, display_name, out_path, Some(mr)) {
@@ -828,6 +883,12 @@ pub fn send_via_server_opts(
     let mut fs_group: Vec<(&Contact, PrekeyTarget)> = Vec::new();
     let mut static_group: Vec<&Contact> = Vec::new();
     let now = now_secs();
+    // Kollégák (cégkönyvtárból, tagsági postaláda): a saját belépésünkkel küldünk nekik.
+    let member_auth = recipients
+        .iter()
+        .any(|c| c.mailbox.as_ref().map(|m| m.member).unwrap_or(false))
+        .then(|| MemberAuth::load(device_dir).ok())
+        .flatten();
     for c in recipients {
         if fs == ForwardSecrecy::Off {
             static_group.push(c);
@@ -851,7 +912,7 @@ pub fn send_via_server_opts(
             });
             continue;
         }
-        let got = fetch_prekey(mr).and_then(|o| match o {
+        let got = fetch_prekey_as(mr, member_auth.as_ref()).and_then(|o| match o {
             Some(p) => {
                 // A szerver nem hamisíthat: az aláírás a névjegy identitásával ellenőrzött.
                 verify_prekey(&c.bundle, &p, now)?;
@@ -910,7 +971,7 @@ pub fn send_via_server_opts(
             return;
         }
         let label = c.label.clone();
-        let r = upload_file(mr, staged, &mut |a, b| progress(&label, a, b), cancel)
+        let r = upload_file_as(mr, member_auth.as_ref(), staged, &mut |a, b| progress(&label, a, b), cancel)
             .map_err(|e| format!("{e:#}"));
         deliveries.push(Delivery {
             contact_label: c.label.clone(),
@@ -999,6 +1060,459 @@ pub fn send_via_server_opts(
     })
 }
 
+// ───────────────────────── Vállalati mód: cégkönyvtár ─────────────────────────
+//
+// Helyi állapot (az eszköz mappájában):
+// * `org.json` + `org.seal`: a bizalmi horgony (szervezet, rögzített gyökerek, honnan jött a
+//   rögzítés), az utoljára elfogadott pillanatkép változata és kora, a saját tanúsítvány.
+//   OS-védett pecsét zárja (mint a névjegylistát); sérült vagy hiányzó pecsét: hiba.
+// * `org_snapshot.json`: az utoljára elfogadott aláírt pillanatkép (gyorsítótár; minden
+//   olvasáskor újra ellenőrizzük a horgonnyal, így nem kell külön pecsét).
+
+const ORG_FILE: &str = "org.json";
+const ORG_SEAL_FILE: &str = "org.seal";
+const ORG_SNAPSHOT_FILE: &str = "org_snapshot.json";
+const ORG_SEAL_DOMAIN: &[u8] = b"2BSecret org anchor seal v1\0";
+const ORG_STATE_VERSION: u32 = 1;
+/// A gyökér ujjlenyomata a vállalati csatlakozási kódból jön (ajánlott).
+pub const PIN_FROM_CODE: &str = "code";
+/// 1. fázisú eszköz: az ujjlenyomatot a szerver adta (TOFU); az adminnal egyeztetni kell.
+pub const PIN_FROM_SERVER: &str = "server";
+
+/// A kliens vállalati állapota (`org.json`).
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct OrgState {
+    pub version: u32,
+    pub anchor: crate::org::TrustAnchor,
+    /// Az eredetileg rögzített gyökér-ujjlenyomat (a kódból vagy a szervertől).
+    pub enrolled_fp: String,
+    /// [`PIN_FROM_CODE`] vagy [`PIN_FROM_SERVER`].
+    pub pin_source: String,
+    /// Az utoljára elfogadott pillanatkép változata (0: még nincs).
+    pub snapshot_version: u64,
+    pub issued_unix: u64,
+    pub max_age_secs: u64,
+    pub synced_unix: u64,
+    /// Érvényes tanúsítványok (eszközök) száma a pillanatképben.
+    pub entries: usize,
+    /// A beküldött saját identitás ujjlenyomata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submitted_fp: Option<String>,
+    /// A saját eszköz tanúsítványa (ha az admin jóváhagyta).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_cert: Option<crate::org::OrgCert>,
+}
+
+impl OrgState {
+    /// A megjelenítendő szervezeti ujjlenyomat.
+    pub fn org_fp(&self) -> &str {
+        self.anchor.org_id.as_deref().unwrap_or(&self.enrolled_fp)
+    }
+    /// Elavult-e a helyi könyvtár (régebbi, mint a `max_age_secs`), vagy még nincs.
+    pub fn stale(&self, now: u64) -> bool {
+        self.snapshot_version == 0 || now.saturating_sub(self.issued_unix) > self.max_age_secs
+    }
+}
+
+fn org_file(device_dir: &Path) -> PathBuf {
+    device_dir.join(ORG_FILE)
+}
+
+fn save_org_state(device_dir: &Path, s: &OrgState) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(s)?;
+    write_file_atomic(&org_file(device_dir), &bytes)?;
+    crate::sharing::write_seal(&device_dir.join(ORG_SEAL_FILE), ORG_SEAL_DOMAIN, &bytes)
+}
+
+/// A helyi vállalati állapot. Nincs `org.json`: `None`. Sérült fájl vagy pecsét: hiba (fail
+/// closed); ilyenkor a „Céges könyvtár elfelejtése” állítja vissza.
+pub fn load_org_state(device_dir: &Path) -> Result<Option<OrgState>> {
+    let path = org_file(device_dir);
+    let data = match fs::read(&path) {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(anyhow!("Cannot read {ORG_FILE}: {e}")),
+    };
+    if data.len() > 256 * 1024 {
+        return Err(anyhow!("{ORG_FILE} is too large"));
+    }
+    match crate::sharing::check_seal(&device_dir.join(ORG_SEAL_FILE), ORG_SEAL_DOMAIN, &data) {
+        ContactsSeal::Valid => {}
+        ContactsSeal::Unverifiable => {
+            return Err(anyhow!("The company directory state cannot be verified (the OS keystore is unavailable)."))
+        }
+        _ => {
+            return Err(anyhow!(
+                "The company directory state ({ORG_FILE}) was modified outside the app or its seal is \
+                 missing. Forget the company directory and sync again."
+            ))
+        }
+    }
+    let s: OrgState = serde_json::from_slice(&data).map_err(|_| anyhow!("{ORG_FILE} is damaged"))?;
+    if s.version != ORG_STATE_VERSION
+        || s.anchor.roots.is_empty()
+        || !s.anchor.roots.iter().all(|r| crate::org::is_fingerprint(r))
+        || !crate::org::is_fingerprint(&s.enrolled_fp)
+        || !(s.pin_source == PIN_FROM_CODE || s.pin_source == PIN_FROM_SERVER)
+    {
+        return Err(anyhow!("{ORG_FILE} is damaged"));
+    }
+    Ok(Some(s))
+}
+
+/// Vállalati módban van-e az eszköz (van szervezeti horgony). Ilyenkor az ismeretlen feladótól
+/// jött fájlt a kliens nem nyitja meg (roadmap: unknown-sender policy = Refuse).
+pub fn is_enterprise(device_dir: &Path) -> bool {
+    org_file(device_dir).exists()
+}
+
+/// A céges könyvtár elfelejtése: a horgony, a gyorsítótár és a névjegyek céges jelölése
+/// törlődik (a névjegyek maradnak). Másik céghez csatlakozás vagy sérült állapot után.
+pub fn forget_org(device_dir: &Path) -> Result<()> {
+    if let Ok(Some(s)) = load_org_state(device_dir) {
+        apply_org_directory(device_dir, s.org_fp(), &[])?;
+    }
+    for f in [ORG_FILE, ORG_SEAL_FILE, ORG_SNAPSHOT_FILE] {
+        match fs::remove_file(device_dir.join(f)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(anyhow!("Cannot remove {f}: {e}")),
+        }
+    }
+    Ok(())
+}
+
+fn no_org_error() -> anyhow::Error {
+    anyhow!("This server was not joined with a company code, so it has no organisation directory.")
+}
+
+/// A helyi állapot, vagy egy új a csatlakozási kódból rögzített ujjlenyomattal.
+fn ensure_org_state(device_dir: &Path, profile: &ServerProfile) -> Result<OrgState> {
+    if let Some(s) = load_org_state(device_dir)? {
+        if let Some(fp) = &profile.org_fp {
+            if *fp != s.enrolled_fp {
+                return Err(anyhow!(
+                    "This device was joined to a different organisation key than before. Forget the \
+                     company directory first if this is intended."
+                ));
+            }
+        }
+        return Ok(s);
+    }
+    let fp = profile.org_fp.clone().ok_or_else(no_org_error)?;
+    let s = OrgState {
+        version: ORG_STATE_VERSION,
+        anchor: crate::org::TrustAnchor { org_id: None, roots: vec![fp.clone()] },
+        enrolled_fp: fp,
+        pin_source: PIN_FROM_CODE.into(),
+        snapshot_version: 0,
+        issued_unix: 0,
+        max_age_secs: crate::org::DEFAULT_MAX_DIRECTORY_AGE_SECS,
+        synced_unix: 0,
+        entries: 0,
+        submitted_fp: None,
+        own_cert: None,
+    };
+    save_org_state(device_dir, &s)?;
+    Ok(s)
+}
+
+/// 1. fázisú (ujjlenyomat nélküli kóddal csatlakozott) eszköz átállása: a szerver megmondja a
+/// gyökérkulcsot, ezt rögzítjük (TOFU, `pin_source = server`). A felület figyelmeztet, hogy az
+/// ujjlenyomatot az adminnal egyeztetni kell. Vissza: az ujjlenyomat, vagy `None`, ha a szerver
+/// nem vállalati (vagy ez az eszköz nem aktív dolgozóé).
+pub fn adopt_server_org(device_dir: &Path) -> Result<Option<String>> {
+    let profile = load_server_profile(device_dir)?
+        .ok_or_else(|| anyhow!("This device is not connected to a server yet."))?;
+    if profile.org_fp.is_some() || load_org_state(device_dir)?.is_some() {
+        return Ok(None);
+    }
+    let mut inbox = Inbox::open(device_dir)?;
+    let (resp, len) = inbox.conn.call_raw(&Request::OrgInfo {}, &[])?;
+    if !resp.ok && matches!(resp.error.as_deref(), Some(E_NOT_FOUND) | Some(E_UNAUTHORIZED)) {
+        return Ok(None);
+    }
+    check_ok(resp)?;
+    let bytes = read_body(&mut inbox.conn.tls, len, 64 * 1024)?;
+    let public: crate::org::OrgPublicKey =
+        serde_json::from_slice(&bytes).map_err(|_| anyhow!("The server sent an invalid organisation key"))?;
+    let fp = public.fingerprint()?;
+    let s = OrgState {
+        version: ORG_STATE_VERSION,
+        anchor: crate::org::TrustAnchor { org_id: None, roots: vec![fp.clone()] },
+        enrolled_fp: fp.clone(),
+        pin_source: PIN_FROM_SERVER.into(),
+        snapshot_version: 0,
+        issued_unix: 0,
+        max_age_secs: crate::org::DEFAULT_MAX_DIRECTORY_AGE_SECS,
+        synced_unix: 0,
+        entries: 0,
+        submitted_fp: None,
+        own_cert: None,
+    };
+    save_org_state(device_dir, &s)?;
+    Ok(Some(fp))
+}
+
+/// Az eszköz identitásának beküldése a cég admin általi jóváhagyásra. Vissza: a beküldött
+/// identitás ujjlenyomata (ezt kell az adminnal összevetni).
+pub fn submit_org_identity(device_dir: &Path, password: &[u8]) -> Result<String> {
+    let profile = load_server_profile(device_dir)?
+        .ok_or_else(|| anyhow!("This device is not connected to a server yet."))?;
+    let mut state = ensure_org_state(device_dir, &profile)?;
+    let claim = create_org_claim(device_dir, password, &profile.mailbox_id)?;
+    let fp = claim.verify()?;
+    let mut inbox = Inbox::open(device_dir)?;
+    inbox
+        .conn
+        .call_with_body(&Request::SubmitIdentity {}, &serde_json::to_vec(&claim)?)?;
+    if state.submitted_fp.as_deref() != Some(fp.as_str()) {
+        state.submitted_fp = Some(fp.clone());
+        save_org_state(device_dir, &state)?;
+    }
+    Ok(fp)
+}
+
+/// A cégkönyvtár szinkronizálásának eredménye.
+#[derive(Debug, Clone)]
+pub struct OrgSyncReport {
+    pub version: u64,
+    pub issued_unix: u64,
+    /// Érvényes eszköztanúsítványok száma.
+    pub entries: usize,
+    /// Volt-e új pillanatkép (különben a szerver „nincs változás”-t felelt).
+    pub changed: bool,
+    pub stale: bool,
+    /// A saját eszköznek van érvényes tanúsítványa.
+    pub own_cert: bool,
+    pub merge: OrgMerge,
+}
+
+fn verify_cached_snapshot(device_dir: &Path, state: &OrgState, now: u64) -> Result<Option<crate::org::VerifiedSnapshot>> {
+    let path = device_dir.join(ORG_SNAPSHOT_FILE);
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(anyhow!("Cannot read {ORG_SNAPSHOT_FILE}: {e}")),
+    };
+    let v = crate::org::verify_snapshot(&bytes, &state.anchor, now)
+        .context("The cached company directory is invalid; sync again")?;
+    if v.body.version != state.snapshot_version {
+        return Err(anyhow!("The cached company directory does not match the accepted version; sync again"));
+    }
+    Ok(Some(v))
+}
+
+/// Egy a szervertől kapott pillanatkép elfogadhatósága: aláírás a horgonnyal, és szigorúan
+/// újabb változat (visszajátszás ellen).
+fn check_new_snapshot(
+    bytes: &[u8],
+    state: &OrgState,
+    announced: Option<u64>,
+    now: u64,
+) -> Result<crate::org::VerifiedSnapshot> {
+    let v = crate::org::verify_snapshot(bytes, &state.anchor, now)?;
+    if v.body.version <= state.snapshot_version || announced != Some(v.body.version) {
+        return Err(anyhow!(
+            "The server sent an organisation directory that is not newer than the one already \
+             accepted (possible rollback); nothing was changed."
+        ));
+    }
+    Ok(v)
+}
+
+/// A cégkönyvtár letöltése, ellenőrzése (rögzített gyökér, aláírások, tanúsítványok,
+/// visszavonási lista, szigorúan növekvő változat) és beolvasztása a névjegyek közé.
+/// Bármilyen hibánál semmi nem változik.
+pub fn sync_org_directory(device_dir: &Path) -> Result<OrgSyncReport> {
+    let profile = load_server_profile(device_dir)?
+        .ok_or_else(|| anyhow!("This device is not connected to a server yet."))?;
+    let mut state = ensure_org_state(device_dir, &profile)?;
+    let own_fp = own_identity_fingerprint(device_dir).ok();
+    let mut inbox = Inbox::open(device_dir)?;
+    let since = state.snapshot_version;
+    let (resp, len) = inbox.conn.call_raw(&Request::DirSnapshot { since }, &[])?;
+    if !resp.ok && resp.error.as_deref() == Some(E_NOT_FOUND) {
+        return Err(anyhow!("The administrator has not published the organisation directory yet."));
+    }
+    let resp = check_ok(resp)?;
+    let now = now_secs();
+    if len == 0 {
+        // Nincs újabb. (Ha a szerver régebbit állít, az sem változtat semmin.)
+        return Ok(OrgSyncReport {
+            version: state.snapshot_version,
+            issued_unix: state.issued_unix,
+            entries: state.entries,
+            changed: false,
+            stale: state.stale(now),
+            own_cert: state.own_cert.as_ref().map(|c| c.not_after > now).unwrap_or(false),
+            merge: OrgMerge::default(),
+        });
+    }
+    let bytes = read_body(&mut inbox.conn.tls, len, crate::org::MAX_DIRECTORY_BYTES)?;
+    drop(inbox);
+    let v = check_new_snapshot(&bytes, &state, resp.dir_version, now)?;
+    let org_id = v.body.org_id.clone();
+    // Több eszközös dolgozó: a címkében az eszköz sorszáma is (tanúsítvány-sorszám szerint).
+    let mut certs: Vec<&crate::org::OrgCert> = v.certs.iter().collect();
+    certs.sort_by_key(|c| (c.staff_id.clone(), c.serial));
+    let mut per_staff: HashMap<&str, usize> = HashMap::new();
+    for c in &certs {
+        *per_staff.entry(c.staff_id.as_str()).or_default() += 1;
+    }
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    let entries: Vec<OrgContact> = certs
+        .iter()
+        .map(|c| {
+            let k = seen.entry(c.staff_id.as_str()).or_default();
+            *k += 1;
+            let label = if per_staff[c.staff_id.as_str()] > 1 {
+                format!("{} (device {})", c.display_name, k)
+            } else {
+                c.display_name.clone()
+            };
+            OrgContact {
+                fingerprint: c.fingerprint.clone(),
+                label,
+                bundle: c.bundle.clone(),
+                mailbox: MailboxRef {
+                    addr: profile.addr.clone(),
+                    pins: profile.pins.clone(),
+                    mailbox_id: c.device_id.clone(),
+                    upload_token_b64: MEMBER_TOKEN.to_string(),
+                    member: true,
+                },
+            }
+        })
+        .collect();
+    let merge = apply_org_directory(device_dir, &org_id, &entries)?;
+    write_file_atomic(&device_dir.join(ORG_SNAPSHOT_FILE), &bytes)?;
+    state.anchor = v.anchor();
+    state.snapshot_version = v.body.version;
+    state.issued_unix = v.body.issued_unix;
+    state.max_age_secs = v.body.max_age_secs;
+    state.synced_unix = now;
+    state.entries = v.certs.len();
+    state.own_cert = v
+        .certs
+        .iter()
+        .find(|c| c.device_id == profile.mailbox_id && Some(&c.fingerprint) == own_fp.as_ref())
+        .cloned();
+    save_org_state(device_dir, &state)?;
+    Ok(OrgSyncReport {
+        version: v.body.version,
+        issued_unix: v.body.issued_unix,
+        entries: v.certs.len(),
+        changed: true,
+        stale: v.stale,
+        own_cert: state.own_cert.is_some(),
+        merge,
+    })
+}
+
+/// Egy dolgozó a cégkönyvtárban, az összes (érvényes) eszközével.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrgPerson {
+    pub staff_id: String,
+    pub name: String,
+    /// Az eszközök identitás-ujjlenyomatai (egy fájl mindegyiknek szól).
+    pub fingerprints: Vec<String>,
+}
+
+/// A névkereséshez: a cég dolgozói (saját magunk nélkül), és a saját többi eszközünk
+/// (küldéskor ezek is címzettek, hogy a fájl a többi gépünkön is olvasható legyen).
+#[derive(Debug, Clone, Default)]
+pub struct OrgPeople {
+    pub people: Vec<OrgPerson>,
+    pub own_other_devices: Vec<String>,
+    pub stale: bool,
+    pub issued_unix: u64,
+}
+
+/// A helyben elfogadott pillanatkép dolgozói (újraellenőrizve). Vállalati mód nélkül üres.
+pub fn load_org_people(device_dir: &Path) -> Result<OrgPeople> {
+    let Some(state) = load_org_state(device_dir)? else { return Ok(OrgPeople::default()) };
+    let now = now_secs();
+    let Some(v) = verify_cached_snapshot(device_dir, &state, now)? else {
+        return Ok(OrgPeople { stale: true, ..OrgPeople::default() });
+    };
+    let own_fp = own_identity_fingerprint(device_dir).ok();
+    let own_staff = state.own_cert.as_ref().map(|c| c.staff_id.clone());
+    let mut by_staff: std::collections::BTreeMap<String, OrgPerson> = Default::default();
+    let mut own_other = Vec::new();
+    for c in &v.certs {
+        if Some(&c.fingerprint) == own_fp.as_ref() {
+            continue;
+        }
+        if Some(&c.staff_id) == own_staff.as_ref() {
+            own_other.push(c.fingerprint.clone());
+            continue;
+        }
+        by_staff
+            .entry(c.staff_id.clone())
+            .or_insert_with(|| OrgPerson {
+                staff_id: c.staff_id.clone(),
+                name: c.display_name.clone(),
+                fingerprints: Vec::new(),
+            })
+            .fingerprints
+            .push(c.fingerprint.clone());
+    }
+    let mut people: Vec<OrgPerson> = by_staff.into_values().collect();
+    people.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    Ok(OrgPeople { people, own_other_devices: own_other, stale: v.stale, issued_unix: v.body.issued_unix })
+}
+
+/// Név szerinti keresés (kis- és nagybetű nem számít, részszó is jó).
+pub fn search_org_people<'a>(people: &'a OrgPeople, query: &str) -> Vec<&'a OrgPerson> {
+    let q = query.trim().to_lowercase();
+    people
+        .people
+        .iter()
+        .filter(|p| q.is_empty() || p.name.to_lowercase().contains(&q))
+        .collect()
+}
+
+/// Egy dolgozó tanúsítványai közvetlenül a szervertől (`DirGet`), a rögzített gyökerekkel és
+/// a helyi visszavonási listával ellenőrizve. Hibás tanúsítvány: hiba.
+pub fn fetch_staff_certs(device_dir: &Path, staff_id: &str) -> Result<Vec<crate::org::OrgCert>> {
+    let state = load_org_state(device_dir)?.ok_or_else(no_org_error)?;
+    let now = now_secs();
+    let cached = verify_cached_snapshot(device_dir, &state, now)?
+        .ok_or_else(|| anyhow!("Sync the company directory first."))?;
+    let roots: Vec<crate::org::OrgPublicKey> = cached
+        .body
+        .roots
+        .iter()
+        .filter(|r| r.fingerprint().map(|f| state.anchor.roots.contains(&f)).unwrap_or(false))
+        .cloned()
+        .collect();
+    let revoked = cached.revoked_serials();
+    let mut inbox = Inbox::open(device_dir)?;
+    let (resp, len) = inbox
+        .conn
+        .call_raw(&Request::DirGet { staff_id: staff_id.to_string() }, &[])?;
+    if !resp.ok && resp.error.as_deref() == Some(E_NOT_FOUND) {
+        return Ok(Vec::new());
+    }
+    check_ok(resp)?;
+    let bytes = read_body(&mut inbox.conn.tls, len, crate::org::MAX_DIRECTORY_BYTES)?;
+    let certs: Vec<crate::org::SignedCert> =
+        serde_json::from_slice(&bytes).map_err(|_| anyhow!("The server sent invalid certificates"))?;
+    let org_id = cached.body.org_id.clone();
+    certs
+        .iter()
+        .map(|sc| {
+            let c = crate::org::verify_cert(sc, &roots, &org_id, now, &revoked)?;
+            if c.staff_id != staff_id {
+                return Err(anyhow!("The server sent a certificate of another employee"));
+            }
+            Ok(c)
+        })
+        .collect()
+}
+
 // ───────────────────────── Tesztek ─────────────────────────
 
 #[cfg(test)]
@@ -1058,6 +1572,7 @@ mod phase2_tests {
                 protection_mode: String::new(),
                 mak_protected_b64: String::new(),
                 enrolled_unix: 0,
+                org_fp: None,
             };
             (profile, mak)
         }
@@ -1070,6 +1585,7 @@ mod phase2_tests {
                     pins: p.pins.clone(),
                     mailbox_id: p.mailbox_id.clone(),
                     upload_token_b64: token.clone(),
+                    member: false,
                 },
                 token,
             )
@@ -1449,6 +1965,7 @@ mod phase2_tests {
             pins: env.pins(),
             enroll_token_b64: env.enroll_token(),
             expires_unix: now_secs() + 600,
+            org_fp: None,
         }
         .encode()
         .unwrap();
@@ -1463,6 +1980,7 @@ mod phase2_tests {
             pins: profile.pins.clone(),
             mailbox_id: profile.mailbox_id.clone(),
             upload_token_b64: token,
+            member: false,
         };
         let tmp = tempfile::tempdir().unwrap();
         upload(&mr, tmp.path(), b"through the real key store").unwrap();
@@ -1485,6 +2003,7 @@ mod phase2_tests {
             pins: env.pins(),
             enroll_token_b64: env.enroll_token(),
             expires_unix: now_secs() + 600,
+            org_fp: None,
         }
         .encode()
         .unwrap()
@@ -2034,5 +2553,414 @@ mod phase2_tests {
         let tmp = tempfile::tempdir().unwrap();
         upload(&mr, tmp.path(), b"still works").unwrap();
     }
-}
 
+    // ───────────── Vállalati mód, 2. fázis: cégkulcs, jóváhagyás, könyvtár, tagsági küldés ─────────────
+
+    const ORG_PW: &[u8] = b"org admin password, long enough 9";
+
+    /// Identitás kulcstár nélkül: érvényes publikus csomag és a hozzá tartozó aláíró.
+    fn fake_identity() -> (PublicBundle, crate::sharing::HybridSigner) {
+        let seeds = crate::sharing::generate_signing_seeds();
+        let pubs = crate::sharing::signing_public_from_seeds(seeds.as_ref()).unwrap();
+        let x = StaticSecret::random_from_rng(OsRng);
+        let dk = DecapsulationKey768::generate();
+        let ek = dk.encapsulation_key().clone();
+        (
+            PublicBundle {
+                x25519_b64: B64.encode(PublicKey::from(&x).as_bytes()),
+                ml_kem_b64: B64.encode(ek.to_bytes().as_slice()),
+                ed25519_b64: B64.encode(&pubs.ed25519),
+                ml_dsa_b64: B64.encode(&pubs.ml_dsa),
+            },
+            crate::sharing::HybridSigner::from_seeds(seeds.as_ref()).unwrap(),
+        )
+    }
+
+    fn claim_for(mid: &str, b: &PublicBundle, signer: &crate::sharing::HybridSigner) -> crate::org::IdentityClaim {
+        let created = now_secs();
+        let (ed, dsa) = signer.sign(&crate::org::claim_message(mid, b, created)).unwrap();
+        crate::org::IdentityClaim {
+            mailbox_id: mid.to_string(),
+            bundle: b.clone(),
+            created_unix: created,
+            sig_ed25519_b64: B64.encode(ed),
+            sig_ml_dsa_b64: B64.encode(dsa),
+        }
+    }
+
+    impl Env {
+        /// Postaláda egy dolgozói (céges) kóddal, kulcstár nélkül.
+        fn enroll_code(&self, code: &str) -> (ServerProfile, EdSigningKey) {
+            let c = ServerCode::decode(code).unwrap();
+            let mut seed = [0u8; 32];
+            OsRng.fill_bytes(&mut seed);
+            let mak = EdSigningKey::from_bytes(&seed);
+            let r = Conn::open(&self.addr(), &self.pins())
+                .unwrap()
+                .call(&Request::Enroll {
+                    token_b64: c.enroll_token_b64,
+                    mak_pub_b64: B64.encode(mak.verifying_key().to_bytes()),
+                })
+                .unwrap();
+            let profile = ServerProfile {
+                version: 1,
+                addr: self.addr(),
+                pins: self.pins(),
+                mailbox_id: r.mailbox_id.unwrap(),
+                protection_mode: String::new(),
+                mak_protected_b64: String::new(),
+                enrolled_unix: 0,
+                org_fp: c.org_fp,
+            };
+            (profile, mak)
+        }
+    }
+
+    fn submit(p: &ServerProfile, mak: &EdSigningKey, claim: &crate::org::IdentityClaim) -> Result<Response> {
+        let mut inbox = Inbox::open_with(p.clone(), mak)?;
+        inbox.conn.call_with_body(&Request::SubmitIdentity {}, &serde_json::to_vec(claim).unwrap())
+    }
+
+    fn fetch_dir_since(p: &ServerProfile, mak: &EdSigningKey, since: u64) -> Result<(Option<u64>, Vec<u8>)> {
+        let mut inbox = Inbox::open_with(p.clone(), mak)?;
+        let (resp, len) = inbox.conn.call_raw(&Request::DirSnapshot { since }, &[])?;
+        let resp = check_ok(resp)?;
+        Ok((resp.dir_version, read_body(&mut inbox.conn.tls, len, crate::org::MAX_DIRECTORY_BYTES)?))
+    }
+
+    fn fetch_dir(p: &ServerProfile, mak: &EdSigningKey) -> Result<Vec<u8>> {
+        fetch_dir_since(p, mak, 0).map(|(_, b)| b)
+    }
+
+    fn call_body(p: &ServerProfile, mak: &EdSigningKey, req: &Request) -> Result<Vec<u8>> {
+        let mut inbox = Inbox::open_with(p.clone(), mak)?;
+        let (resp, len) = inbox.conn.call_raw(req, &[])?;
+        check_ok(resp)?;
+        read_body(&mut inbox.conn.tls, len, crate::org::MAX_DIRECTORY_BYTES)
+    }
+
+    fn anchor_for(fp: &str) -> crate::org::TrustAnchor {
+        crate::org::TrustAnchor { org_id: None, roots: vec![fp.to_string()] }
+    }
+
+    fn member_ref(p: &ServerProfile) -> MailboxRef {
+        MailboxRef {
+            addr: p.addr.clone(),
+            pins: p.pins.clone(),
+            mailbox_id: p.mailbox_id.clone(),
+            upload_token_b64: MEMBER_TOKEN.to_string(),
+            member: true,
+        }
+    }
+
+    fn upload_as(mr: &MailboxRef, auth: Option<&MemberAuth>, dir: &Path, data: &[u8]) -> Result<String> {
+        let f = dir.join(format!("up-{}.bin", random_hex_id()));
+        fs::write(&f, data).unwrap();
+        upload_file_as(mr, auth, &f, &mut |_, _| {}, &nocancel())
+    }
+
+    #[test]
+    fn org_claims_approval_certs_revocations_and_member_uploads() {
+        use crate::server::org::{self as sorg, DeviceState};
+        use crate::server::staff;
+        let env = Env::new(|_| {});
+        let data = env.data.clone();
+        // Cégkulcs nélkül a dolgozói kód 1-es, cégkulccsal 2-es, a cégkulcs ujjlenyomatával.
+        let (_, plain) = staff::add_staff(&data, "Early Bird", 3600).unwrap();
+        assert!(ServerCode::decode(&plain).unwrap().org_fp.is_none());
+        let org_fp = sorg::init_org(&data, ORG_PW).unwrap();
+        assert!(sorg::init_org(&data, ORG_PW).is_err(), "never overwrites the org key");
+        let (_, code_a) = staff::add_staff(&data, "Kiss Anna", 3600).unwrap();
+        let (_, code_b) = staff::add_staff(&data, "Nagy Béla", 3600).unwrap();
+        assert_eq!(ServerCode::decode(&code_a).unwrap().org_fp.as_deref(), Some(org_fp.as_str()));
+        // a sima (nem dolgozói) kód nem hordoz cégkulcsot
+        let anon = server::create_enroll_code(&data, 600).unwrap();
+        assert!(ServerCode::decode(&anon).unwrap().org_fp.is_none());
+
+        let (pa, mak_a) = env.enroll_code(&code_a);
+        let (pb, mak_b) = env.enroll_code(&code_b);
+        let (outsider, mak_o) = env.mailbox();
+        let (ba, sa) = fake_identity();
+        let (bb, sb) = fake_identity();
+
+        // OrgInfo: a dolgozó megkapja a gyökérkulcsot (1. fázisú átálláshoz), kívülálló nem.
+        let public: crate::org::OrgPublicKey =
+            serde_json::from_slice(&call_body(&pa, &mak_a, &Request::OrgInfo {}).unwrap()).unwrap();
+        assert_eq!(public.fingerprint().unwrap(), org_fp);
+        assert!(call_body(&outsider, &mak_o, &Request::OrgInfo {}).is_err());
+
+        // Igénylés: csak a saját postaládára, érvényes aláírással, dolgozótól.
+        assert!(submit(&pa, &mak_a, &claim_for(&pb.mailbox_id, &ba, &sa)).is_err());
+        let mut forged = claim_for(&pa.mailbox_id, &ba, &sa);
+        forged.bundle = bb.clone();
+        assert!(submit(&pa, &mak_a, &forged).is_err());
+        assert!(submit(&outsider, &mak_o, &claim_for(&outsider.mailbox_id, &ba, &sa)).is_err());
+        submit(&pa, &mak_a, &claim_for(&pa.mailbox_id, &ba, &sa)).unwrap();
+
+        let devs = sorg::list_devices(&data).unwrap();
+        let anna = devs.iter().find(|d| d.name == "Kiss Anna").unwrap().clone();
+        assert_eq!(anna.state, DeviceState::Pending);
+        assert_eq!(anna.fingerprint.as_deref(), Some(ba.fingerprint().unwrap().as_str()));
+        assert_eq!(devs.iter().find(|d| d.name == "Nagy Béla").unwrap().state, DeviceState::NoIdentity);
+
+        // Jóváhagyás: rossz jelszó, más ujjlenyomat elutasítva.
+        assert!(sorg::approve_device(&data, b"wrong password here!", &pa.mailbox_id, anna.fingerprint.as_ref().unwrap()).is_err());
+        assert!(sorg::approve_device(&data, ORG_PW, &pa.mailbox_id, &bb.fingerprint().unwrap()).is_err());
+        assert!(sorg::directory_info(&data).unwrap().is_none());
+        let i1 = sorg::approve_device(&data, ORG_PW, &pa.mailbox_id, anna.fingerprint.as_ref().unwrap()).unwrap();
+        assert_eq!(i1.entries, 1);
+        submit(&pb, &mak_b, &claim_for(&pb.mailbox_id, &bb, &sb)).unwrap();
+        assert_eq!(sorg::directory_info(&data).unwrap().unwrap().pending.len(), 0, "pending approval is not a pending signature");
+        let i2 = sorg::approve_device(&data, ORG_PW, &pb.mailbox_id, &bb.fingerprint().unwrap()).unwrap();
+        assert!(i2.version > i1.version && i2.entries == 2);
+        assert!(sorg::directory_info(&data).unwrap().unwrap().up_to_date());
+        // Annának a tanúsítványa nem lett újra kiadva (ugyanaz a sorszám), Bélának új van.
+        let certs = sorg::list_certs(&data).unwrap();
+        assert_eq!(certs.len(), 2);
+        let anna_cert = certs.iter().find(|c| c.device_id == pa.mailbox_id).unwrap().clone();
+        assert_eq!(anna_cert.display_name, "Kiss Anna");
+        assert!(anna_cert.not_after > now_secs() + 360 * 24 * 3600, "12-month certificate");
+        let i2b = sorg::publish_directory(&data, ORG_PW).unwrap();
+        assert!(i2b.version > i2.version);
+        let again = sorg::list_certs(&data).unwrap();
+        assert_eq!(again.iter().find(|c| c.device_id == pa.mailbox_id).unwrap().serial, anna_cert.serial);
+        assert!(sorg::list_revocations(&data).unwrap().is_empty());
+
+        // Pillanatkép: a dolgozók megkapják és ellenőrizhetik, kívülálló nem; nincs változásnál
+        // test nélküli válasz.
+        let (ver, bytes) = fetch_dir_since(&pa, &mak_a, 0).unwrap();
+        let v = crate::org::verify_snapshot(&bytes, &anchor_for(&org_fp), now_secs()).unwrap();
+        assert_eq!((v.certs.len(), ver), (2, Some(v.body.version)));
+        let (ver2, empty) = fetch_dir_since(&pa, &mak_a, v.body.version).unwrap();
+        assert!(empty.is_empty() && ver2 == Some(v.body.version));
+        assert!(fetch_dir(&outsider, &mak_o).is_err());
+        // DirGet: egy dolgozó tanúsítványai külön, ellenőrizhetően.
+        let bela = staff::find_staff(&data, "Béla").unwrap();
+        let got: Vec<crate::org::SignedCert> =
+            serde_json::from_slice(&call_body(&pa, &mak_a, &Request::DirGet { staff_id: bela.id.clone() }).unwrap()).unwrap();
+        assert_eq!(got.len(), 1);
+        let c = crate::org::verify_cert(&got[0], &v.body.roots, &org_fp, now_secs(), &v.revoked_serials()).unwrap();
+        assert_eq!(c.fingerprint, bb.fingerprint().unwrap());
+        assert!(call_body(&pa, &mak_a, &Request::DirGet { staff_id: "zz".into() }).is_err());
+
+        // Tagsági feltöltés: Anna → Béla a saját belépésével; belépés nélkül, kívülállóként nem.
+        let tmp = tempfile::tempdir().unwrap();
+        let auth_a = MemberAuth { profile: pa.clone(), mak: EdSigningKey::from_bytes(&mak_a.to_bytes()) };
+        let auth_o = MemberAuth { profile: outsider.clone(), mak: EdSigningKey::from_bytes(&mak_o.to_bytes()) };
+        upload_as(&member_ref(&pb), Some(&auth_a), tmp.path(), b"hello colleague").unwrap();
+        assert_eq!(Inbox::open_with(pb.clone(), &mak_b).unwrap().list().unwrap().len(), 1);
+        assert!(upload_as(&member_ref(&pb), None, tmp.path(), b"x").is_err());
+        env.srv.as_ref().unwrap().state().reset_throttle();
+        assert!(upload_as(&member_ref(&pb), Some(&auth_o), tmp.path(), b"x").is_err(), "outsider is not a member");
+        assert!(upload_as(&member_ref(&outsider), Some(&auth_a), tmp.path(), b"x").is_err(), "target is not a member");
+        env.srv.as_ref().unwrap().state().reset_throttle();
+        // a tagsági számláló nem jelenik meg a kiadott tokenek között
+        assert!(Inbox::open_with(pb.clone(), &mak_b).unwrap().list_tokens().unwrap().is_empty());
+        // tagsági hivatkozás tokennel érvénytelen
+        let mut bad = member_ref(&pb);
+        bad.upload_token_b64 = encode_b64url(&new_token());
+        assert!(bad.validate().is_err());
+
+        // Letiltás: a küldés azonnal megszűnik, a pillanatkép „aláírásra vár”, újraaláírás után
+        // Béla tanúsítványa a visszavonási listára kerül („disabled” okkal).
+        staff::set_disabled(&data, &bela.id, true).unwrap();
+        assert!(upload_as(&member_ref(&pb), Some(&auth_a), tmp.path(), b"x").is_err());
+        let auth_b = MemberAuth { profile: pb.clone(), mak: EdSigningKey::from_bytes(&mak_b.to_bytes()) };
+        assert!(upload_as(&member_ref(&pa), Some(&auth_b), tmp.path(), b"x").is_err());
+        env.srv.as_ref().unwrap().state().reset_throttle();
+        let info = sorg::directory_info(&data).unwrap().unwrap();
+        assert!(!info.up_to_date());
+        assert!(info.pending.iter().any(|c| c.name == "Nagy Béla" && c.kind == "revoke: disabled"));
+        assert!(sorg::publish_directory(&data, b"wrong password here!").is_err());
+        let i3 = sorg::publish_directory(&data, ORG_PW).unwrap();
+        assert!(i3.version > i2b.version && i3.entries == 1 && i3.revocations == 1);
+        let rev = sorg::list_revocations(&data).unwrap();
+        assert_eq!((rev[0].device_id.as_str(), rev[0].reason.as_str()), (pb.mailbox_id.as_str(), "disabled"));
+
+        // Kulcscsere az eszközön: amíg nincs újra jóváhagyva, kimarad (a régi visszavonva).
+        let (ba2, sa2) = fake_identity();
+        submit(&pa, &mak_a, &claim_for(&pa.mailbox_id, &ba2, &sa2)).unwrap();
+        let anna = sorg::list_devices(&data).unwrap().into_iter().find(|d| d.name == "Kiss Anna").unwrap();
+        assert_eq!(anna.state, DeviceState::KeyChanged);
+        assert!(!sorg::directory_info(&data).unwrap().unwrap().up_to_date());
+        let i4 = sorg::publish_directory(&data, ORG_PW).unwrap();
+        assert_eq!((i4.entries, i4.revocations), (0, 2));
+        assert!(sorg::list_revocations(&data).unwrap().iter().any(|r| r.reason == "key-changed"));
+        // újra jóváhagyva: új tanúsítvány, új sorszámmal
+        sorg::approve_device(&data, ORG_PW, &pa.mailbox_id, &ba2.fingerprint().unwrap()).unwrap();
+        let c2 = sorg::list_certs(&data).unwrap().pop().unwrap();
+        assert!(c2.serial > anna_cert.serial && c2.fingerprint == ba2.fingerprint().unwrap());
+        // Egy eszköz visszavonása: kikerül, visszavonási ok „revoked”.
+        assert!(sorg::revoke_device(&data, b"wrong password here!", &pa.mailbox_id).is_err());
+        let i5 = sorg::revoke_device(&data, ORG_PW, &pa.mailbox_id).unwrap();
+        assert_eq!(i5.entries, 0);
+        assert!(sorg::list_revocations(&data).unwrap().iter().any(|r| r.reason == "revoked" && r.serial == c2.serial));
+        assert!(sorg::revoke_device(&data, ORG_PW, &pa.mailbox_id).is_err(), "not approved any more");
+
+        // Sérült cégkulcs-fájl: nincs dolgozói kód és nincs aláírás (fail closed).
+        fs::write(data.join("org.key.json"), b"{ broken").unwrap();
+        assert!(staff::issue_code(&data, &staff::find_staff(&data, "Anna").unwrap().id, 600).is_err());
+        assert!(sorg::publish_directory(&data, ORG_PW).is_err());
+    }
+
+    fn join(env: &Env, root: &Path, tag: &str, code: &str) -> (PathBuf, ServerProfile) {
+        // a tesztszerver véletlen porton fut: a kódban lévő címet ahhoz igazítjuk
+        let mut c = ServerCode::decode(code).unwrap();
+        c.addr = env.addr();
+        let code = c.encode().unwrap();
+        let dev = root.join(tag);
+        generate_device_identity(&dev, PW).unwrap();
+        let p = connect_with_server_code(&dev, &code).unwrap();
+        (dev, p)
+    }
+
+    #[test]
+    fn org_directory_sync_multi_device_revocation_and_migration_with_real_keystore() {
+        use crate::server::org as sorg;
+        use crate::server::staff;
+        let _g = KEYSTORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !keystore_available() {
+            return;
+        }
+        let env = Env::new(|_| {});
+        let data = env.data.clone();
+        let root = tempfile::tempdir().unwrap();
+        // 1. fázisú dolgozó: még cégkulcs előtt csatlakozott (ujjlenyomat nélküli kód).
+        let (_, early_code) = staff::add_staff(&data, "Early Bird", 3600).unwrap();
+        let (early, ep) = join(&env, root.path(), "early", &early_code);
+        assert!(ep.org_fp.is_none());
+        assert_eq!(adopt_server_org(&early).unwrap(), None, "no org key yet");
+        assert!(!is_enterprise(&early));
+
+        let org_fp = sorg::init_org(&data, ORG_PW).unwrap();
+        let (_, code_a) = staff::add_staff(&data, "Kiss Anna", 3600).unwrap();
+        let (_, code_b) = staff::add_staff(&data, "Nagy Béla", 3600).unwrap();
+        let bela_id = staff::find_staff(&data, "Béla").unwrap().id;
+        let code_b2 = staff::issue_code(&data, &bela_id, 3600).unwrap();
+        let (anna, pa) = join(&env, root.path(), "anna", &code_a);
+        assert_eq!(pa.org_fp.as_deref(), Some(org_fp.as_str()));
+        // amíg senki nincs jóváhagyva, nincs kiadott könyvtár
+        assert!(sync_org_directory(&anna).is_err());
+        let (bela1, pb1) = join(&env, root.path(), "bela1", &code_b);
+        let (bela2, pb2) = join(&env, root.path(), "bela2", &code_b2);
+        for (dev, p) in [(&anna, &pa), (&bela1, &pb1), (&bela2, &pb2)] {
+            let fp = submit_org_identity(dev, PW).unwrap();
+            assert_eq!(fp, own_identity_fingerprint(dev).unwrap());
+            assert_eq!(load_org_state(dev).unwrap().unwrap().submitted_fp.as_deref(), Some(fp.as_str()));
+            sorg::approve_device(&data, ORG_PW, &p.mailbox_id, &fp).unwrap();
+        }
+        // Átállás: a szerver cégkulcsát átveszi, de „szervertől” jelöléssel (egyeztetendő).
+        let adopted = adopt_server_org(&early).unwrap().unwrap();
+        assert_eq!(adopted, org_fp);
+        assert_eq!(load_org_state(&early).unwrap().unwrap().pin_source, PIN_FROM_SERVER);
+        let fp = submit_org_identity(&early, PW).unwrap();
+        sorg::approve_device(&data, ORG_PW, &ep.mailbox_id, &fp).unwrap();
+        let r = sync_org_directory(&early).unwrap();
+        assert!(r.changed && r.own_cert && r.entries == 4);
+
+        // Anna szinkronizál: Béla két eszköze, Early Bird; a saját tanúsítványa megvan.
+        let r = sync_org_directory(&anna).unwrap();
+        assert_eq!((r.entries, r.merge.added, r.own_cert, r.stale), (4, 3, true, false));
+        let st = load_org_state(&anna).unwrap().unwrap();
+        assert_eq!(st.org_fp(), org_fp);
+        assert_eq!(st.own_cert.as_ref().unwrap().display_name, "Kiss Anna");
+        assert!(!st.stale(now_secs()) && st.stale(now_secs() + 8 * 24 * 3600), "7-day max age");
+        assert!(is_enterprise(&anna));
+        let contacts = load_contacts(&anna).unwrap();
+        let mut labels: Vec<_> = contacts.iter().map(|c| c.label.clone()).collect();
+        labels.sort();
+        assert_eq!(labels, ["Early Bird", "Nagy Béla (device 1)", "Nagy Béla (device 2)"]);
+        assert!(contacts.iter().all(|c| c.org.as_deref() == Some(org_fp.as_str()) && !c.verified));
+        // második szinkron: nincs változás (a szerver test nélkül felel)
+        let r = sync_org_directory(&anna).unwrap();
+        assert!(!r.changed && r.merge == OrgMerge::default());
+
+        // Névkeresés: egy személy, két eszköz; Bélánál a saját másik eszköze is megjelenik.
+        let people = load_org_people(&anna).unwrap();
+        let hits = search_org_people(&people, "béla");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].fingerprints.len(), 2);
+        assert!(people.own_other_devices.is_empty());
+        sync_org_directory(&bela1).unwrap();
+        let bp = load_org_people(&bela1).unwrap();
+        assert_eq!(bp.own_other_devices, vec![own_identity_fingerprint(&bela2).unwrap()]);
+        assert_eq!(bp.people.len(), 2, "Anna and Early Bird");
+        // DirGet a kliensből: ellenőrzött tanúsítványok
+        assert_eq!(fetch_staff_certs(&anna, &bela_id).unwrap().len(), 2);
+
+        // Küldés Béla mindkét eszközére, előre titkosan.
+        for b in [&bela1, &bela2] {
+            replenish_prekeys(b, PW).unwrap();
+        }
+        let to_bela: Vec<Contact> = contacts.iter().filter(|c| hits[0].fingerprints.contains(&c.fingerprint)).cloned().collect();
+        let tmp = tempfile::tempdir().unwrap();
+        let input = tmp.path().join("report.txt");
+        fs::write(&input, b"quarterly numbers").unwrap();
+        let send = |to: &[Contact]| {
+            send_via_server_opts(&input, &anna, PW, to, false, "Anna", false, ForwardSecrecy::Required, &mut |_, _, _| {}, &nocancel())
+                .unwrap()
+        };
+        let rep = send(&to_bela);
+        assert!(rep.deliveries.len() == 2 && rep.deliveries.iter().all(|d| d.result.is_ok() && d.forward_secret), "{rep:?}");
+        assert_eq!(Inbox::open(&bela1).unwrap().list().unwrap().len(), 1);
+        assert_eq!(Inbox::open(&bela2).unwrap().list().unwrap().len(), 1);
+
+        // Vendég (meghívós, tokenes) feltöltés a céges postaládába továbbra is működik.
+        let (_, guest_token) = issue_upload_token(&bela1).unwrap();
+        let guest = MailboxRef {
+            addr: pb1.addr.clone(),
+            pins: pb1.pins.clone(),
+            mailbox_id: pb1.mailbox_id.clone(),
+            upload_token_b64: guest_token,
+            member: false,
+        };
+        upload_as(&guest, None, tmp.path(), b"from a guest").unwrap();
+        assert_eq!(Inbox::open(&bela1).unwrap().list().unwrap().len(), 2);
+
+        // Visszajátszás: a régi pillanatkép nem fogadható el, ha már újabb van.
+        let old = fetch_dir(&pa, &mak_from_profile(&pa).unwrap()).unwrap();
+        let old_v = crate::org::peek_snapshot(&old).unwrap().version;
+
+        // Béla 2. eszközét visszavonják: Annánál kikerül, és nem kap több fájlt.
+        let i = sorg::revoke_device(&data, ORG_PW, &pb2.mailbox_id).unwrap();
+        assert_eq!(i.entries, 3);
+        let r = sync_org_directory(&anna).unwrap();
+        assert_eq!(r.merge.removed, 1);
+        let st = load_org_state(&anna).unwrap().unwrap();
+        assert!(check_new_snapshot(&old, &st, Some(old_v), now_secs()).is_err(), "rollback rejected");
+        let contacts = load_contacts(&anna).unwrap();
+        let revoked = contacts.iter().find(|c| c.fingerprint == own_identity_fingerprint(&bela2).unwrap()).unwrap();
+        assert!(revoked.org.is_none() && revoked.mailbox.is_none());
+        let people = load_org_people(&anna).unwrap();
+        let fps = &search_org_people(&people, "béla")[0].fingerprints;
+        assert_eq!(fps.len(), 1);
+        let to_bela: Vec<Contact> = contacts.iter().filter(|c| fps.contains(&c.fingerprint)).cloned().collect();
+        let rep = send(&to_bela);
+        assert!(rep.deliveries.len() == 1 && rep.deliveries[0].result.is_ok());
+        assert_eq!(Inbox::open(&bela2).unwrap().list().unwrap().len(), 1, "the revoked device gets no new file");
+        // A visszavont eszköz maga sem tud többé tagként küldeni? (A szerveren a postaládája
+        // aktív marad; a kollégák kliensei azonban már nem küldenek neki.)
+
+        // Letiltott feladó: a szerver elutasítja a tagsági feltöltését.
+        staff::set_disabled(&data, &bela_id, true).unwrap();
+        let bela_sees_anna: Vec<Contact> = load_contacts(&bela1).unwrap().into_iter().filter(|c| c.label == "Kiss Anna").collect();
+        let input2 = tmp.path().join("x.txt");
+        fs::write(&input2, b"x").unwrap();
+        let rep = send_via_server_opts(&input2, &bela1, PW, &bela_sees_anna, false, "Béla", false, ForwardSecrecy::Preferred, &mut |_, _, _| {}, &nocancel())
+            .unwrap();
+        assert!(rep.deliveries.iter().all(|d| d.result.is_err()), "disabled sender rejected");
+        staff::set_disabled(&data, &bela_id, false).unwrap();
+
+        // A helyi állapot pecsétje: kézi módosítás hiba (fail closed), elfelejtés visszaállít.
+        let path = anna.join("org.json");
+        let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        raw["snapshot_version"] = serde_json::json!(1);
+        fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert!(load_org_state(&anna).is_err());
+        assert!(sync_org_directory(&anna).is_err());
+        forget_org(&anna).unwrap();
+        assert!(!is_enterprise(&anna));
+        let r = sync_org_directory(&anna).unwrap();
+        assert!(r.changed && r.own_cert);
+    }
+}

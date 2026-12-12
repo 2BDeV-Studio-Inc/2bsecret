@@ -1,18 +1,24 @@
-//! A szerver-adminisztrációs felület (vállalati mód, 1. fázis): dolgozók felvétele,
-//! egyszer használatos kód kiadása, letiltás, törlés. A `twobsecret-admin` program használja.
+//! A szerver-adminisztrációs felület (vállalati mód): dolgozók felvétele, egyszer használatos
+//! kód kiadása, letiltás, törlés (1. fázis), valamint a cégkulcs, az eszközök jóváhagyása és a
+//! cégkönyvtár aláírása (2. fázis). A `twobsecret-admin` program használja.
 //!
 //! A felület a szerver adatkönyvtárával dolgozik (ugyanazon a gépen, vagy egy oda mutató
 //! mappán). Aki az adatkönyvtárhoz írási joggal fér hozzá, az a rendszergazda: ennek védelme
 //! az operációs rendszer fájljogosultságaira van bízva (a könyvtár legyen csak a szerver
 //! üzemeltetőjéé).
 
-use crate::server::{self, staff};
+use crate::server::{self, org, staff};
 use eframe::egui;
+use crate::org::RevokedCert;
+use org::{DeviceState, DeviceView, DirectoryInfo};
 use staff::StaffView;
+use zeroize::Zeroizing;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const REFRESH: Duration = Duration::from_secs(4);
+/// Az admin (cég) jelszó ennyi tétlenség után törlődik a memóriából.
+const ORG_PW_IDLE: Duration = Duration::from_secs(5 * 60);
 
 struct CodePopup {
     name: String,
@@ -31,6 +37,16 @@ pub struct AdminApp {
     confirm_remove: Option<(String, String)>,
     status: Option<(bool, String)>,
     last_refresh: Instant,
+    // ── 2. fázis: cégkulcs és cégkönyvtár ──
+    org_fp: Result<Option<String>, String>,
+    devices: Vec<DeviceView>,
+    dir_info: Result<Option<DirectoryInfo>, String>,
+    org_pw: Zeroizing<String>,
+    org_pw2: Zeroizing<String>,
+    org_pw_used: Option<Instant>,
+    confirm_approve: Option<DeviceView>,
+    confirm_revoke: Option<DeviceView>,
+    revocations: Vec<RevokedCert>,
 }
 
 fn now_unix() -> u64 {
@@ -62,6 +78,15 @@ impl AdminApp {
             confirm_remove: None,
             status: None,
             last_refresh: Instant::now(),
+            org_fp: Ok(None),
+            devices: Vec::new(),
+            dir_info: Ok(None),
+            org_pw: Zeroizing::new(String::new()),
+            org_pw2: Zeroizing::new(String::new()),
+            org_pw_used: None,
+            confirm_approve: None,
+            confirm_revoke: None,
+            revocations: Vec::new(),
         };
         a.refresh();
         a
@@ -77,6 +102,267 @@ impl AdminApp {
         match staff::list_staff(&self.dir) {
             Ok(v) => self.staff = v,
             Err(e) => self.status = Some((false, format!("{e:#}"))),
+        }
+        self.org_fp = org::org_fingerprint(&self.dir).map_err(|e| format!("{e:#}"));
+        self.devices = org::list_devices(&self.dir).unwrap_or_default();
+        self.dir_info = org::directory_info(&self.dir).map_err(|e| format!("{e:#}"));
+        self.revocations = org::list_revocations(&self.dir).unwrap_or_default();
+        if self.org_pw_used.map(|t| t.elapsed() > ORG_PW_IDLE).unwrap_or(false) {
+            self.forget_org_password();
+        }
+    }
+
+    fn forget_org_password(&mut self) {
+        self.org_pw = Zeroizing::new(String::new());
+        self.org_pw2 = Zeroizing::new(String::new());
+        self.org_pw_used = None;
+    }
+
+    fn create_org(&mut self) {
+        if *self.org_pw != *self.org_pw2 {
+            self.err(anyhow::anyhow!("The two passwords do not match"));
+            return;
+        }
+        let r = crate::check_password_strength(self.org_pw.as_bytes())
+            .and_then(|_| org::init_org(&self.dir, self.org_pw.as_bytes()));
+        match r {
+            Ok(fp) => {
+                self.ok(format!(
+                    "Organisation key created ({}). New employee codes carry it from now on.",
+                    &fp[..16]
+                ));
+                self.org_pw2 = Zeroizing::new(String::new());
+                self.org_pw_used = Some(Instant::now());
+            }
+            Err(e) => self.err(e),
+        }
+        self.refresh();
+    }
+
+    fn approve(&mut self, d: &DeviceView) {
+        let Some(fp) = d.fingerprint.clone() else { return };
+        match org::approve_device(&self.dir, self.org_pw.as_bytes(), &d.mailbox_id, &fp) {
+            Ok(info) => {
+                self.org_pw_used = Some(Instant::now());
+                self.ok(format!(
+                    "{} approved. Directory re-signed: {} device(s).",
+                    d.name, info.entries
+                ));
+            }
+            Err(e) => self.err(e),
+        }
+        self.refresh();
+    }
+
+    fn revoke(&mut self, d: &DeviceView) {
+        match org::revoke_device(&self.dir, self.org_pw.as_bytes(), &d.mailbox_id) {
+            Ok(info) => {
+                self.org_pw_used = Some(Instant::now());
+                self.ok(format!(
+                    "Device {} of {} revoked. Directory re-signed: {} device(s).",
+                    &d.mailbox_id[..6],
+                    d.name,
+                    info.entries
+                ));
+            }
+            Err(e) => self.err(e),
+        }
+        self.refresh();
+    }
+
+    fn publish(&mut self) {
+        match org::publish_directory(&self.dir, self.org_pw.as_bytes()) {
+            Ok(info) => {
+                self.org_pw_used = Some(Instant::now());
+                self.ok(format!("Directory re-signed: {} device(s).", info.entries));
+            }
+            Err(e) => self.err(e),
+        }
+        self.refresh();
+    }
+
+    /// A cégkönyvtár része (a dolgozólista alatt).
+    fn org_ui(&mut self, ui: &mut egui::Ui) {
+        let red = egui::Color32::from_rgb(200, 60, 60);
+        let green = egui::Color32::from_rgb(40, 150, 70);
+        let amber = egui::Color32::from_rgb(190, 130, 20);
+        ui.strong("Organisation directory");
+        let fp = match &self.org_fp {
+            Err(e) => {
+                ui.colored_label(red, format!("Organisation key problem: {e}"));
+                return;
+            }
+            Ok(fp) => fp.clone(),
+        };
+        let Some(fp) = fp else {
+            ui.label(
+                "Optional. With an organisation key, the app can show employees each other \
+                 automatically: you approve each device once, and the signed directory tells \
+                 everyone whose key is whose. The key is protected by a separate admin password; \
+                 the running server cannot use it.",
+            );
+            ui.horizontal(|ui| {
+                ui.label("Admin password:");
+                ui.add(egui::TextEdit::singleline(&mut *self.org_pw).password(true).desired_width(180.0));
+                ui.label("again:");
+                ui.add(egui::TextEdit::singleline(&mut *self.org_pw2).password(true).desired_width(180.0));
+                let enabled = !self.org_pw.is_empty() && !self.org_pw2.is_empty();
+                if ui.add_enabled(enabled, egui::Button::new("Create organisation key")).clicked() {
+                    self.create_org();
+                }
+            });
+            ui.small("Create it before giving out codes: devices enrolled earlier need a new code to join the directory.");
+            return;
+        };
+        ui.horizontal(|ui| {
+            ui.label("Organisation key:");
+            ui.monospace(crate::format_fingerprint(&fp));
+            if ui.small_button("Copy").on_hover_text("Employees compare this with their app").clicked() {
+                ui.ctx().copy_text(fp.clone());
+            }
+        });
+        let now = now_unix();
+        match &self.dir_info {
+            Err(e) => {
+                ui.colored_label(red, e);
+            }
+            Ok(None) => {
+                ui.colored_label(amber, "Not published yet: approve a device below.");
+            }
+            Ok(Some(i)) => {
+                let age_days = now.saturating_sub(i.issued_unix) / 86_400;
+                if i.stale() {
+                    ui.colored_label(
+                        red,
+                        format!(
+                            "Directory version {} is {age_days} day(s) old: employees' apps warn that it is out of date. Re-sign it.",
+                            i.version
+                        ),
+                    );
+                } else {
+                    ui.colored_label(
+                        green,
+                        format!(
+                            "Directory version {}: {} device(s), {} revoked certificate(s), signed {age_days} day(s) ago (re-sign at least every {} days).",
+                            i.version,
+                            i.entries,
+                            i.revocations,
+                            i.max_age_secs / 86_400
+                        ),
+                    );
+                }
+                if let Some(exp) = i.earliest_cert_expiry {
+                    let left = exp.saturating_sub(now) / 86_400;
+                    if left < 30 {
+                        ui.colored_label(amber, format!("A certificate expires in {left} day(s): re-signing renews it."));
+                    }
+                }
+                if !i.up_to_date() {
+                    ui.colored_label(amber, format!("Awaiting signature ({} change(s)): re-sign the directory.", i.pending.len()));
+                    for c in &i.pending {
+                        ui.small(format!("• {} · {}: {}", c.name, c.device, c.kind));
+                    }
+                }
+            }
+        }
+        ui.horizontal(|ui| {
+            ui.label("Admin password:");
+            ui.add(egui::TextEdit::singleline(&mut *self.org_pw).password(true).desired_width(180.0));
+            if ui.add_enabled(!self.org_pw.is_empty(), egui::Button::new("Re-sign directory")).clicked() {
+                self.publish();
+            }
+            if !self.org_pw.is_empty() && ui.small_button("Forget password").clicked() {
+                self.forget_org_password();
+            }
+        });
+        ui.small("The password is kept only in memory, and cleared after 5 minutes of inactivity.");
+
+        let mut approve: Option<DeviceView> = None;
+        let mut revoke: Option<DeviceView> = None;
+        egui::Grid::new("device_grid").striped(true).num_columns(5).spacing([14.0, 6.0]).show(ui, |ui| {
+            ui.strong("Name");
+            ui.strong("State");
+            ui.strong("Identity fingerprint");
+            ui.strong("Certificate");
+            ui.strong("");
+            ui.end_row();
+            for d in &self.devices {
+                ui.label(format!("{} · {}", d.name, &d.mailbox_id[..6]));
+                let color = match d.state {
+                    DeviceState::Approved => green,
+                    DeviceState::KeyChanged | DeviceState::Disabled => red,
+                    _ => amber,
+                };
+                ui.colored_label(color, d.state.label());
+                ui.monospace(d.fingerprint.as_deref().map(|f| crate::format_fingerprint(&f[..16])).unwrap_or_default());
+                match d.cert {
+                    Some((serial, not_after)) => {
+                        let left = not_after.saturating_sub(now) / 86_400;
+                        let text = format!("#{} · {left} day(s) left", serial % 1_000_000);
+                        if left < 30 {
+                            ui.colored_label(amber, text);
+                        } else {
+                            ui.label(text);
+                        }
+                    }
+                    None => {
+                        ui.weak("none");
+                    }
+                }
+                ui.horizontal(|ui| {
+                    let can = matches!(d.state, DeviceState::Pending | DeviceState::KeyChanged);
+                    if can
+                        && ui
+                            .add_enabled(!self.org_pw.is_empty(), egui::Button::new("Approve…"))
+                            .on_disabled_hover_text("Enter the admin password first")
+                            .clicked()
+                    {
+                        approve = Some(d.clone());
+                    }
+                    if d.approved_unix.is_some()
+                        && ui
+                            .add_enabled(!self.org_pw.is_empty(), egui::Button::new("Revoke device…"))
+                            .on_hover_text("For a lost or replaced device: only this device leaves the directory")
+                            .on_disabled_hover_text("Enter the admin password first")
+                            .clicked()
+                    {
+                        revoke = Some(d.clone());
+                    }
+                });
+                ui.end_row();
+            }
+        });
+        if let Some(d) = approve {
+            self.confirm_approve = Some(d);
+        }
+        if let Some(d) = revoke {
+            self.confirm_revoke = Some(d);
+        }
+        if !self.revocations.is_empty() {
+            egui::CollapsingHeader::new(format!("Revoked certificates ({})", self.revocations.len()))
+                .id_source("revocations")
+                .show(ui, |ui| {
+                    egui::Grid::new("revocation_grid").striped(true).num_columns(4).show(ui, |ui| {
+                        ui.strong("Device");
+                        ui.strong("Reason");
+                        ui.strong("When");
+                        ui.strong("Fingerprint");
+                        ui.end_row();
+                        for r in &self.revocations {
+                            let name = self
+                                .devices
+                                .iter()
+                                .find(|d| d.mailbox_id == r.device_id)
+                                .map(|d| d.name.clone())
+                                .unwrap_or_else(|| "(removed)".into());
+                            ui.label(format!("{name} · {}", &r.device_id[..6]));
+                            ui.label(&r.reason);
+                            ui.label(format!("{} day(s) ago", now.saturating_sub(r.revoked_unix) / 86_400));
+                            ui.monospace(crate::format_fingerprint(&r.fingerprint[..16]));
+                            ui.end_row();
+                        }
+                    });
+                });
         }
     }
 
@@ -232,7 +518,84 @@ impl AdminApp {
                 Some(('r', s)) => self.confirm_remove = Some((s.id, s.name)),
                 _ => {}
             }
+            ui.separator();
+            self.org_ui(ui);
         });
+
+        // Jóváhagyás: a teljes ujjlenyomatot a dolgozóval kell összevetni.
+        let mut do_approve: Option<DeviceView> = None;
+        let mut cancel_approve = false;
+        if let Some(d) = &self.confirm_approve {
+            let fp = d.fingerprint.clone().unwrap_or_default();
+            egui::Window::new(format!("Approve {}?", d.name))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_max_width(560.0);
+                    ui.label(format!(
+                        "Ask {} to read the fingerprint shown in their app (Server tab → Company directory), \
+                         in person or on a call. Approve ONLY if every group matches:",
+                        d.name
+                    ));
+                    ui.add_space(4.0);
+                    ui.monospace(crate::format_fingerprint(&fp));
+                    ui.add_space(4.0);
+                    if d.state == DeviceState::KeyChanged {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(200, 60, 60),
+                            "This device was approved before with a DIFFERENT key. Approve only if the employee confirms they reset or reinstalled the app.",
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("It matches: approve").clicked() {
+                            do_approve = Some(d.clone());
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel_approve = true;
+                        }
+                    });
+                });
+        }
+        if let Some(d) = do_approve {
+            self.confirm_approve = None;
+            self.approve(&d);
+        } else if cancel_approve {
+            self.confirm_approve = None;
+        }
+
+        // Egy eszköz visszavonása (elveszett, lecserélt gép).
+        let mut do_revoke: Option<DeviceView> = None;
+        let mut cancel_revoke = false;
+        if let Some(d) = &self.confirm_revoke {
+            egui::Window::new(format!("Revoke a device of {}?", d.name))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_max_width(520.0);
+                    ui.label(format!(
+                        "Device {} leaves the company directory: colleagues' apps stop sending to it after their next \
+                         update. {}'s other devices are not affected. To block the person completely, use Disable.",
+                        &d.mailbox_id[..6],
+                        d.name
+                    ));
+                    ui.horizontal(|ui| {
+                        if ui.button("Revoke and re-sign").clicked() {
+                            do_revoke = Some(d.clone());
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel_revoke = true;
+                        }
+                    });
+                });
+        }
+        if let Some(d) = do_revoke {
+            self.confirm_revoke = None;
+            self.revoke(&d);
+        } else if cancel_revoke {
+            self.confirm_revoke = None;
+        }
 
         // A kód ablaka: a kód csak itt látszik, bezárás után nem kérdezhető le újra.
         let mut close_popup = false;
@@ -360,6 +723,30 @@ mod tests {
         frame(&mut app);
         app.remove(&s.id, &s.name);
         assert!(app.staff.is_empty());
+        frame(&mut app);
+
+        // 2. fázis: cégkulcs a felületről (nem egyező, gyenge, majd jó jelszó)
+        *app.org_pw = "Correct-Horse-Battery-Staple-91".into();
+        *app.org_pw2 = "something else".into();
+        app.create_org();
+        assert!(matches!(app.org_fp, Ok(None)));
+        *app.org_pw = "short".into();
+        *app.org_pw2 = "short".into();
+        app.create_org();
+        assert!(matches!(app.org_fp, Ok(None)));
+        *app.org_pw = "Correct-Horse-Battery-Staple-91".into();
+        *app.org_pw2 = "Correct-Horse-Battery-Staple-91".into();
+        app.create_org();
+        assert!(matches!(app.org_fp, Ok(Some(_))), "{:?}", app.status);
+        frame(&mut app);
+        // újraaláírás üres könyvtárral, majd jóváhagyó ablak kirajzolása
+        app.publish();
+        assert!(matches!(app.dir_info, Ok(Some(ref i)) if i.entries == 0 && i.up_to_date()));
+        app.new_name = "Kiss Anna".into();
+        app.add();
+        frame(&mut app);
+        app.forget_org_password();
+        assert!(app.org_pw.is_empty());
         frame(&mut app);
     }
 }

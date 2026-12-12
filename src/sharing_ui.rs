@@ -346,7 +346,26 @@ impl App {
     /// Az ismeretlen feladó párbeszéd (bármelyik fülön látszik, ha kell).
     pub(crate) fn unknown_sender_ui(&mut self, ui: &mut egui::Ui) {
         let mut choice: Option<UnknownChoice> = None;
-        if let Some(u) = &self.pending_unknown {
+        // Vállalati módban az ismeretlen feladó fájlja nem nyílik meg (roadmap: Refuse).
+        let enterprise = self.pending_unknown.is_some() && crate::mailbox::is_enterprise(&self.device_dir);
+        if let Some(u) = self.pending_unknown.as_ref().filter(|_| enterprise) {
+            {
+                ui.add_space(6.0);
+                ui.group(|ui| {
+                    ui.colored_label(BAD, format!("Refused: unknown sender \"{}\"", u.claimed_name));
+                    ui.label(format!("Fingerprint: {}", format_fingerprint(&u.fingerprint)));
+                    ui.label(
+                        "This device is in company mode: files are opened only from colleagues in the signed \
+                         company directory and from contacts you added yourself. Update the company directory \
+                         (Server tab); if the sender is still unknown, ask your administrator.",
+                    );
+                    if ui.button("Dismiss").clicked() {
+                        choice = Some(UnknownChoice::Cancel);
+                    }
+                });
+            }
+        }
+        if let Some(u) = self.pending_unknown.as_ref().filter(|_| !enterprise) {
             ui.add_space(6.0);
             ui.group(|ui| {
                 ui.colored_label(WARN, format!("Unknown sender — claims to be \"{}\"", u.claimed_name));
@@ -404,6 +423,11 @@ impl App {
                 ui.strong(&c.label);
                 if c.verified {
                     ui.colored_label(GOOD, "[verified]");
+                } else if c.org.is_some() {
+                    ui.colored_label(GOOD, "[company]").on_hover_text(
+                        "Approved by your company's administrator (signed organisation directory). \
+                         You can still compare the safety number yourself.",
+                    );
                 } else {
                     ui.colored_label(WARN, "[not verified]");
                 }
@@ -495,6 +519,7 @@ impl App {
             ui.colored_label(WARN, "You have no contacts yet: go to the Contacts tab and import an invite first.");
             return;
         }
+        self.org_people_picker_ui(ui);
         let contacts = self.contacts.clone();
         for c in &contacts {
             let mut selected = self.selected_contacts.contains(&c.fingerprint);
@@ -502,7 +527,9 @@ impl App {
             if c.mailbox.is_some() {
                 label.push_str("  (can receive via server)");
             }
-            if !c.verified {
+            if c.org.is_some() && !c.verified {
+                label.push_str("  (company)");
+            } else if !c.verified {
                 label.push_str("  (not verified)");
             }
             let revoked = self.revoked_fps.contains(&c.fingerprint);
@@ -547,7 +574,7 @@ impl App {
                 self.status = "Tick at least one contact (or \"encrypt for myself\").".to_string();
             } else if let Some(path) = self.selected_file.clone() {
                 let _ = save_display_name(&self.device_dir, &self.display_name);
-                let unverified = chosen.iter().filter(|c| !c.verified).count();
+                let unverified = chosen.iter().filter(|c| !c.verified && c.org.is_none()).count();
                 let (dir, pw) = (self.device_dir.clone(), Zeroizing::new(self.master_password.as_bytes().to_vec()));
                 let (include_self, name, delete) =
                     (self.include_self, self.display_name.clone(), self.securely_delete_original);

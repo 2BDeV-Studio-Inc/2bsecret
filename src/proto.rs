@@ -64,7 +64,22 @@ pub enum Request {
     UploadPart { mailbox_id: String, token_b64: String, fid: String, index: u64 },
     UploadStatus { mailbox_id: String, token_b64: String, fid: String },
     UploadCommit { mailbox_id: String, token_b64: String, fid: String },
+    // ── vállalati mód (tulajdonosi belépés kell) ──
+    /// Identitás-igénylés beküldése a cégkönyvtárhoz (a test: `org::IdentityClaim` JSON).
+    SubmitIdentity {},
+    /// Az aláírt pillanatkép lekérése. Ha a kiadott változat nem nagyobb, mint `since`,
+    /// a válasz test nélküli (`dir_version` = a kiadott változat): nincs változás.
+    DirSnapshot { since: u64 },
+    /// Egy dolgozó tanúsítványai (a test: `Vec<org::SignedCert>` JSON); a kliens ellenőrzi.
+    DirGet { staff_id: String },
+    /// A gyökérkulcs publikus fele (a test: `org::OrgPublicKey` JSON). Csak az 1. fázisú
+    /// (ujjlenyomat nélküli kóddal csatlakozott) eszközök átállásához; ellenőrzendő.
+    OrgInfo {},
 }
+
+/// Tagsági feltöltés jelzése: üres token a feltöltői kérésekben. Ilyenkor a szerver a
+/// kapcsolat tulajdonosi belépését nézi (mindkét postaláda egy aktív dolgozóé legyen).
+pub const MEMBER_TOKEN: &str = "";
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -105,6 +120,9 @@ pub struct Response {
     pub tokens: Option<Vec<TokenInfo>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prekey_count: Option<u32>,
+    /// `DirSnapshot`: a kiadott pillanatkép változatszáma.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir_version: Option<u64>,
 }
 
 impl Response {
@@ -301,6 +319,10 @@ pub struct MailboxRef {
     pub pins: Vec<String>,
     pub mailbox_id: String,
     pub upload_token_b64: String,
+    /// Tagsági postaláda (cégkönyvtárból): token helyett a saját belépésünkkel töltünk fel
+    /// ugyanarra a szerverre. Ilyenkor a token üres.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub member: bool,
 }
 
 pub fn validate_addr(addr: &str) -> Result<(String, u16)> {
@@ -343,7 +365,13 @@ impl MailboxRef {
         if !is_hex_id(&self.mailbox_id) {
             return Err(anyhow!("Invalid mailbox id"));
         }
-        decode_token_b64url(&self.upload_token_b64)?;
+        if self.member {
+            if self.upload_token_b64 != MEMBER_TOKEN {
+                return Err(anyhow!("A member mailbox must not carry an upload token"));
+            }
+        } else {
+            decode_token_b64url(&self.upload_token_b64)?;
+        }
         Ok(())
     }
 }
@@ -357,6 +385,10 @@ pub struct ServerCode {
     pub pins: Vec<String>,
     pub enroll_token_b64: String,
     pub expires_unix: u64,
+    /// Vállalati szerver: a cégkulcs ujjlenyomata (2-es kód). A kliens ezt rögzíti, és csak
+    /// az ezzel aláírt cégkönyvtárat fogadja el.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_fp: Option<String>,
 }
 
 impl ServerCode {
@@ -381,8 +413,10 @@ impl ServerCode {
             .map_err(|_| anyhow!("The server code is damaged"))?;
         let c: ServerCode =
             serde_json::from_slice(&bytes).map_err(|_| anyhow!("The server code is damaged"))?;
-        if c.v != 1 {
-            return Err(anyhow!("Unsupported server code version"));
+        match (c.v, &c.org_fp) {
+            (1, None) => {}
+            (2, Some(fp)) => crate::org::validate_org_fp(fp)?,
+            _ => return Err(anyhow!("Unsupported server code version")),
         }
         validate_addr(&c.addr)?;
         validate_pins(&c.pins)?;
@@ -577,6 +611,7 @@ pub(crate) mod tests {
             pins: vec![hex_encode(&[7u8; 32])],
             enroll_token_b64: encode_b64url(&[9u8; 32]),
             expires_unix: 123,
+            org_fp: None,
         };
         let enc = code.encode().unwrap();
         assert!(enc.starts_with("2bsrv1:"));
@@ -688,6 +723,7 @@ pub(crate) mod tests {
                 pins: vec!["ab".repeat(32)],
                 mailbox_id: mid.clone(),
                 upload_token_b64: tok.clone(),
+                member: false,
             })
             .unwrap(),
             serde_json::to_vec(&ServerCode {
@@ -696,6 +732,7 @@ pub(crate) mod tests {
                 pins: vec!["cd".repeat(32)],
                 enroll_token_b64: tok.clone(),
                 expires_unix: 1,
+                org_fp: None,
             })
             .unwrap(),
         ];

@@ -32,6 +32,10 @@ const DAY_SECS: u64 = 24 * 3600;
 #[path = "server_staff.rs"]
 pub mod staff;
 
+// Cégkulcs és cégkönyvtár (vállalati mód, 2. fázis).
+#[path = "server_org.rs"]
+pub mod org;
+
 // ───────────────────────── Beállítások ─────────────────────────
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -182,6 +186,32 @@ struct MailboxMeta {
     mak_pub_b64: String,
     created_unix: u64,
     tokens: Vec<TokenRec>,
+    /// Tagsági feltöltők napi számlálói (vállalati mód): a `hash_hex` a feladó postaládájából
+    /// képzett hash, nem token.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    members: Vec<TokenRec>,
+}
+
+/// Melyik számlálóhoz tartozik egy feltöltő: kiadott token vagy tagság.
+#[derive(Clone, Copy)]
+enum Slot {
+    Token(usize),
+    Member(usize),
+}
+
+fn slot_rec(mb: &mut MailboxMeta, slot: Slot) -> &mut TokenRec {
+    match slot {
+        Slot::Token(i) => &mut mb.tokens[i],
+        Slot::Member(i) => &mut mb.members[i],
+    }
+}
+
+/// A tagsági feltöltő azonosítója (a feladó postaládájából; a fájlok `uploader_hash_hex`-e).
+fn member_hash_hex(sender_mid: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(b"2BSP member uploader v1\0");
+    h.update(sender_mid.as_bytes());
+    hex_encode(&h.finalize())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -455,7 +485,11 @@ impl ServerState {
         input: &mut dyn Read,
     ) -> Result<Reply> {
         // Csak a UploadPart hordoz testet; minden más kérésnél protokollhiba.
-        if !matches!(req, Request::UploadPart { .. } | Request::PutPrekeys {}) && body_len != 0 {
+        if !matches!(
+            req,
+            Request::UploadPart { .. } | Request::PutPrekeys {} | Request::SubmitIdentity {}
+        ) && body_len != 0
+        {
             return Err(anyhow!("unexpected body"));
         }
         match req {
@@ -514,6 +548,78 @@ impl ServerState {
             Request::UploadCommit { mailbox_id, token_b64, fid } => {
                 self.op_upload_commit(sess, &mailbox_id, &token_b64, &fid)
             }
+            Request::SubmitIdentity {} => {
+                let mid = require_owner(sess)?;
+                self.op_submit_identity(&mid, body_len, input)
+            }
+            Request::DirSnapshot { since } => {
+                let mid = require_owner(sess)?;
+                self.op_dir_snapshot(&mid, since)
+            }
+            Request::DirGet { staff_id } => {
+                let mid = require_owner(sess)?;
+                self.op_dir_get(&mid, &staff_id)
+            }
+            Request::OrgInfo {} => {
+                let mid = require_owner(sess)?;
+                self.op_org_info(&mid)
+            }
+        }
+    }
+
+    // ── vállalati mód ──
+
+    fn op_submit_identity(&self, mid: &str, body_len: u64, input: &mut dyn Read) -> Result<Reply> {
+        let mut input = input;
+        let body = read_body(&mut input, body_len, crate::org::MAX_CLAIM_BYTES)?;
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.load_mailbox(mid).is_none() {
+            return reply(Response::err(E_NOT_FOUND));
+        }
+        match org::store_claim(&self.dir, mid, &body)? {
+            None => reply(Response::ok()),
+            Some(code) => reply(Response::err(code)),
+        }
+    }
+
+    fn op_dir_snapshot(&self, mid: &str, since: u64) -> Result<Reply> {
+        // A könyvtár (nevek) csak a cég aktív dolgozóinak szól.
+        if staff::active_member(&self.dir, mid).is_none() {
+            return reply(Response::err(E_UNAUTHORIZED));
+        }
+        let Some(bytes) = org::directory_bytes(&self.dir)? else {
+            return reply(Response::err(E_NOT_FOUND));
+        };
+        let version = org::snapshot_version(&bytes);
+        let mut r = Response::ok();
+        r.dir_version = version;
+        match version {
+            Some(v) if v <= since => reply(r),
+            _ => Ok((r, bytes)),
+        }
+    }
+
+    fn op_dir_get(&self, mid: &str, staff_id: &str) -> Result<Reply> {
+        if staff::active_member(&self.dir, mid).is_none() {
+            return reply(Response::err(E_UNAUTHORIZED));
+        }
+        if !is_hex_id(staff_id) {
+            return reply(Response::err(E_BAD_REQUEST));
+        }
+        let certs = org::staff_certs(&self.dir, staff_id)?;
+        if certs.is_empty() {
+            return reply(Response::err(E_NOT_FOUND));
+        }
+        Ok((Response::ok(), serde_json::to_vec(&certs)?))
+    }
+
+    fn op_org_info(&self, mid: &str) -> Result<Reply> {
+        if staff::active_member(&self.dir, mid).is_none() {
+            return reply(Response::err(E_UNAUTHORIZED));
+        }
+        match org::org_public(&self.dir)? {
+            Some(p) => Ok((Response::ok(), serde_json::to_vec(&p)?)),
+            None => reply(Response::err(E_NOT_FOUND)),
         }
     }
 
@@ -572,6 +678,7 @@ impl ServerState {
                 mak_pub_b64: B64.encode(mak),
                 created_unix: now,
                 tokens: Vec::new(),
+                members: Vec::new(),
             },
         )?;
         if let Some(sid) = &staff_id {
@@ -757,18 +864,45 @@ impl ServerState {
 
     /// Feltöltő-token ellenőrzése. Hibánál (nincs postaláda, rossz token) ugyanaz a
     /// válasz, és a hibázó IP lassul.
+    ///
+    /// Üres token (`MEMBER_TOKEN`): tagsági feltöltés. Ekkor a kapcsolatnak tulajdonosként
+    /// be kell lépnie, és a feladó és a címzett postaládája is egy aktív (nem letiltott)
+    /// dolgozóé kell legyen. A számláló új bejegyzése csak a hívó mentésével kerül lemezre.
     fn uploader(
         &self,
         sess: &Session,
         mid: &str,
         token_b64: &str,
-    ) -> Option<(MailboxMeta, usize, String)> {
+    ) -> Option<(MailboxMeta, Slot, String)> {
         let found = (|| {
+            if token_b64 == MEMBER_TOKEN {
+                let sender = sess.authed.as_deref()?;
+                staff::active_member(&self.dir, sender)?;
+                staff::active_member(&self.dir, mid)?;
+                let hex = member_hash_hex(sender);
+                let mut mb = self.load_mailbox(mid)?;
+                let idx = match mb.members.iter().position(|t| t.hash_hex == hex) {
+                    Some(i) => i,
+                    None => {
+                        let now = now_unix();
+                        mb.members.push(TokenRec {
+                            hash_hex: hex.clone(),
+                            created_unix: now,
+                            day_start_unix: now,
+                            files_today: 0,
+                            bytes_today: 0,
+                            prekeys_today: 0,
+                        });
+                        mb.members.len() - 1
+                    }
+                };
+                return Some((mb, Slot::Member(idx), hex));
+            }
             let token = decode_token_b64url(token_b64).ok()?;
             let hex = hex_encode(&token_hash(&token));
             let mb = self.load_mailbox(mid)?;
             let idx = mb.tokens.iter().position(|t| t.hash_hex == hex)?;
-            Some((mb, idx, hex))
+            Some((mb, Slot::Token(idx), hex))
         })();
         if found.is_none() {
             self.fail(sess.peer);
@@ -791,7 +925,7 @@ impl ServerState {
             return reply(Response::err(E_TOO_LARGE));
         }
         let now = now_unix();
-        let tok = &mut mb.tokens[idx];
+        let tok = slot_rec(&mut mb, idx);
         if now.saturating_sub(tok.day_start_unix) >= DAY_SECS {
             tok.day_start_unix = now;
             tok.files_today = 0;
@@ -944,7 +1078,7 @@ impl ServerState {
             return reply(Response::err(E_UNAUTHORIZED));
         };
         let now = now_unix();
-        let tok = &mut mb.tokens[idx];
+        let tok = slot_rec(&mut mb, idx);
         if now.saturating_sub(tok.day_start_unix) >= DAY_SECS {
             tok.day_start_unix = now;
             tok.files_today = 0;
@@ -971,7 +1105,7 @@ impl ServerState {
                 if age > self.settings.prekey_retention_secs {
                     continue;
                 }
-                mb.tokens[idx].prekeys_today += 1;
+                slot_rec(&mut mb, idx).prekeys_today += 1;
                 self.save_mailbox(mid, &mb)?;
                 return Ok((Response::ok(), bytes));
             }

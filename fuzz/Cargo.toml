@@ -39,3 +39,10 @@ path = "fuzz_targets/invite_file.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "org_formats"
+path = "fuzz_targets/org_formats.rs"
+test = false
+doc = false
+bench = false
