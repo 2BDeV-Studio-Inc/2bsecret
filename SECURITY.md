@@ -2,13 +2,34 @@ _English below!_
 
 # Biztonsági irányelvek
 
+## ⚠️ Közlemény: kiszivárgott kiadási kulcs (2026-12)
+
+**Röviden:** a 0.8.2 és a 0.8.3 önfrissítője által elfogadott kiadási (aláíró) kulcs titkos fele véletlenül bekerült a nyilvános GitHub-repó előzményeibe. **Frissíts 0.8.5-re vagy újabbra**, lehetőleg a GitHub Releases oldalról letöltött telepítővel.
+
+| | |
+| :--- | :--- |
+| **Mi szivárgott ki** | A régi kiadási kulcs (`release.key`, Ed25519 + ML-DSA-65) titkos fele. Felhasználói kulcs, jelszó, fájl vagy szerveradat **nem** érintett. |
+| **Hogyan** | A `cc7de8a` commit (2026-12-01) véletlenül tartalmazta; a `786c79f` commit (2026-12-03) törölte, de a git-előzményekben továbbra is elérhető. Úgy kezeljük, mint amit bárki megszerezhetett. |
+| **Érintett verziók** | **0.8.2 és 0.8.3**: ezek csak a régi kulcsot fogadják el. A 0.8.1 és régebbi verziókban nincs önfrissítés. |
+| **Nem érintett** | **0.8.4-től**: a program csak az új kulcsot ismeri (régi publikus kulcs ujjlenyomata Ed25519: `Qh/ApjBe…`, új: `M2TNPuzx…`, lásd `src/update_keys.rs`). |
+| **Kockázat** | Aki a régi kulccsal hamis jegyzéket ír alá, **és** azt a hivatalos frissítési címen (`cdn.2bdevon.top`, csak HTTPS) ki is tudja szolgálni (pl. a CDN, a DNS vagy a TLS-tanúsítvány kompromittálásával), az egy 0.8.2/0.8.3 klienssel hamis frissítést telepíttethet. A frissítés csak kérésre indul, és a telepítés előtt megerősítést kér. Tudomásunk szerint ilyen visszaélés nem történt. |
+| **Átmeneti időszak** | A 0.8.4 és 0.8.5 jegyzékét még a régi kulccsal is aláírjuk, hogy a telepített 0.8.2/0.8.3 példányok frissülni tudjanak. **2027-01-15** után a jegyzéket már csak az új kulcs írja alá, a régi kulcsot megsemmisítjük, és a 0.8.2/0.8.3 a beépített frissítővel nem frissíthető tovább. |
+
+**Mit tegyél:**
+
+1. Ha 0.8.2-t vagy 0.8.3-at használsz, frissíts **0.8.5-re vagy újabbra**. A legbiztosabb, ha a telepítőt kézzel töltöd le a [GitHub Releases](https://github.com/2BDeV-Studio-Inc/2bsecret/releases) oldalról, és ellenőrzöd a SHA-256 értékét.
+2. A beépített frissítő az átmeneti időszakban szintén biztonságos, ha a felajánlott verzió **0.8.4 vagy 0.8.5** (vagy egy itt később közzétett újabb verzió). Ha a 0.8.2/0.8.3 ennél **újabb, itt nem szereplő** verziót ajánl fel, **ne telepítsd**, és jelentsd a lenti módon.
+3. A frissítés után a **Settings → About this installation** részben a verziószám 0.8.4 vagy újabb legyen; innentől a régi kulccsal aláírt jegyzéket a program elutasítja.
+4. A felhasználói identitásodat, jelszavadat és a titkosított fájljaidat nem kell cserélned.
+
 ## Támogatott verziók
 
 Az alábbi verziók kapnak jelenleg biztonsági frissítéseket. Javítás mindig a legfrissebb kiadási ágra készül; régebbi ágra nem portoljuk vissza, ezért a javítás a frissítéssel érkezik.
 
 | Verzió                    | Támogatott |
 | ------------------------- | ---------- |
-| 0.8.x (legutóbb: 0.8.1)   | ✅         |
+| 0.8.4 és újabb (legutóbb: 0.8.5) | ✅  |
+| 0.8.0–0.8.3               | ❌ (frissíts, lásd a közleményt) |
 | 0.7.x                     | ❌         |
 | 0.6.x                     | ❌         |
 | 0.5.0                     | ❌         |
@@ -110,7 +131,7 @@ Primitíveket nem saját kézzel implementálunk: RustCrypto-crate-eket és a `r
 
 A program csak kérésre és egyszeri beleegyezés után keres frissítést. A jegyzéket és a fájlokat a kiadó titkos kiadási kulcsa írja alá (hibrid, Ed25519 + ML-DSA-65); a nyilvános kulcsok a programba vannak fordítva (`src/update_keys.rs`), és a program **nem fogad el** hibás, lejárt, nem újabb verziójú vagy a jegyzék gépétől eltérő helyről származó frissítést.
 
-- A **titkos kiadási kulcs kompromittálódása** a legsúlyosabb eset: aki megszerzi, hamis frissítést írhat alá. Ha ez bekövetkezik (vagy gyanú van rá), a kiadó azonnal közleményt tesz közzé itt és a GitHub *Releases* oldalon, a CDN-ről törli a jegyzéket, új kulcsot állít elő, és új kiadást ad ki a régi kulccsal aláírva (amíg az még megbízható), amely az új kulcsot tartalmazza; ha a régi kulcs már nem használható, a felhasználóknak kézzel kell új telepítőt letölteniük a GitHubról.
+- A **titkos kiadási kulcs kompromittálódása** a legsúlyosabb eset: aki megszerzi, hamis frissítést írhat alá. Ha ez bekövetkezik (vagy gyanú van rá), a kiadó azonnal közleményt tesz közzé itt és a GitHub *Releases* oldalon, a CDN-ről törli a jegyzéket, új kulcsot állít elő, és új kiadást ad ki a régi kulccsal aláírva (amíg az még megbízható), amely az új kulcsot tartalmazza; ha a régi kulcs már nem használható, a felhasználóknak kézzel kell új telepítőt letölteniük a GitHubról. Ez 2026 decemberében meg is történt: lásd a fenti közleményt.
 - Ha gyanús frissítést látsz, **ne telepítsd**, és jelentsd a fenti módon. A hivatalos telepítők és a forrás a GitHub Releases oldalon vannak; a jegyzékben szereplő SHA-256 értékekkel ellenőrizheted a letöltött fájlt.
 - Az önfrissítés a CDN-nek elárulja az IP-címet és a program verzióját (`User-Agent`), mást nem.
 
@@ -126,13 +147,34 @@ Köszönjük, hogy segítesz biztonságban tartani a projektet.
 
 # Security Guidelines
 
+## ⚠️ Notice: leaked release key (2026-12)
+
+**In short:** the secret half of the release (signing) key trusted by the self-updater of 0.8.2 and 0.8.3 was accidentally committed to the history of the public GitHub repository. **Update to 0.8.5 or newer**, preferably with an installer downloaded from GitHub Releases.
+
+| | |
+| :--- | :--- |
+| **What leaked** | The secret half of the old release key (`release.key`, Ed25519 + ML-DSA-65). User keys, passwords, files and server data are **not** affected. |
+| **How** | Commit `cc7de8a` (2026-12-01) included it by mistake; commit `786c79f` (2026-12-03) deleted it, but it remains reachable in the git history. We treat it as obtainable by anyone. |
+| **Affected versions** | **0.8.2 and 0.8.3**: they accept only the old key. 0.8.1 and older have no self-update. |
+| **Not affected** | **0.8.4 and later**: the app trusts only the new key (old Ed25519 public key starts `Qh/ApjBe…`, new one `M2TNPuzx…`, see `src/update_keys.rs`). |
+| **Risk** | Someone who signs a forged manifest with the old key **and** can serve it from the official update location (`cdn.2bdevon.top`, HTTPS only), e.g. by compromising the CDN, DNS or TLS certificate, could make a 0.8.2/0.8.3 client install a forged update. Updates run only on request and ask for confirmation before installing. We are not aware of any abuse. |
+| **Transition period** | The 0.8.4 and 0.8.5 manifests are still signed with the old key so installed 0.8.2/0.8.3 copies can update. After **2027-01-15** the manifest is signed with the new key only, the old key is destroyed, and 0.8.2/0.8.3 can no longer update through the built-in updater. |
+
+**What to do:**
+
+1. If you run 0.8.2 or 0.8.3, update to **0.8.5 or newer**. The safest way is to download the installer by hand from [GitHub Releases](https://github.com/2BDeV-Studio-Inc/2bsecret/releases) and check its SHA-256.
+2. During the transition the built-in updater is also fine if the offered version is **0.8.4 or 0.8.5** (or a newer version announced here). If 0.8.2/0.8.3 offers a **newer version not listed here**, **do not install it** and report it as described below.
+3. After updating, **Settings → About this installation** should show 0.8.4 or newer; from then on the app rejects manifests signed with the old key.
+4. You do not need to replace your identity, password or encrypted files.
+
 ## Supported Versions
 
 The following versions currently receive security updates. Fixes are made on the latest release line only and are not backported to older lines, so a fix arrives with an update.
 
 | Version                   | Supported  |
 | ------------------------- | ---------- |
-| 0.8.x (latest: 0.8.1)     | ✅         |
+| 0.8.4 and later (latest: 0.8.5) | ✅  |
+| 0.8.0–0.8.3               | ❌ (update, see the notice) |
 | 0.7.x                     | ❌         |
 | 0.6.x                     | ❌         |
 | 0.5.0                     | ❌         |
@@ -234,7 +276,7 @@ We do not implement primitives ourselves: we use RustCrypto crates and `rustls`.
 
 The app looks for updates only on request and after a one-time consent. The manifest and files are signed with the publisher's secret release key (hybrid, Ed25519 + ML-DSA-65); the public keys are compiled into the app (`src/update_keys.rs`), and the app **rejects** updates that are invalid, expired, not newer, or served from a host other than the manifest's.
 
-- **Compromise of the secret release key** is the most serious case: whoever obtains it can sign a forged update. If that happens (or is suspected), the publisher will immediately post a notice here and on the GitHub *Releases* page, remove the manifest from the CDN, generate a new key and publish a new release signed with the old key (while it can still be trusted) that contains the new key; if the old key can no longer be used, users must download a fresh installer from GitHub by hand.
+- **Compromise of the secret release key** is the most serious case: whoever obtains it can sign a forged update. If that happens (or is suspected), the publisher will immediately post a notice here and on the GitHub *Releases* page, remove the manifest from the CDN, generate a new key and publish a new release signed with the old key (while it can still be trusted) that contains the new key; if the old key can no longer be used, users must download a fresh installer from GitHub by hand. This happened in December 2026: see the notice above.
 - If you see a suspicious update, **do not install it** and report it as described above. The official installers and the source are on the GitHub Releases page; you can check a downloaded file against the SHA-256 values in the manifest.
 - Self-update reveals your IP address and the app version (`User-Agent`) to the CDN, nothing else.
 
