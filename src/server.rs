@@ -265,6 +265,8 @@ pub struct ServerState {
     active: AtomicUsize,
     /// Egyidejű kapcsolatok IP-nként.
     per_ip: Mutex<HashMap<IpAddr, usize>>,
+    /// Csak tesztekhez: a `Ping` képességek nélkül felel, mint egy régebbi szerver.
+    legacy_ping: AtomicBool,
 }
 
 struct Session {
@@ -275,6 +277,12 @@ struct Session {
 }
 
 impl ServerState {
+    /// Tesztekhez: régebbi (képességeket nem jelentő) szerver utánzása.
+    #[cfg(test)]
+    pub(crate) fn emulate_legacy_ping(&self, on: bool) {
+        self.legacy_ping.store(on, Ordering::Relaxed);
+    }
+
     fn mailbox_dir(&self, mid: &str) -> PathBuf {
         self.dir.join("mailboxes").join(mid)
     }
@@ -493,7 +501,15 @@ impl ServerState {
             return Err(anyhow!("unexpected body"));
         }
         match req {
-            Request::Ping {} => reply(Response::ok()),
+            Request::Ping {} => {
+                if self.legacy_ping.load(Ordering::Relaxed) {
+                    return reply(Response::ok());
+                }
+                reply(Response {
+                    caps: Some(SERVER_CAPS.iter().map(|c| c.to_string()).collect()),
+                    ..Response::ok()
+                })
+            }
             Request::Enroll { token_b64, mak_pub_b64 } => self.op_enroll(sess, &token_b64, &mak_pub_b64),
             Request::AuthBegin { mailbox_id } => self.op_auth_begin(sess, &mailbox_id),
             Request::AuthFinish { sig_b64 } => self.op_auth_finish(sess, &sig_b64),
@@ -1385,6 +1401,7 @@ pub fn start(data_dir: &Path, listen_override: Option<&str>) -> Result<RunningSe
         throttle: Mutex::new(HashMap::new()),
         active: AtomicUsize::new(0),
         per_ip: Mutex::new(HashMap::new()),
+        legacy_ping: AtomicBool::new(false),
     });
     let stop = Arc::new(AtomicBool::new(false));
     let (st, sp) = (state.clone(), stop.clone());
@@ -1507,6 +1524,7 @@ pub fn status(data_dir: &Path) -> Result<String> {
         throttle: Mutex::new(HashMap::new()),
         active: AtomicUsize::new(0),
         per_ip: Mutex::new(HashMap::new()),
+        legacy_ping: AtomicBool::new(false),
     };
     let mut mailboxes = 0usize;
     let mut files = 0usize;

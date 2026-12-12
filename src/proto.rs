@@ -123,6 +123,11 @@ pub struct Response {
     /// `DirSnapshot`: a kiadott pillanatkép változatszáma.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dir_version: Option<u64>,
+    /// `Ping`: a szerver képességei (additív mező; a régebbi szerver nem küldi, ilyenkor üres).
+    /// Csak a `Ping` válaszában van: a kiadott (0.8.5-ös) kliensek nem küldenek `Ping`-et, így a
+    /// `deny_unknown_fields` miatt sem törnek el.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caps: Option<Vec<String>>,
 }
 
 impl Response {
@@ -140,6 +145,11 @@ impl Response {
         }
     }
 }
+
+/// Képesség: cégkönyvtár (2. fázis: `OrgInfo`, `SubmitIdentity`, `DirSnapshot`, `DirGet`, tagsági feltöltés).
+pub const CAP_ORG: &str = "org-v1";
+/// Amit ez a szerver a `Ping` válaszában bejelent. Új műveletcsoport = új képesség (a meglévők nem változnak).
+pub const SERVER_CAPS: &[&str] = &[CAP_ORG];
 
 // Hibakódok (a válaszban és a kliens hibaüzeneteiben).
 pub const E_UNAUTHORIZED: &str = "unauthorized";
@@ -577,6 +587,19 @@ pub(crate) mod tests {
         assert!(read_body(&mut &[0u8; 8][..], 9, 8).is_err());
         // csonka test
         assert!(read_body(&mut &[0u8; 3][..], 8, 8).is_err());
+    }
+
+    #[test]
+    fn ping_caps_are_additive() {
+        // Régebbi szerver válasza: nincs `caps`, a kliens üres listának veszi.
+        let old: Response = serde_json::from_str(r#"{"ok":true}"#).unwrap();
+        assert!(old.caps.is_none());
+        // Új szerver: a képességek oda-vissza; más válaszokban a mező nem jelenik meg.
+        let new = Response { caps: Some(SERVER_CAPS.iter().map(|c| c.to_string()).collect()), ..Response::ok() };
+        let json = serde_json::to_string(&new).unwrap();
+        let back: Response = serde_json::from_str(&json).unwrap();
+        assert!(back.caps.unwrap().iter().any(|c| c == CAP_ORG));
+        assert!(!serde_json::to_string(&Response::ok()).unwrap().contains("caps"));
     }
 
     #[test]

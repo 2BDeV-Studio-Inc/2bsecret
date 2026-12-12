@@ -174,6 +174,12 @@ directory…* gombot, és új (`v2`) kóddal csatlakozzon. Aki ezt a kockázatot
   adminban sem bízik meg, egyeztesse a biztonsági számot is (*[verified]*).
 * A könyvtár neveket tartalmaz: csak aktív dolgozó töltheti le, kívülálló postaláda nem.
 
+## Régebbi szerver
+A szerver a `Ping` válaszában bejelenti a képességeit (`caps`, a cégkönyvtárhoz `org-v1`). A kliens a céges műveletek
+előtt ezt nézi meg. Régebbi, képességeket nem jelentő szervernél az 1. fázisú átállás csendben kimarad. A szinkron
+és az identitás beküldése érthető hibát ad („a szerver régebbi verziót futtat”), és a kliens ismeretlen műveletet
+nem küld.
+
 ## Gyökérkulcs-váltás (formátum kész, eszköz a 4. fázisban)
 A formátum és a kliens **már most** több gyökeret kezel. A kliens horgonya ujjlenyomat-lista. Egy, a rögzített
 gyökérrel aláírt könyvtár új gyökeret vehet fel a listájába (keresztaláírás). Az új gyökér tanúsítványai érvényesek,
@@ -189,5 +195,3 @@ eszköz újra csatlakozik.
 * Napló, céges helyreállítási kulcs, passkey, gyökérkulcs-váltás eszköze (4. fázis).
 * Delegált kiadókulcs („gyors mód”): szándékosan nincs. A roadmap is csak opcióként említi, mert a szerver feltörése
   ilyenkor hamis identitást adhatna ki.
-* A `Ping` válasza még nem jelzi a szerver képességeit (`caps`). Egy 2. fázis előtti szerverhez kapcsolódó új kliens
-  a cégkulcs-ellenőrzésnél hibaüzenetet írhat ki.

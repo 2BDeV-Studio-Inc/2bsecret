@@ -59,8 +59,9 @@ Phase 2 follows the roadmap's OrgCert design (owner decided 2026-12-12: KEEP it)
   phase-1 devices migrate via `adopt_server_org` = TOFU from the server (`pin_source = server`, permanent UI warning,
   admin must compare the fingerprint; documented in SECURITY.md threat model). Unknown sender refused in GUI company mode.
 - Member uploads use an empty token + owner auth (no `OrgUploadBegin`); guest tokens still work.
-- Known gaps: no `caps` in `Ping`; CLI `decrypt --allow-unknown` overrides company mode; `fetch_staff_certs` (DirGet)
-  not used by the UI; no delegated issuing key (intentional).
+- `Ping` returns `caps` (additive; `proto::SERVER_CAPS`, `CAP_ORG` = "org-v1"); clients check it before org ops.
+  New op groups in phase 3+ get a new cap. CLI `decrypt --allow-unknown` is refused in company mode.
+- Known gaps: `fetch_staff_certs` (DirGet) not used by the UI; no delegated issuing key (intentional).
 - Root rotation TOOLING (second root key file, dual-signing command) is phase 4; the format already supports it.
 
 Planned: phase 3 TOTP login, local PIN unlock, signed policies (incl. `max_directory_age`, unknown-sender policy),

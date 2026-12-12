@@ -32,8 +32,7 @@ Ajánlott munkamód: fázisonként egy tervezési kör (`/plan` vagy "írd le a 
 
 > **Állapot (2026-12-12): KÉSZ.** A pontok mellett jelölve, mi készült el és miben tér el a megvalósítás a tervtől.
 > A tényleges működés leírása: `docs/BUSINESS-MODE.md`. A forrás a kód: `src/org.rs`, `src/server_org.rs`, és a
-> `src/mailbox.rs` cégkönyvtár része. Ami szándékosan későbbre maradt: a gyorsmód (2.3/4: nincs), a `caps` a `Ping`
-> válaszában (0/2: nincs), és a gyökérváltás eszköze (4. fázis; a formátum kész).
+> `src/mailbox.rs` cégkönyvtár része. Ami szándékosan későbbre maradt: a gyorsmód (2.3/4: nincs), és a gyökérváltás eszköze (4. fázis; a formátum kész).
 
 ### Cél
 A dolgozók nyilvános kulcsait a **cég** hitelesíti, nem az egyes felhasználók egymásnak. Egy kolléga megkeresése névvel

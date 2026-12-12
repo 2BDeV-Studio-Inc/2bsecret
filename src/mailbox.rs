@@ -176,6 +176,26 @@ impl Conn {
         self.call(&Request::Ping {}).map(|_| ())
     }
 
+    /// A szerver képességei (`Ping`). A régebbi szerver nem küld ilyet: üres lista.
+    pub fn server_caps(&mut self) -> Result<Vec<String>> {
+        Ok(self.call(&Request::Ping {})?.caps.unwrap_or_default())
+    }
+
+    /// Van-e cégkönyvtár-támogatás a szerveren (régebbi szervernek nem küldünk ismeretlen műveletet).
+    fn has_org_cap(&mut self) -> Result<bool> {
+        Ok(self.server_caps()?.iter().any(|c| c == CAP_ORG))
+    }
+
+    fn require_org_cap(&mut self) -> Result<()> {
+        if self.has_org_cap()? {
+            return Ok(());
+        }
+        Err(anyhow!(
+            "This server does not support the company directory (it runs an older version). Ask the \
+             administrator to update twobsecret-server."
+        ))
+    }
+
     /// Tulajdonosi belépés.
     fn authenticate(&mut self, mailbox_id: &str, mak: &EdSigningKey) -> Result<()> {
         let r = self.call(&Request::AuthBegin {
@@ -1229,6 +1249,10 @@ pub fn adopt_server_org(device_dir: &Path) -> Result<Option<String>> {
         return Ok(None);
     }
     let mut inbox = Inbox::open(device_dir)?;
+    if !inbox.conn.has_org_cap()? {
+        // Régebbi szerver: nincs mit átvenni (nem hiba, a felület csendben marad).
+        return Ok(None);
+    }
     let (resp, len) = inbox.conn.call_raw(&Request::OrgInfo {}, &[])?;
     if !resp.ok && matches!(resp.error.as_deref(), Some(E_NOT_FOUND) | Some(E_UNAUTHORIZED)) {
         return Ok(None);
@@ -1264,6 +1288,7 @@ pub fn submit_org_identity(device_dir: &Path, password: &[u8]) -> Result<String>
     let claim = create_org_claim(device_dir, password, &profile.mailbox_id)?;
     let fp = claim.verify()?;
     let mut inbox = Inbox::open(device_dir)?;
+    inbox.conn.require_org_cap()?;
     inbox
         .conn
         .call_with_body(&Request::SubmitIdentity {}, &serde_json::to_vec(&claim)?)?;
@@ -1331,6 +1356,7 @@ pub fn sync_org_directory(device_dir: &Path) -> Result<OrgSyncReport> {
     let mut state = ensure_org_state(device_dir, &profile)?;
     let own_fp = own_identity_fingerprint(device_dir).ok();
     let mut inbox = Inbox::open(device_dir)?;
+    inbox.conn.require_org_cap()?;
     let since = state.snapshot_version;
     let (resp, len) = inbox.conn.call_raw(&Request::DirSnapshot { since }, &[])?;
     if !resp.ok && resp.error.as_deref() == Some(E_NOT_FOUND) {
@@ -1490,6 +1516,7 @@ pub fn fetch_staff_certs(device_dir: &Path, staff_id: &str) -> Result<Vec<crate:
         .collect();
     let revoked = cached.revoked_serials();
     let mut inbox = Inbox::open(device_dir)?;
+    inbox.conn.require_org_cap()?;
     let (resp, len) = inbox
         .conn
         .call_raw(&Request::DirGet { staff_id: staff_id.to_string() }, &[])?;
@@ -2841,6 +2868,19 @@ mod phase2_tests {
         assert_eq!(pa.org_fp.as_deref(), Some(org_fp.as_str()));
         // amíg senki nincs jóváhagyva, nincs kiadott könyvtár
         assert!(sync_org_directory(&anna).is_err());
+        // Régebbi (képességeket nem jelentő) szerver: az átállás csendben kimarad, a céges
+        // műveletek érthető hibát adnak, és ismeretlen műveletet nem küldünk.
+        let srv_state = env.srv.as_ref().unwrap().state().clone();
+        srv_state.emulate_legacy_ping(true);
+        assert!(Conn::open(&env.addr(), &env.pins()).unwrap().server_caps().unwrap().is_empty());
+        assert_eq!(adopt_server_org(&early).unwrap(), None, "old server: no adoption");
+        assert!(load_org_state(&early).unwrap().is_none());
+        let e = format!("{:#}", sync_org_directory(&anna).unwrap_err());
+        assert!(e.contains("older version"), "{e}");
+        let e = format!("{:#}", submit_org_identity(&anna, PW).unwrap_err());
+        assert!(e.contains("older version"), "{e}");
+        srv_state.emulate_legacy_ping(false);
+        assert!(Conn::open(&env.addr(), &env.pins()).unwrap().server_caps().unwrap().iter().any(|c| c == CAP_ORG));
         let (bela1, pb1) = join(&env, root.path(), "bela1", &code_b);
         let (bela2, pb2) = join(&env, root.path(), "bela2", &code_b2);
         for (dev, p) in [(&anna, &pa), (&bela1, &pb1), (&bela2, &pb2)] {
