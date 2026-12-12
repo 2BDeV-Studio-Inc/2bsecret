@@ -4,7 +4,7 @@ _English below!_
 
 A 2BSecret egy offline, címzetthez kötött (zero-trust) fájltitkosító: az egyik eszköz egy kiválasztott másik eszköznek titkosít egy fájlt, és csak az az eszköz tudja visszafejteni. Szerver nélkül, kézi fájlátadással is működik; ha kényelmesebb, a fájl egy **saját üzemeltetésű postaláda-szerveren** keresztül is eljuttatható, **előre-titkosággal** (a szerver csak átlátszatlan, titkosított bájtokat lát).
 
-> **Állapot:** 0.8.x (a legutóbbi kiadás: 0.8.4). A program belső átvilágításon és fuzzoláson átesett (lásd a [SECURITY.md](SECURITY.md) fájlt), de **külső, független biztonsági audit és formális protokollmodell még nincs.** Ne használd olyan helyzetben, ahol egy esetleges hiba életveszélyt vagy jogi következményt jelentene, amíg ez nem történt meg.
+> **Állapot:** 0.8.x (a legutóbbi kiadás: 0.8.5). A program belső átvilágításon és fuzzoláson átesett (lásd a [SECURITY.md](SECURITY.md) fájlt), de **külső, független biztonsági audit és formális protokollmodell még nincs.** Ne használd olyan helyzetben, ahol egy esetleges hiba életveszélyt vagy jogi következményt jelentene, amíg ez nem történt meg.
 
 **Letöltés:**
 
@@ -88,7 +88,7 @@ A program **csak kérésre** keres új verziót (`Settings` → `Updates` → `C
 * Védelmek: csak HTTPS (átirányítás nélkül, csak a jegyzék gépéről tölt le), **csak újabb verzió** fogadható el (visszaléptetés ellen), a jegyzék **lejár** (befagyasztás ellen), méret- és hash-ellenőrzés, futtatható-fájl fejléc-ellenőrzés.
 * Linuxon a futó fájl helyben cserélődik (a régi verzió megszűnik, a jogosultság megmarad). Ha a program mappája nem írható (pl. `.deb` telepítés a `/usr/bin` alatt), a program a letöltött és ellenőrzött csomagot a Letöltések mappába teszi, és kiírja a telepítő parancsot (`sudo apt install …`). Windowson a régi fájl `.old` néven marad a következő indulásig, akkor törlődik.
 * A szerver programot (`twobsecret-server`) az önfrissítés nem érinti.
-* **Kulcscsere (0.8.4):** a 0.8.2-ig használt kiadási kulcs titkos fele véletlenül nyilvánossá vált, ezért a 0.8.4 már csak egy **új kulcsot** ismer. A 0.8.4 jegyzékét még a régi kulccsal írták alá, hogy a telepített régi példányok elfogadják; ezután a régi kulcs megszűnt. Ha 0.8.2-t vagy régebbit használsz, **frissíts**, és lásd a [SECURITY.md](SECURITY.md) fájlt.
+* **Kulcscsere (0.8.4):** a 0.8.2-ben és 0.8.3-ban használt kiadási kulcs titkos fele véletlenül nyilvánossá vált, ezért a 0.8.4-től a program csak egy **új kulcsot** ismer. Az átmeneti időszakban (2027-01-15-ig) a jegyzéket még a régi kulccsal is aláírjuk, hogy a telepített régi példányok frissülni tudjanak; utána a régi kulcsot megsemmisítjük. Ha 0.8.2-t vagy 0.8.3-at használsz, **frissíts**, és lásd a [SECURITY.md](SECURITY.md) fájlt.
 * **Kiadás (a kiadónak):** `twobsecret-release keygen|sign|verify|pubkeys`; a titkos `release.key` fájlt tartsd **offline**, a repón kívül. A teljes menetet az [UPDATES.md](UPDATES.md) írja le.
 
 ## 🖧 Postaláda-szerver (opcionális)
@@ -382,7 +382,7 @@ cargo test --release --locked
 * **Egyetlen zár a szerver metaadatain:** kis terhelésre szánt, nem skálázódó; nagy üzemeltetéshez adatbázis kellene. Az adminisztrációs parancsok (`enroll`, `delete-mailbox`) fájlzár nélkül írják az adatkönyvtárat a futó szerverrel egy időben (ritka versenyhelyzet, alacsony kockázat).
 
 **Önfrissítés**
-* **A titkos kiadási kulcs a gyenge pont:** aki megszerzi, hamis frissítést írhat alá. **A 0.8.2-ig használt kulcs titkos fele nyilvános volt a repóban, ezért kicseréltük (0.8.4);** a 0.8.2 és régebbi példányok a régi kulcsban továbbra is megbíznak, amíg 0.8.4-re nem frissítenek. A támadónak ehhez a CDN-re is írnia kellene tudnia. Az új kulcsot a repón kívül, offline tartjuk; elvesztése esetén nem adható ki frissítés.
+* **A titkos kiadási kulcs a gyenge pont:** aki megszerzi, hamis frissítést írhat alá. **A 0.8.2-ben és 0.8.3-ban használt kulcs titkos fele nyilvános volt a repóban, ezért kicseréltük (0.8.4);** a 0.8.2 és 0.8.3 példányok a régi kulcsban továbbra is megbíznak, amíg 0.8.4-re vagy újabbra nem frissítenek. A támadónak ehhez a CDN-re is írnia kellene tudnia. Az új kulcsot a repón kívül, offline tartjuk; elvesztése esetén nem adható ki frissítés.
 * A frissítő **Windowson** kevésbé kipróbált: az automatikus tesztek Linuxon futnak, a Windows-ág (`.old` átnevezés) kézi próbát igényel.
 * A frissítés nem kérdez rá a kulcsok cseréjére: kulcscsere új kiadással történik, amelyet a régi kulccsal írtak alá (a 0.8.4 így jött létre).
 * Az önfrissítés a CDN-nek elárulja az IP-címet és a program verzióját (`User-Agent`), mást nem.
@@ -395,7 +395,7 @@ cargo test --release --locked
 * Az `ml-kem` és `ml-dsa` crate-ek állapotának folyamatos követése, `cargo audit` a kiadások előtt.
 
 ## 🛡️ Biztonsági bejelentés és licenc
-Biztonsági hibát **ne nyilvános issue-ban** jelents: lásd a [SECURITY.md](SECURITY.md) fájlt (e-mail: info@2bdevon.top, vagy GitHub privát advisory). Támogatott verzió: 0.8.x (legutóbb 0.8.4). **A 0.8.2 és régebbi kiadások frissítési aláíró kulcsa kiszivárgott, lásd a [SECURITY.md](SECURITY.md) fájlt; frissíts 0.8.4-re.**
+Biztonsági hibát **ne nyilvános issue-ban** jelents: lásd a [SECURITY.md](SECURITY.md) fájlt (e-mail: info@2bdevon.top, vagy GitHub privát advisory). Támogatott verzió: 0.8.4 és újabb (legutóbb 0.8.5). **A 0.8.2 és 0.8.3 kiadások frissítési aláíró kulcsa kiszivárgott, lásd a [SECURITY.md](SECURITY.md) fájlt; frissíts 0.8.5-re.**
 
 Licenc: MIT (lásd a [LICENSE](LICENSE) fájlt), © 2026 2BDeV Studio Inc.
 
@@ -407,7 +407,7 @@ Licenc: MIT (lásd a [LICENSE](LICENSE) fájlt), © 2026 2BDeV Studio Inc.
 
 2BSecret is an offline, recipient-locked (zero-trust) file encryptor: one device encrypts a file for a chosen other device, and only that device can decrypt it. It works without any server, by handing files over manually; if that is more convenient, the file can also travel through a **self-hosted mailbox server**, with **forward secrecy** (the server only ever sees opaque, encrypted bytes).
 
-> **Status:** 0.8.x (latest release: 0.8.4). The program has been through an internal review and fuzzing (see [SECURITY.md](SECURITY.md)), but there is **no external, independent security audit and no formal protocol model yet.** Do not rely on it where a failure could endanger lives or carry legal consequences until that has happened.
+> **Status:** 0.8.x (latest release: 0.8.5). The program has been through an internal review and fuzzing (see [SECURITY.md](SECURITY.md)), but there is **no external, independent security audit and no formal protocol model yet.** Do not rely on it where a failure could endanger lives or carry legal consequences until that has happened.
 
 **Download:**
 
@@ -491,7 +491,7 @@ The app looks for a new version **only on request** (`Settings` → `Updates` �
 * Protections: HTTPS only (no redirects, downloads only from the manifest's host), **only newer versions** are accepted (anti-rollback), the manifest **expires** (anti-freeze), size and hash checks, executable-header check.
 * On Linux the running file is replaced in place (the old version disappears, permissions are kept). If the app's folder is not writable (e.g. a `.deb` install under `/usr/bin`), the app saves the verified package to the Downloads folder and prints the install command (`sudo apt install …`). On Windows the old file stays as `.old` until the next start, then it is removed.
 * The server program (`twobsecret-server`) is not touched by self-update.
-* **Key rotation (0.8.4):** the secret half of the release key used up to 0.8.2 accidentally became public, so 0.8.4 knows only a **new key**. The 0.8.4 manifest was still signed with the old key so that installed old copies accept it; after that the old key was retired. If you run 0.8.2 or older, **please update**, and see [SECURITY.md](SECURITY.md).
+* **Key rotation (0.8.4):** the secret half of the release key used by 0.8.2 and 0.8.3 accidentally became public, so from 0.8.4 the app knows only a **new key**. During the transition (until 2027-01-15) the manifest is still signed with the old key as well so that installed old copies can update; after that the old key is destroyed. If you run 0.8.2 or 0.8.3, **please update**, and see [SECURITY.md](SECURITY.md).
 * **Releasing (for the publisher):** `twobsecret-release keygen|sign|verify`; keep the secret `release.key` **offline**. The full procedure is in [UPDATES.md](UPDATES.md). Keep the secret `release.key` **offline**, outside the repository.
 
 ## 🖧 Mailbox server (optional)
@@ -783,7 +783,7 @@ cargo test --release --locked
 * **A single lock on the server's metadata:** meant for light load, not scalable; heavy operation would need a database. The admin commands (`enroll`, `delete-mailbox`) write the data directory without a file lock while the server is running (rare race, low risk).
 
 **Self-update**
-* **The secret release key is the weak point:** whoever obtains it can sign a malicious update. **The secret half of the key used up to 0.8.2 was public in the repository, so it was replaced (0.8.4);** 0.8.2 and older copies keep trusting the old key until they update to 0.8.4, and an attacker would also need write access to the CDN. The new key is kept offline, outside the repository; if it is lost no update can be published.
+* **The secret release key is the weak point:** whoever obtains it can sign a malicious update. **The secret half of the key used by 0.8.2 and 0.8.3 was public in the repository, so it was replaced (0.8.4);** 0.8.2 and 0.8.3 copies keep trusting the old key until they update to 0.8.4 or newer, and an attacker would also need write access to the CDN. The new key is kept offline, outside the repository; if it is lost no update can be published.
 * The updater is **less exercised on Windows**: the automated tests run on Linux, the Windows branch (`.old` rename) needs a manual check.
 * Key rotation happens through a new release signed with the old key; the app has no other key-change mechanism.
 * Self-update reveals your IP address and the app version (`User-Agent`) to the CDN, nothing else.
@@ -796,6 +796,6 @@ cargo test --release --locked
 * Keep tracking the state of the `ml-kem` and `ml-dsa` crates; run `cargo audit` before releases.
 
 ## 🛡️ Security reports and license
-Please **do not report security bugs in a public issue**: see [SECURITY.md](SECURITY.md) (email: info@2bdevon.top, or a GitHub private advisory). Supported version: 0.8.x (latest 0.8.4). **The update-signing key of 0.8.2 and older releases leaked, see [SECURITY.md](SECURITY.md); please update to 0.8.4.**
+Please **do not report security bugs in a public issue**: see [SECURITY.md](SECURITY.md) (email: info@2bdevon.top, or a GitHub private advisory). Supported versions: 0.8.4 and later (latest 0.8.5). **The update-signing key of the 0.8.2 and 0.8.3 releases leaked, see [SECURITY.md](SECURITY.md); please update to 0.8.5.**
 
 License: MIT (see the [LICENSE](LICENSE) file), © 2026 2BDeV Studio Inc.
