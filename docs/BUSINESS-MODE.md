@@ -1,4 +1,4 @@
-# Vállalati szerver: dolgozók kezelése (1. fázis)
+# Vállalati szerver: dolgozók kezelése (1. fázis) és cégkönyvtár (2. fázis)
 
 ## Mire jó
 A szerver üzemeltetője **névvel** vesz fel dolgozókat, és mindegyikhez kap egy **egyszer használatos
@@ -35,9 +35,159 @@ A dolgozó megadható teljes névvel, az azonosító elejével vagy egy egyérte
 ## Biztonsági megjegyzések
 * A kód csak hash-ként van a lemezen; elveszett kódot nem lehet visszanézni, csak újat kiadni.
 * **Az admin felületnek nincs saját belépése:** aki a szerver adatkönyvtárába írhat, az rendszergazda. A
-  könyvtár legyen csak a szerver üzemeltetőjéé (`chmod 700`). Távoli admin hitelesítéssel a 2. fázisban jön.
+  könyvtár legyen csak a szerver üzemeltetőjéé (`chmod 700`). Hitelesített távoli admin a 3. fázisban jön.
 * A nyilvántartást (`staff.json`) és a kódokat (`enroll.json`) egy `admin.lock` zárfájl védi a párhuzamos
   írás ellen (szerver, parancssor, felület); a megragadt zár 20 mp után magától megszűnik.
 * A letiltás egy `disabled` jelzőfájl a postaláda mappájában; nem módosítja a `mailbox.json`-t.
-* A 2. fázisig (cégkönyvtár, céges aláírású azonosítók, TOTP) a partnerek közti kulcsmegerősítés ugyanaz, mint
-  a személyes módban (meghívó + biztonsági szám). Az 1. fázis a **beléptetést és a hozzáférés-kezelést** oldja meg.
+* Az 1. fázis a **beléptetést és a hozzáférés-kezelést** oldja meg; a kollégák kulcsainak hitelesítését a 2. fázis
+  (lent). Cégkulcs nélkül a partnerek közti kulcsmegerősítés ugyanaz, mint a személyes módban (meghívó + biztonsági szám).
+
+---
+
+# 2. fázis: cégkulcs, eszköztanúsítványok és aláírt cégkönyvtár
+
+Kód: `src/org.rs` (közös formátumok és ellenőrzés), `src/server_org.rs` (szerver és admin műveletek),
+`src/mailbox.rs` (kliens: rögzítés, szinkron, átállás), `src/staff_ui.rs` (admin felület), `src/server_ui.rs`
+(kliens felület). Tesztek: `src/org.rs` egységtesztjei, valamint két végponttól-végpontig teszt a `src/mailbox.rs`-ben
+(`org_claims_approval_certs_revocations_and_member_uploads`,
+`org_directory_sync_multi_device_revocation_and_migration_with_real_keystore`). Fuzz cél: `fuzz/fuzz_targets/org_formats.rs`.
+
+## Mire jó
+Az admin minden dolgozói eszközt **egyszer jóváhagy**. Ekkor a cégkulcs aláír egy **eszköztanúsítványt**
+(`OrgCert`), és az bekerül az aláírt **cégkönyvtárba**. A program ezután a kollégákat magától listázza, és
+**név szerint** lehet nekik küldeni, meghívófájl nélkül. A névjegylistában ezek **[company]** jelölést kapnak:
+a cég igazolta, hogy a kulcs azé a dolgozóé. A saját biztonsági szám-egyeztetés (*[verified]*) ettől független,
+továbbra is elvégezhető.
+
+## Beállítás (egyszer)
+```bash
+twobsecret-server --dir /srv/2bsecret org init      # cégkulcs, új admin jelszóval
+```
+vagy az admin felületen: *Organisation directory* → *Create organisation key*. Meglévő cégkulcsot a program soha nem
+ír felül. A jelszót nem tárolja; **elvesztése esetén új eszköz nem hagyható jóvá, és a könyvtár nem írható újra alá**
+(új cégkulcs kell, és minden dolgozónak új kód).
+
+A cégkulcsot a dolgozói kódok kiadása **előtt** hozd létre. Cégkulcs után a dolgozói kód `v2` formátumú, és hordozza
+a cégkulcs ujjlenyomatát. A dolgozó programja ezt rögzíti, és csak az ezzel aláírt könyvtárat fogadja el. A cégkulcs
+előtt csatlakozott eszközök átállását lásd lent, az „1. fázisú eszközök átállása” részben.
+
+## Egy dolgozó jóváhagyása
+1. A dolgozó a kóddal csatlakozik. Ha a mesterjelszó meg van adva, a program az identitását **magától beküldi**
+   (különben: *Send my identity for approval*). Az igénylést a dolgozó identitáskulcsa írja alá, és a postaládához
+   van kötve (`IdentityClaim`). A szerver csak aktív dolgozótól fogadja el.
+2. Az admin felületen az eszköz *waiting for approval* állapotú. *Approve…* → a dolgozó **felolvassa** a programjában
+   látható ujjlenyomatot (személyesen vagy telefonon). Csak teljes egyezésnél nyomd meg: *It matches: approve*.
+   Ha a megjelenítés óta más identitás érkezett, a jóváhagyás elmarad.
+3. A jóváhagyás után a program azonnal kiadja a tanúsítványt, és újra aláírja a könyvtárat. A kollégák programja
+   15 percenként magától frissít, vagy kézzel: *Update company directory*.
+
+Parancssorból:
+```bash
+twobsecret-server --dir D org devices                                  # eszközök és ujjlenyomatok
+twobsecret-server --dir D org approve "Kiss Anna" --fingerprint "1a2b 3c4d …"   # a dolgozó felolvasta
+twobsecret-server --dir D org certs                                    # tanúsítványok és visszavonási lista
+twobsecret-server --dir D org revoke 1a2b3c4d                          # egy eszköz visszavonása
+twobsecret-server --dir D org status
+twobsecret-server --dir D org publish                                  # újraaláírás
+```
+A jelszót a parancsok `--password-file FÁJL`-ból (első sor), a `TWOBSECRET_ORG_PASSWORD_FILE` változóból vagy
+bekérve olvassák, **soha nem parancssori argumentumból**. Az admin felület a jelszót 5 perc tétlenség után törli
+a memóriából.
+
+## Mi van a könyvtárban
+* **Eszköztanúsítvány (`OrgCert v1`):** szervezet (`org_id`), dolgozó, megjelenített név, eszköz (a postaláda
+  azonosítója), sorszám, `not_before`/`not_after`, szerepkör (`member` vagy `admin`), valamint az eszköz teljes
+  nyilvános kulcscsomagja és ujjlenyomata. **12 hónapig érvényes.** Az újraaláírás az utolsó 30 napban újat ad ki.
+  Most minden tanúsítvány `member`; az `admin` szerepkört a 3. fázis házirendjei használják majd.
+* **Visszavonási lista:** sorszám, eszköz, ujjlenyomat, ok (`disabled`, `removed`, `revoked`, `key-changed`,
+  `superseded`) és időpont. Egy bejegyzés a visszavont tanúsítvány lejártáig marad a listában.
+* **Gyökérkulcs-lista:** a könyvtár felsorolja az érvényes cégkulcsokat (legalább 1, legfeljebb 4, `MAX_ROOTS`).
+  Mindegyik tanúsítvány megnevezi az aláíró gyökerét (`root_fp`).
+* **A könyvtár egészét** a cégkulcs hibrid aláírása (Ed25519 **és** ML-DSA-65) védi, tartományelválasztással
+  (`2BSecret-OrgSnapshot-v1`, illetve tanúsítványoknál `2BSecret-OrgCert-v1`). A változatszám szigorúan nő.
+
+## Karbantartás
+* **Letiltás, engedélyezés, törlés után** írd újra alá a könyvtárat (*Re-sign directory* / `org publish`). Amíg nincs
+  újra aláírva, az admin felület „aláírásra vár” listában mutatja a változásokat. A letiltott dolgozó küldési és
+  fogadási joga a jelszó nélkül is **azonnal** megszűnik a szerveren. Az újraaláírás a tanúsítványát a visszavonási
+  listára teszi, és frissíti a kollégák névjegylistáját.
+* **Elveszett vagy lecserélt eszköz:** *Revoke device…* / `org revoke`. A dolgozó többi eszköze érintetlen marad.
+* **Legalább hetente** írd újra alá a könyvtárat, akkor is, ha nem változott semmi (lásd: elavulás).
+* Ha egy dolgozó újratelepíti a programot (új identitás), az eszköze **KEY CHANGED** állapotú, és a jóváhagyásig
+  kimarad a könyvtárból. Csak akkor hagyd jóvá, ha ő megerősíti az újratelepítést.
+
+## Elavulás: figyelmeztetés, nem elutasítás
+A könyvtár legnagyobb kora (`max_age_secs`) alapból **7 nap**. Ennél régebbi könyvtár esetén a program:
+* **figyelmeztet** (a Server fülön és a kolléga-választónál), és
+* **kolléga címzettnek csak kifejezett megerősítéssel küld** (*Send anyway*), mert egy nemrég eltávolított vagy
+  visszavont kolléga még szerepelhet benne.
+
+Az elavult könyvtárat a program **nem utasítja el**: a névjegyek megmaradnak, a fogadás működik. Elutasítás csak
+akkor van, ha a könyvtár sérült, hamis, idegen kulccsal aláírt, a jövőre van keltezve (1 nap tűrés felett), vagy
+nem újabb a már elfogadottnál. A lejárt tanúsítványú eszköz egyszerűen kimarad a listából.
+
+## Vállalati mód a kliensben
+* **Névkeresés:** a Server fülön a *Find a colleague* mezőben. Egy személy kiválasztása az összes érvényes eszközét
+  kijelöli, és a küldő saját többi eszközét is, hogy a fájl ott is olvasható legyen.
+* **Ismeretlen feladó:** ha az eszközön van céges állapot (`org.json`), az ismeretlen feladótól jött fájlt a program
+  **nem nyitja meg** (*Refused: unknown sender*). Megnyitja viszont a cégkönyvtárban szereplő kollégák és a
+  kézzel felvett névjegyek fájljait. A parancssori `decrypt` alapból szintén csak ismert feladótól nyit meg fájlt,
+  de a `--allow-unknown` kapcsoló vállalati módban is felülírja ezt. A 3. fázis házirendje fogja tiltani.
+* **Küldés kollégának:** meghívótoken helyett a saját postaláda-belépéssel (üres token + tulajdonosi hitelesítés).
+  A szerver ellenőrzi, hogy a feladó és a címzett is aktív dolgozó. A napi korlátok kollégánként külön számolódnak.
+  A külső vendégek a meglévő tokenes feltöltéssel továbbra is küldhetnek.
+* **Helyi állapot:** a rögzített gyökér(ek), az elfogadott változatszám és a saját tanúsítvány az `org.json`-ban van.
+  Ezt a fájlt az OS-kulcstárhoz kötött pecsét védi (`ORG_SEAL_DOMAIN`), ahogy a névjegylistát is. Kézzel módosított
+  vagy pecsét nélküli `org.json` hiba (fail closed). Ilyenkor a *Forget company directory…* gombbal lehet újrakezdeni.
+
+## 1. fázisú eszközök átállása (TOFU)
+Az ujjlenyomat nélküli (`v1`) kóddal csatlakozott eszköz a frissítés után **egyszer** megkérdezi a szervert, van-e
+cégkulcs (`adopt_server_org`). Ha van, a program **a szervertől kapott cégkulcsot rögzíti első használatkor** (TOFU,
+`pin_source = server`), majd magától beküldi az identitást jóváhagyásra.
+
+**Ez gyengébb, mint a kódból rögzített kulcs.** A kódba ágyazott ujjlenyomat a kód bizalmas csatornáján érkezik.
+Itt viszont egy már az átálláskor feltört szerver a saját kulcsát adhatja át, és onnantól hamis könyvtárat írhatna
+alá. Ezért a program az ilyen eszközön tartósan kiírja: *„This organisation key came from the server, not from a
+company enrolment code. Compare it with your administrator…”*.
+
+**Az admin teendője:** minden átállt eszköz tulajdonosával egyeztesse a cégkulcs ujjlenyomatát (`org status`, illetve
+az admin felület mutatja), személyesen vagy telefonon. Eltérés esetén a dolgozó nyomja meg a *Forget company
+directory…* gombot, és új (`v2`) kóddal csatlakozzon. Aki ezt a kockázatot nem vállalja, adjon minden régi eszköznek
+új kódot.
+
+## Biztonsági tulajdonságok
+* **A cégkulcs** hibrid (Ed25519 + ML-DSA-65), az `org.key.json` fájlban, Argon2id + AES-256-GCM-SIV-vel titkosítva az
+  admin jelszóval. A futó szerver nem oldja fel: egy feltört szerver a jelszó nélkül **nem tud hamis kollégát
+  igazolni**. (Aki a jelszót is megszerzi, például billentyűfigyelővel az admin gépén, az igen.)
+* **A cégkulcs rögzítése:** a kliens a `v2` csatlakozási kódból kapott ujjlenyomatot jegyzi meg, és idegen kulccsal
+  aláírt könyvtárat elutasít. A kód ezért ugyanolyan bizalmas csatornán menjen, mint eddig. Kivétel az 1. fázisú
+  eszközök TOFU-átállása (lásd fent).
+* **Igénylés:** a dolgozó identitáskulcsa aláírja, hogy a postaláda hozzá tartozik, és a postaláda-kulccsal (MAK)
+  belépve küldi be. Az admin a jóváhagyáskor a pontos ujjlenyomatot erősíti meg.
+* **Könyvtár:** minden tanúsítvány és a teljes könyvtár is aláírt. Mindkét aláírás kell; egy félig érvényes
+  aláírás hiba. A változatszám monoton: a kliens a régebbit vagy ugyanazt nem fogadja el (visszajátszás ellen).
+  Ismétlődő eszköz, ujjlenyomat vagy sorszám, illetve érvényesként listázott visszavont tanúsítvány esetén a kliens
+  a teljes könyvtárat elutasítja. Hiba esetén a kliens semmit nem változtat. **A szerver visszatarthatja a könyvtárat,
+  de nem hamisíthatja.** A visszatartás ellen az elavulás-figyelmeztetés véd.
+* **Tagsági küldés:** a letiltott dolgozó jogai a szerveren azonnal megszűnnek, az újraaláírás előtt is.
+* **Zero-trust határ:** a [company] jelölés azt jelenti, hogy **a cég adminja** igazolta a kulcsot. Aki a céges
+  adminban sem bízik meg, egyeztesse a biztonsági számot is (*[verified]*).
+* A könyvtár neveket tartalmaz: csak aktív dolgozó töltheti le, kívülálló postaláda nem.
+
+## Gyökérkulcs-váltás (formátum kész, eszköz a 4. fázisban)
+A formátum és a kliens **már most** több gyökeret kezel. A kliens horgonya ujjlenyomat-lista. Egy, a rögzített
+gyökérrel aláírt könyvtár új gyökeret vehet fel a listájába (keresztaláírás). Az új gyökér tanúsítványai érvényesek,
+és a kliens horgonya a következő szinkronnál a könyvtár gyökérlistájára frissül. Ezt a `src/org.rs` egy egységtesztje
+ellenőrzi.
+
+**Ami hiányzik (4. fázis):** a szerveroldali eszköz. Ez egy második gyökérkulcs-fájl, egy parancs, amely a könyvtárat
+a régi és az új kulccsal is aláírja, és egy átmeneti időszak kezelése. Addig a gyakorlatban: új cégkulcs = minden
+eszköz újra csatlakozik.
+
+## Nem része a 2. fázisnak
+* TOTP-belépés, házirendek (pl. állítható `max_directory_age`), csoportok, távoli admin (3. fázis).
+* Napló, céges helyreállítási kulcs, passkey, gyökérkulcs-váltás eszköze (4. fázis).
+* Delegált kiadókulcs („gyors mód”): szándékosan nincs. A roadmap is csak opcióként említi, mert a szerver feltörése
+  ilyenkor hamis identitást adhatna ki.
+* A `Ping` válasza még nem jelzi a szerver képességeit (`caps`). Egy 2. fázis előtti szerverhez kapcsolódó új kliens
+  a cégkulcs-ellenőrzésnél hibaüzenetet írhat ki.
