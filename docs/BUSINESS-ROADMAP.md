@@ -138,6 +138,7 @@ A TOTP a **szerver felé** azonosít, a privát kulcsot nem védi. Ezért a hely
 A házirend (`unlock_min`) határozza meg a megengedett legalacsonyabb szintet. A beállítást a `SECURITY.md` nevezze meg és indokolja.
 
 ### 3.2 Második tényező: TOTP (RFC 6238)
+**[KÉSZ: 3a, 2026-12-12]** Lásd `docs/PHASE3-PLAN.md` 3a és `docs/BUSINESS-MODE.md`. A titok a szerver TLS-kulcsából levezetett kulccsal titkosított; a munkamenet 12 óra, csak memóriában. A `totp_every_hours` házirend a 3c-vel jön.
 - A szerver dolgozónként titkot állít elő a beléptetéskor; a kliens megjeleníti (base32 szöveg és `otpauth://` hivatkozás; QR nincs a tervben),
   a dolgozó beírja az első kódot a megerősítéshez.
 - SHA-1 (hitelesítő alkalmazások kompatibilitása miatt) vagy SHA-256 (ha az alkalmazás támogatja), 30 mp, 6 számjegy, ±1 lépés tűrés,

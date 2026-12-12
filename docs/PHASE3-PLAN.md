@@ -37,6 +37,8 @@ A teljes 3. fázis a **0.9.0** verzióba kerül. A részek nem emelnek verziót;
 
 ## 3a. TOTP a szerver felé
 
+> **Állapot: KÉSZ (2026-12-12).** Eltérések a tervtől: a kötelezőség jelzőfájl (`totp/required`), nem `config.json`-mező, így a futó szerver újraindítás nélkül látja; a szerver munkamenet-jegyei csak memóriában vannak (`sessions.json` nincs). Leírás: `docs/BUSINESS-MODE.md`, 3a.
+
 **Cél:** egy ellopott eszköz (MAK-kulcs) önmagában ne elég a szerverhez. A TOTP a **szerver felé** azonosít, a
 helyi privát kulcsot nem védi (azt a 3b védi).
 

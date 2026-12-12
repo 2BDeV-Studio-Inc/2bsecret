@@ -199,3 +199,57 @@ eszköz újra csatlakozik.
   adatot. Nagy cégnél (3e, csoportok) lehet hasznos, ha a teljes könyvtár letöltése túl drága.
 * Delegált kiadókulcs („gyors mód”): szándékosan nincs. A roadmap is csak opcióként említi, mert a szerver feltörése
   ilyenkor hamis identitást adhatna ki.
+
+---
+
+# 3. fázis, 3a: kétlépcsős belépés (TOTP) a szerver felé
+
+Kód: `src/totp.rs` (algoritmus, rekordformátum), `src/server_twofa.rs` (szerver), `src/mailbox.rs` (kliens),
+`src/server_ui.rs` és `src/staff_ui.rs` (felületek). Tesztek: RFC 6238 tesztvektorok a `src/totp.rs`-ben, két
+végponttól-végpontig teszt a `src/mailbox.rs`-ben. Fuzz cél: `fuzz/fuzz_targets/totp_formats.rs`.
+
+## Mire jó, és mire nem
+Egy ellopott eszköz (a postaláda-kulcs) önmagában ne legyen elég a szerverhez: a dolgozónak egy hitelesítő-alkalmazás
+kódja is kell. **A TOTP a szerver felé azonosít, a helyi privát kulcsot nem védi**; azt a 3b (PIN) fogja.
+
+## Bekapcsolás
+* Admin felület: *Require two-factor login* jelölőnégyzet; parancssor: `staff totp require on|off`.
+* A kapcsoló egy jelzőfájl (`totp/required`), a futó szerver újraindítás nélkül látja.
+* Kötelező TOTP mellett a **dolgozói** postaládák tulajdonosi műveletei (lista, letöltés, törlés, tokenek, előkulcsok,
+  céges műveletek) és a **tagsági feltöltések** csak érvényes TOTP-munkamenettel mennek; addig a szerver
+  `totp_required` hibát ad. A személyes módú (nem dolgozói) postaládákat és a vendégek tokenes feltöltését nem érinti.
+
+## A dolgozó oldalán
+1. A Server fülön megjelenik a *Two-factor login* blokk: *Set up two-factor login*. A program megmutatja a kulcsot
+   (base32) és egy `otpauth://` hivatkozást; QR-kód nincs. A kulcsot a hitelesítő-alkalmazásba kell beírni.
+2. Az első kód beírása megerősíti a beállítást, és el is indítja a munkamenetet.
+3. A munkamenet **12 óráig** tart (abszolút, nem hosszabbodik), és **csak a memóriában** van: a program bezárása után
+   új kód kell. Ha a szerver kódot kér, a program bekéri, a háttérellenőrzés addig szünetel.
+
+## Paraméterek és védelem
+* SHA-1, 30 mp, 6 számjegy, ±1 lépés tűrés. A kódokat **állandó idejű összehasonlítás** veti össze, és a tűrésablak
+  mindhárom lépését mindig kiszámoljuk.
+* **Visszajátszás ellen:** dolgozónként csak a legutóbb elfogadottnál nagyobb időlépés fogadható el, így egy kód
+  másik eszközről sem használható kétszer.
+* **Zárolás:** dolgozónként 5 hibás kód után 15 perc. Zárolt állapotban a szerver a kódot **meg sem nézi**, és jó
+  vagy rossz kódra ugyanazt feleli (`rate_limited`), így a zárolás alatt beküldött kódokból nem derül ki semmi.
+  Ehhez jön a meglévő IP-nkénti lassítás és tiltás. TOTP-t csak sikeres postaláda-belépés után lehet próbálni.
+* **A titok tárolása:** `totp/<dolgozó>.json`, AES-256-GCM-SIV-vel titkosítva, a **szerver TLS-kulcsából HKDF-fel
+  levezetett** kulccsal; a dolgozó azonosítója és a „generáció” az AAD része. A fájl a kulcs azonosítóját (`kid`) is
+  tárolja: ha a szerverkulcs megváltozik (például új tanúsítvány új kulccsal), a program érthető hibát ad
+  (`totp_reset_needed`), és a dolgozónak *Reset 2FA* kell. **Ezért a TLS-kulcs cseréje előtt számolj azzal, hogy
+  minden dolgozónak újra be kell állítania a TOTP-t.**
+* **A szerver munkamenet-jegyei** csak a szerver memóriájában vannak (hash, postaláda, generáció, lejárat): a
+  szerver újraindítása után mindenkinek új kód kell. (A terv `sessions.json`-t írt; a memória szigorúbb.)
+
+## Reset 2FA (elveszett telefon)
+Admin felület: *Reset 2FA…*; parancssor: `staff totp reset NÉV`. A titok törlődik, és a futó szerveren lévő
+munkamenetek is azonnal érvénytelenek. A dolgozó a következő belépéskor újra beállítja. **Csak a személyazonosság
+ellenőrzése után** (személyesen vagy telefonon): a reset után az állítja be, aki először belép a dolgozó eszközével.
+A dolgozó törlése a TOTP-titkát is törli.
+
+## Régebbi szerver és kliens
+A képesség neve `totp-v1` (a `Ping` válaszában). Régebbi szervernél a kliens nem mutat TOTP-blokkot, és nem küld
+ismeretlen műveletet. A régebbi (0.8.x) kliens kötelező TOTP mellett a dolgozói műveleteknél általános hibát kap: a
+kötelező TOTP bekapcsolása előtt frissíteni kell a klienseket.
+

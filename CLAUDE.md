@@ -67,6 +67,12 @@ Phase 2 follows the roadmap's OrgCert design (owner decided 2026-12-12: KEEP it)
   no delegated issuing key.
 - Root rotation TOOLING (second root key file, dual-signing command) is phase 4; the format already supports it.
 
+Phase 3 (all of it ships as 0.9.0; do not bump the version per part, tell the owner when it is release-ready).
+Plan: `docs/PHASE3-PLAN.md`. Stop points: report after each part; permission matrix before 3d; byte-level v8 plan before 3e.
+- 3a TOTP DONE 2026-12-12: `src/totp.rs`, `src/server_twofa.rs` (server::twofa), cap
+  `totp-v1`, ops TotpStatus/TotpEnrollBegin/TotpEnrollFinish/TotpVerify/AuthTicket, error `totp_required`; marker
+  `totp/required`; secrets encrypted with a key HKDF-derived from the server TLS key (`kid` detects key change);
+  tickets in memory only (server and client), 12 h absolute; 5 fails → 15 min lock (code not checked while locked).
 Planned: phase 3 TOTP login, local PIN unlock, signed policies (incl. `max_directory_age`, unknown-sender policy),
 groups (new v8 format, v6 caps at 64 recipients), authenticated remote admin, CSV import; phase 4 hash-chained
 metadata log, optional company recovery (Shamir), hardware keys/passkeys, root rotation tooling, packaging, threat model, SBOM.
