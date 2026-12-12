@@ -83,7 +83,7 @@ A mesterjelszó bármikor cserélhető (`Change master password`); ez új sóval
 
 A program **csak kérésre** keres új verziót (`Settings` → `Updates` → `Check for updates`), és az **első használat előtt egyszeri beleegyezést** kér (`Allow and check`). Magától soha nem fordul a hálózathoz, és nem tölt le semmit.
 
-* A kiadó (te) egy **aláírt `latest.json` jegyzéket** tesz a saját CDN-re. Az aláírás **hibrid** (Ed25519 **és** ML-DSA-65), mindkettőnek érvényesnek kell lennie; a nyilvános kulcsok a programba vannak fordítva (`src/update_keys.rs`). Amíg itt nincs kulcs, a program minden frissítést elutasít.
+* A kiadó egy **aláírt `latest.json` jegyzéket** tesz a saját CDN-re. Az aláírás **hibrid** (Ed25519 **és** ML-DSA-65), mindkettőnek érvényesnek kell lennie; a nyilvános kulcsok a programba vannak fordítva (`src/update_keys.rs`). Amíg itt nincs kulcs, a program minden frissítést elutasít.
 * A jegyzék tartalmazza az **újdonságokat**, a **figyelmeztetéseket** (pl. fájlformátum-változás: az új verzió újabb formátumot ír, vagy régieket már nem olvas), és minden fájl **SHA-256 hash-ét és méretét**. A program ezt megmutatja a letöltés előtt.
 * Védelmek: csak HTTPS (átirányítás nélkül, csak a jegyzék gépéről tölt le), **csak újabb verzió** fogadható el (visszaléptetés ellen), a jegyzék **lejár** (befagyasztás ellen), méret- és hash-ellenőrzés, futtatható-fájl fejléc-ellenőrzés.
 * Linuxon a futó fájl helyben cserélődik (a régi verzió megszűnik, a jogosultság megmarad). Ha a program mappája nem írható (pl. `.deb` telepítés a `/usr/bin` alatt), a program a letöltött és ellenőrzött csomagot a Letöltések mappába teszi, és kiírja a telepítő parancsot (`sudo apt install …`). Windowson a régi fájl `.old` néven marad a következő indulásig, akkor törlődik.
