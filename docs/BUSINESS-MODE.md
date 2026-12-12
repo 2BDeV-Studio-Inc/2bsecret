@@ -258,3 +258,31 @@ A képesség neve `totp-v1` (a `Ping` válaszában). Régebbi szervernél a klie
 ismeretlen műveletet. A régebbi (0.8.x) kliens kötelező TOTP mellett a dolgozói műveleteknél általános hibát kap: a
 kötelező TOTP bekapcsolása előtt frissíteni kell a klienseket.
 
+---
+
+# 3. fázis, 3b: helyi feloldás PIN-nel
+
+Kód: `src/pin.rs`; felület: `src/ui.rs` (fejléc, Settings → *PIN unlock*). Tesztek: `src/pin.rs` (valódi kulcstárral),
+`ui::tests::every_tab_renders_in_every_state`. Fuzz cél: `fuzz/fuzz_targets/pin_formats.rs`.
+
+* **Hatókör:** vállalati módban a PIN az ajánlott napi feloldás (mesterjelszós feloldás után a program felajánlja,
+  a fejlécben *Set up PIN…*). Személyes módban opcionális (Settings). PIN nélkül minden úgy működik, mint eddig.
+* **Felépítés:** második burkolás az identitás titka körül (`pin_unlock.json`):
+  `K_pin = HKDF-SHA256(Argon2id(PIN, só) ‖ bors, "2BSecret PIN unlock v1")`, AES-256-GCM-SIV, az AAD-ben az
+  ujjlenyomat és a beállítás azonosítója (`wrap_id`). A bors 32 véletlen bájt, csak az OS-kulcstárban
+  (`2bsecret` / `pin-pepper-<ujjlenyomat>`) vagy Windowson DPAPI-val védett fájlban (`pin_pepper.dpapi`).
+  A mesterjelszós burkolás (`identity.json`) nem változik; a PIN beállításához és cseréjéhez a mesterjelszó kell.
+* **PIN-szabály:** 6–12 számjegy; az ismételt számjegy, a növekvő és csökkenő sorozat és a rövid ismétlődő minta
+  (`123456`, `000000`, `121212`, `123123`) tiltva. A 3c házirendje szigoríthat.
+* **Számláló:** `pin_state.json`, a borsból képzett HMAC-kal; Linuxon és macOS-en a kulcstárban is
+  (`pin-fails-<ujjlenyomat>`), a nagyobbik számít. A próba előtt nő, sikerre nullázódik. A fejléc és a Settings
+  mutatja a hátralévő próbákat. Sérült vagy hamisított számláló: zárt hiba.
+* **Zárolás:** 10 hibás PIN után a PIN-burok, a számláló és a bors törlődik. A mesterjelszóval tovább lehet lépni,
+  és új PIN állítható be. Újra-beléptetés nem kell, mert a mesterjelszós burkolás mindig megvan.
+* **Munkamenet:** a PIN-nel feloldott titok csak a program memóriájában van, az identitás ujjlenyomatához kötve;
+  zároláskor (kézi vagy 5 perc tétlenség) és kilépéskor törlődik. A műveletek (visszafejtés, küldés, meghívó,
+  előkulcsok, céges beküldés) ezzel mennek; a **mesterjelszó cseréje, az identitás mentése és a visszavonási
+  tanúsítvány** továbbra is a mesterjelszót kéri.
+* **Biztonsági modell:** `SECURITY.md` (bors nélkül a PIN értelmetlen; a kulcstárhoz hozzáférő helyi támadó ellen a
+  számláló nem véd; Windowson nincs kulcstár-tükör).
+

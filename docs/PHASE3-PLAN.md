@@ -105,6 +105,8 @@ automatikus háttérszinkron ilyenkor nem kérdez, csak jelez.
 
 ## 3b. Helyi feloldás: PIN + OS-kulcstár mint bors
 
+> **Állapot: KÉSZ (2026-12-12).** A jóváhagyáskori pontosítások szerint: vállalati módban alapértelmezett, személyesben opcionális; csak számjegyes PIN (6–12); a számláló MAC-kel védett fájl + kulcstár-tükör, a nagyobbik számít; **10** hibás PIN után a PIN-burok és a bors törlődik, a mesterjelszó tovább visz (újra-beléptetés nem kell, mert a mesterjelszós burkolás mindig megvan). A fájlok neve `pin_unlock.json` és `pin_state.json`. Leírás: `docs/BUSINESS-MODE.md`, 3b.
+
 **Cél:** a napi feloldás egy rövid PIN-nel menjen, a mesterjelszó helyett, és a privát kulcs védelme ettől ne
 essen le az „OS-kulcstár egyedül” szintre.
 

@@ -130,6 +130,7 @@ tesztekkel), 2.3, 2.6, 2.5, 2.7, 2.8, 2.9, majd a dokumentáció.
 ## 3. fázis: belépés, házirendek, csoportok, távoli adminisztráció
 
 ### 3.1 Eszközkulcs védelme jelszó nélkül (őszinte modell)
+**[KÉSZ: 3b PIN, 2026-12-12]** Eltérés: 10 hibás PIN után a PIN-burok törlődik és a mesterjelszó visz tovább (újra-beléptetés nem kell, mert a mesterjelszós burkolás megmarad). Késleltetés nincs, az Argon2id (kb. 0,5 mp) a lassítás. A „csak OS-kulcstár” szint és az `unlock_min` a 3c-vel jön. Lásd `docs/BUSINESS-MODE.md` 3b, `SECURITY.md`.
 A TOTP a **szerver felé** azonosít, a privát kulcsot nem védi. Ezért a helyi feloldás külön döntés:
 - **PIN (alapértelmezett):** rövid PIN, Argon2id (a meglévő paraméterekkel) + az OS kulcstár mint "bors"; próbálkozás-korlát és késleltetés,
   N hibás kísérlet után az eszköz zárolt, újra kell beléptetni.

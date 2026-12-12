@@ -72,7 +72,14 @@ Plan: `docs/PHASE3-PLAN.md`. Stop points: report after each part; permission mat
 - 3a TOTP DONE 2026-12-12: `src/totp.rs`, `src/server_twofa.rs` (server::twofa), cap
   `totp-v1`, ops TotpStatus/TotpEnrollBegin/TotpEnrollFinish/TotpVerify/AuthTicket, error `totp_required`; marker
   `totp/required`; secrets encrypted with a key HKDF-derived from the server TLS key (`kid` detects key change);
-  tickets in memory only (server and client), 12 h absolute; 5 fails → 15 min lock (code not checked while locked).
+  tickets in memory only (server and client), 12 h absolute; 5 fails → 15 min lock (code not checked while locked);
+  an already-used valid code answers `totp_code_used` and is not counted as a failure.
+- 3b PIN DONE 2026-12-12: `src/pin.rs`. Second wrapping `HKDF(Argon2id(PIN,salt) ‖ pepper)`, pepper only in keyring
+  (`pin-pepper-<fp>`) / DPAPI file; counter `pin_state.json` (HMAC from pepper) + keyring mirror (`pin-fails-<fp>`),
+  max wins, incremented before the attempt; 10 fails → PIN wrap + pepper erased, master password still works.
+  PIN session = secret in process memory (`pin::SESSION`); `unlock_for_use` uses it when the password is EMPTY.
+  Change password / backup / revocation still need the real master password (`unlock_identity_secret`).
+  Default in company mode, optional in personal mode.
 Planned: phase 3 TOTP login, local PIN unlock, signed policies (incl. `max_directory_age`, unknown-sender policy),
 groups (new v8 format, v6 caps at 64 recipients), authenticated remote admin, CSV import; phase 4 hash-chained
 metadata log, optional company recovery (Shamir), hardware keys/passkeys, root rotation tooling, packaging, threat model, SBOM.
