@@ -23,6 +23,16 @@ COMMANDS:
   list  List mailbox ids.
   delete-mailbox ID
         Delete a mailbox and everything in it.
+  staff list
+        List employees (business mode): name, status, devices.
+  staff add NAME [--hours N]
+        Add an employee and print their one-time enrolment code (default 72 h).
+  staff code NAME|ID [--hours N]
+        New one-time code for an existing employee (additional device).
+  staff disable NAME|ID  |  staff enable NAME|ID
+        Block / unblock all of the employee's devices.
+  staff remove NAME|ID
+        Delete the employee and their mailboxes.
 
 The data directory defaults to ./2bsecret-server-data (or $TWOBSECRET_SERVER_DIR).
 ";
@@ -100,7 +110,55 @@ fn real_main() -> anyhow::Result<()> {
             server::delete_mailbox(&dir, id)?;
             println!("Deleted.");
         }
+        "staff" => staff_cmd(&dir, rest)?,
         _ => print!("{USAGE}"),
+    }
+    Ok(())
+}
+
+fn staff_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
+    use twobsecret::server::staff;
+    let hours = |rest: &[String], default: u64| -> anyhow::Result<u64> {
+        Ok(rest
+            .iter()
+            .position(|a| a == "--hours")
+            .and_then(|i| rest.get(i + 1))
+            .map(|h| h.parse::<u64>())
+            .transpose()?
+            .unwrap_or(default))
+    };
+    let sub = rest.first().map(String::as_str).unwrap_or("list");
+    let key = rest.get(1).filter(|k| !k.starts_with("--")).cloned();
+    let need = || key.clone().ok_or_else(|| anyhow::anyhow!("employee name or id required"));
+    match sub {
+        "list" => {
+            let all = staff::list_staff(dir)?;
+            if all.is_empty() {
+                println!("No employees yet. Add one: twobsecret-server staff add \"Name\"");
+            }
+            for s in all {
+                println!("{}  {:<28} {:<24} devices: {}", &s.id[..8], s.name, s.status(), s.devices);
+            }
+        }
+        "add" => {
+            let (s, code) = staff::add_staff(dir, &need()?, hours(rest, 72)?.saturating_mul(3600))?;
+            println!("Added {} (id {}). One-time code (shown only now):\n\n{code}\n", s.name, &s.id[..8]);
+        }
+        "code" => {
+            let s = staff::find_staff(dir, &need()?)?;
+            println!("{}", staff::issue_code(dir, &s.id, hours(rest, 72)?.saturating_mul(3600))?);
+        }
+        "disable" | "enable" => {
+            let s = staff::find_staff(dir, &need()?)?;
+            staff::set_disabled(dir, &s.id, sub == "disable")?;
+            println!("{} is now {}.", s.name, if sub == "disable" { "disabled" } else { "enabled" });
+        }
+        "remove" => {
+            let s = staff::find_staff(dir, &need()?)?;
+            staff::remove_staff(dir, &s.id)?;
+            println!("Removed {} and their mailboxes.", s.name);
+        }
+        _ => println!("Usage: staff list | add NAME | code NAME | disable NAME | enable NAME | remove NAME"),
     }
     Ok(())
 }

@@ -1,0 +1,532 @@
+//! Dolgozói nyilvántartás a postaláda-szerverhez (vállalati üzemmód, 1. fázis).
+//!
+//! A `server.rs` gyermekmodulja (`#[path = "server_staff.rs"] pub mod staff;`), ezért eléri
+//! a szülő privát elemeit (EnrollFile, token_hash, write_file_atomic, ...).
+//!
+//! Elv: a rendszergazda **névvel** vesz fel egy dolgozót, és egy egyszer használatos
+//! csatlakozási kódot kap hozzá (ugyanazt a `2bsrv1:` kódot, amit a kliens ma is ismer).
+//! A kód csak hash-ként tárolódik, a megjelenítés után nem kérdezhető le újra. A dolgozó
+//! eszközén helyben jön létre a kulcspár; a szerver továbbra sem lát tartalmat.
+//!
+//! A letiltás nem módosítja a `mailbox.json`-t (a futó szerver is írja): egy `disabled`
+//! jelzőfájlt tesz a postaláda mappájába, a szerver ezt nézi.
+
+use super::*;
+
+/// Legfeljebb ennyi dolgozó vehető fel.
+pub const MAX_STAFF: usize = 500;
+/// Egy dolgozó legfeljebb ennyi eszközt (postaládát) használhat.
+pub const MAX_DEVICES: usize = 5;
+/// A nyitott (fel nem használt) dolgozói kódok felső korlátja.
+const MAX_OPEN_STAFF_CODES: usize = 256;
+const STAFF_FILE: &str = "staff.json";
+const DISABLED_MARK: &str = "disabled";
+const LOCK_FILE: &str = "admin.lock";
+
+// ───────────────────────── Könyvtárzár ─────────────────────────
+
+/// Egyszerű, folyamatok közötti zár (`create_new` jelzőfájl). Az `enroll.json` és a
+/// `staff.json` módosítóit (szerver, admin parancsok, admin felület) sorba rendezi, hogy
+/// egy egyszer használatos kód ne éledhessen újra egy párhuzamos íráson.
+pub struct DirLock(PathBuf);
+
+impl DirLock {
+    pub fn acquire(dir: &Path) -> Result<DirLock> {
+        let path = dir.join(LOCK_FILE);
+        for _ in 0..400 {
+            match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "{}", std::process::id());
+                    return Ok(DirLock(path));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // Megragadt zár (összeomlott folyamat): 20 mp után eltávolítjuk.
+                    let stale = fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .map(|d| d.as_secs() > 20)
+                        .unwrap_or(false);
+                    if stale {
+                        let _ = fs::remove_file(&path);
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                }
+                Err(e) => return Err(anyhow!("Cannot lock the data directory: {e}")),
+            }
+        }
+        Err(anyhow!("The data directory is busy; try again"))
+    }
+}
+
+impl Drop for DirLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+// ───────────────────────── Adatmodell ─────────────────────────
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct StaffRec {
+    id: String,
+    name: String,
+    created_unix: u64,
+    #[serde(default)]
+    disabled: bool,
+    #[serde(default)]
+    mailboxes: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct StaffFile {
+    #[serde(default)]
+    staff: Vec<StaffRec>,
+}
+
+/// Egy dolgozó a felület és a parancssor számára.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StaffView {
+    pub id: String,
+    pub name: String,
+    pub created_unix: u64,
+    pub disabled: bool,
+    /// Működő eszközök (létező postaládák) száma.
+    pub devices: usize,
+    /// Ha van még fel nem használt, érvényes kód: lejárata.
+    pub pending_until: Option<u64>,
+}
+
+impl StaffView {
+    pub fn status(&self) -> &'static str {
+        if self.disabled {
+            "disabled"
+        } else if self.devices > 0 {
+            "active"
+        } else if self.pending_until.is_some() {
+            "waiting for enrolment"
+        } else {
+            "code expired"
+        }
+    }
+}
+
+fn load_staff(dir: &Path) -> StaffFile {
+    fs::read(dir.join(STAFF_FILE))
+        .ok()
+        .and_then(|d| serde_json::from_slice(&d).ok())
+        .unwrap_or_default()
+}
+
+fn save_staff(dir: &Path, sf: &StaffFile) -> Result<()> {
+    write_file_atomic(&dir.join(STAFF_FILE), &serde_json::to_vec_pretty(sf)?)
+}
+
+fn load_enroll(dir: &Path) -> EnrollFile {
+    fs::read(dir.join("enroll.json"))
+        .ok()
+        .and_then(|d| serde_json::from_slice(&d).ok())
+        .unwrap_or_default()
+}
+
+fn save_enroll(dir: &Path, ef: &EnrollFile) -> Result<()> {
+    write_file_atomic(&dir.join("enroll.json"), &serde_json::to_vec_pretty(ef)?)
+}
+
+fn mailbox_exists(dir: &Path, mid: &str) -> bool {
+    is_hex_id(mid) && dir.join("mailboxes").join(mid).join("mailbox.json").is_file()
+}
+
+/// Igaz, ha a postaláda le van tiltva (a szerver úgy kezeli, mintha nem létezne).
+pub(super) fn mailbox_is_disabled(dir: &Path, mid: &str) -> bool {
+    dir.join("mailboxes").join(mid).join(DISABLED_MARK).exists()
+}
+
+/// A név ellenőrzése és tisztítása: 1–64 karakter, nincs vezérlőkarakter.
+pub fn clean_name(raw: &str) -> Result<String> {
+    let name = raw.trim();
+    let n = name.chars().count();
+    if n == 0 || n > 64 {
+        return Err(anyhow!("The name must be 1-64 characters"));
+    }
+    if name.chars().any(|c| c.is_control()) {
+        return Err(anyhow!("The name must not contain control characters"));
+    }
+    Ok(name.to_string())
+}
+
+// ───────────────────────── Nyilvános műveletek ─────────────────────────
+
+/// A dolgozók listája (név szerint rendezve).
+pub fn list_staff(dir: &Path) -> Result<Vec<StaffView>> {
+    let sf = load_staff(dir);
+    let ef = load_enroll(dir);
+    let now = now_unix();
+    let mut v: Vec<StaffView> = sf
+        .staff
+        .iter()
+        .map(|s| StaffView {
+            id: s.id.clone(),
+            name: s.name.clone(),
+            created_unix: s.created_unix,
+            disabled: s.disabled,
+            devices: s.mailboxes.iter().filter(|m| mailbox_exists(dir, m)).count(),
+            pending_until: ef
+                .tokens
+                .iter()
+                .filter(|t| t.staff_id.as_deref() == Some(s.id.as_str()) && t.expires_unix > now)
+                .map(|t| t.expires_unix)
+                .max(),
+        })
+        .collect();
+    v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    Ok(v)
+}
+
+/// Új dolgozó felvétele és az első csatlakozási kód kiadása. A kód csak most látható.
+pub fn add_staff(dir: &Path, name: &str, ttl_secs: u64) -> Result<(StaffView, String)> {
+    let name = clean_name(name)?;
+    let _l = DirLock::acquire(dir)?;
+    let mut sf = load_staff(dir);
+    if sf.staff.len() >= MAX_STAFF {
+        return Err(anyhow!("Too many employees (limit {MAX_STAFF})"));
+    }
+    if sf.staff.iter().any(|s| s.name.to_lowercase() == name.to_lowercase()) {
+        return Err(anyhow!("An employee with this name already exists"));
+    }
+    let id = random_hex_id();
+    let code = create_enroll_code_locked(dir, ttl_secs, Some(&id))?;
+    sf.staff.push(StaffRec {
+        id: id.clone(),
+        name,
+        created_unix: now_unix(),
+        disabled: false,
+        mailboxes: Vec::new(),
+    });
+    save_staff(dir, &sf)?;
+    drop(_l);
+    let view = list_staff(dir)?
+        .into_iter()
+        .find(|s| s.id == id)
+        .ok_or_else(|| anyhow!("Internal error: the new employee is missing"))?;
+    Ok((view, code))
+}
+
+/// Új kód egy meglévő dolgozónak (új eszköz vagy elveszett eszköz pótlása).
+pub fn issue_code(dir: &Path, staff_id: &str, ttl_secs: u64) -> Result<String> {
+    let _l = DirLock::acquire(dir)?;
+    let sf = load_staff(dir);
+    let s = sf
+        .staff
+        .iter()
+        .find(|s| s.id == staff_id)
+        .ok_or_else(|| anyhow!("No such employee"))?;
+    if s.disabled {
+        return Err(anyhow!("The employee is disabled; enable them first"));
+    }
+    let devices = s.mailboxes.iter().filter(|m| mailbox_exists(dir, m)).count();
+    if devices >= MAX_DEVICES {
+        return Err(anyhow!("The employee already has {MAX_DEVICES} devices; remove one first"));
+    }
+    create_enroll_code_locked(dir, ttl_secs, Some(staff_id))
+}
+
+/// Letiltás / engedélyezés. Letiltva az összes eszköze úgy viselkedik, mintha nem létezne
+/// (belépés, listázás, feltöltés is elutasított); az adatok a lejáratig megmaradnak.
+pub fn set_disabled(dir: &Path, staff_id: &str, disabled: bool) -> Result<()> {
+    let _l = DirLock::acquire(dir)?;
+    let mut sf = load_staff(dir);
+    let s = sf
+        .staff
+        .iter_mut()
+        .find(|s| s.id == staff_id)
+        .ok_or_else(|| anyhow!("No such employee"))?;
+    s.disabled = disabled;
+    for mid in &s.mailboxes {
+        if !mailbox_exists(dir, mid) {
+            continue;
+        }
+        let mark = dir.join("mailboxes").join(mid).join(DISABLED_MARK);
+        if disabled {
+            fs::write(&mark, b"1")?;
+        } else if mark.exists() {
+            fs::remove_file(&mark)?;
+        }
+    }
+    if disabled {
+        // A még fel nem használt kódjai is érvénytelenek.
+        let mut ef = load_enroll(dir);
+        let before = ef.tokens.len();
+        ef.tokens.retain(|t| t.staff_id.as_deref() != Some(staff_id));
+        if ef.tokens.len() != before {
+            save_enroll(dir, &ef)?;
+        }
+    }
+    save_staff(dir, &sf)
+}
+
+/// Dolgozó végleges törlése: a kódjai és a postaládái is törlődnek.
+pub fn remove_staff(dir: &Path, staff_id: &str) -> Result<()> {
+    let _l = DirLock::acquire(dir)?;
+    let mut sf = load_staff(dir);
+    let pos = sf
+        .staff
+        .iter()
+        .position(|s| s.id == staff_id)
+        .ok_or_else(|| anyhow!("No such employee"))?;
+    let rec = sf.staff.remove(pos);
+    let mut ef = load_enroll(dir);
+    ef.tokens.retain(|t| t.staff_id.as_deref() != Some(staff_id));
+    save_enroll(dir, &ef)?;
+    for mid in &rec.mailboxes {
+        if is_hex_id(mid) {
+            let _ = fs::remove_dir_all(dir.join("mailboxes").join(mid));
+        }
+    }
+    save_staff(dir, &sf)
+}
+
+/// Dolgozó keresése azonosító (vagy annak egyértelmű előtagja) vagy pontos név alapján.
+pub fn find_staff(dir: &Path, key: &str) -> Result<StaffView> {
+    let key = key.trim();
+    let all = list_staff(dir)?;
+    if let Some(s) = all.iter().find(|s| s.name.to_lowercase() == key.to_lowercase()) {
+        return Ok(s.clone());
+    }
+    if key.is_empty() {
+        return Err(anyhow!("employee name or id required"));
+    }
+    let by_id: Vec<&StaffView> = all.iter().filter(|s| s.id.starts_with(key)).collect();
+    if by_id.len() == 1 {
+        return Ok(by_id[0].clone());
+    }
+    if by_id.len() > 1 {
+        return Err(anyhow!("\"{key}\" is ambiguous; give a longer id"));
+    }
+    // Egyértelmű névrészlet (kis/nagybetű nélkül), pl. "anna".
+    let kl = key.to_lowercase();
+    let by_name: Vec<&StaffView> = all.iter().filter(|s| s.name.to_lowercase().contains(&kl)).collect();
+    match by_name.len() {
+        1 => Ok(by_name[0].clone()),
+        0 => Err(anyhow!("No employee matches \"{key}\"")),
+        _ => Err(anyhow!("\"{key}\" matches several employees; give the full name or the id")),
+    }
+}
+
+// ───────────────────────── Belső segédek (szerver és admin) ─────────────────────────
+
+/// Kódkiadás a zár megtartásával (a hívó már megszerezte a `DirLock`-ot).
+pub(super) fn create_enroll_code_locked(dir: &Path, ttl_secs: u64, staff_id: Option<&str>) -> Result<String> {
+    let settings = load_settings(dir)?;
+    let pins = server_pins(dir)?;
+    let token = new_token();
+    let expires = now_unix() + ttl_secs.clamp(60, 30 * DAY_SECS);
+    let mut ef = load_enroll(dir);
+    ef.tokens.retain(|t| t.expires_unix > now_unix());
+    let limit = if staff_id.is_some() { MAX_OPEN_STAFF_CODES } else { 32 };
+    if ef.tokens.len() >= limit {
+        return Err(anyhow!("Too many unused enrollment codes; wait for them to expire"));
+    }
+    ef.tokens.push(EnrollRec {
+        hash_hex: hex_encode(&token_hash(&token)),
+        expires_unix: expires,
+        staff_id: staff_id.map(str::to_string),
+    });
+    save_enroll(dir, &ef)?;
+    ServerCode {
+        v: 1,
+        addr: settings.public_addr,
+        pins,
+        enroll_token_b64: encode_b64url(&token),
+        expires_unix: expires,
+    }
+    .encode()
+}
+
+/// A szerver hívja a beléptetéskor (a `DirLock` megvan): szabad-e ehhez a dolgozóhoz újabb
+/// postaládát létrehozni?
+pub(super) fn may_enroll(dir: &Path, staff_id: &str) -> bool {
+    let sf = load_staff(dir);
+    match sf.staff.iter().find(|s| s.id == staff_id) {
+        Some(s) => {
+            !s.disabled && s.mailboxes.iter().filter(|m| mailbox_exists(dir, m)).count() < MAX_DEVICES
+        }
+        None => false,
+    }
+}
+
+/// A szerver hívja a sikeres beléptetés után (a `DirLock` megvan).
+pub(super) fn link_mailbox(dir: &Path, staff_id: &str, mid: &str) -> Result<()> {
+    let mut sf = load_staff(dir);
+    if let Some(s) = sf.staff.iter_mut().find(|s| s.id == staff_id) {
+        s.mailboxes.push(mid.to_string());
+        save_staff(dir, &sf)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("2bs-staff-{tag}-{}", random_hex_id()));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn names_are_validated() {
+        assert_eq!(clean_name("  Kiss Anna ").unwrap(), "Kiss Anna");
+        assert!(clean_name("").is_err());
+        assert!(clean_name("   ").is_err());
+        assert!(clean_name(&"x".repeat(65)).is_err());
+        assert!(clean_name("a\nb").is_err());
+        assert!(clean_name("Élő Ödön").is_ok());
+    }
+
+    #[test]
+    fn lock_is_exclusive_and_released() {
+        let d = tmp("lock");
+        let a = DirLock::acquire(&d).unwrap();
+        assert!(d.join(LOCK_FILE).exists());
+        drop(a);
+        assert!(!d.join(LOCK_FILE).exists());
+        let _b = DirLock::acquire(&d).unwrap();
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn stale_lock_is_broken() {
+        let d = tmp("stale");
+        fs::write(d.join(LOCK_FILE), "999").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        let f = fs::OpenOptions::new().write(true).open(d.join(LOCK_FILE)).unwrap();
+        f.set_modified(old).ok();
+        drop(f);
+        // Ha a platform nem engedi az idő átállítását, a teszt csak a zár nélküli utat nézi.
+        if fs::metadata(d.join(LOCK_FILE)).unwrap().modified().unwrap().elapsed().unwrap().as_secs() > 20 {
+            let _l = DirLock::acquire(&d).unwrap();
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    fn init_dir(tag: &str) -> (tempfile::TempDir, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let data = d.path().join(tag);
+        init(&data, "127.0.0.1:0", "127.0.0.1:7443", None).unwrap();
+        (d, data)
+    }
+
+    #[test]
+    fn registry_rules_without_network() {
+        let (_d, data) = init_dir("srv");
+        assert!(list_staff(&data).unwrap().is_empty());
+        let (a, code) = add_staff(&data, " Kiss Anna ", 3600).unwrap();
+        assert_eq!(a.name, "Kiss Anna");
+        assert_eq!(a.status(), "waiting for enrolment");
+        assert!(code.starts_with("2bsrv1:"));
+        // a kód csak hash-ként van a lemezen
+        let raw = fs::read_to_string(data.join("enroll.json")).unwrap();
+        let tok = ServerCode::decode(&code).unwrap().enroll_token_b64;
+        assert!(!raw.contains(&tok));
+        assert!(raw.contains(&a.id));
+        // név ismétlődés (kis/nagybetű nélkül) és érvénytelen nevek
+        assert!(add_staff(&data, "kiss anna", 3600).is_err());
+        assert!(add_staff(&data, "", 3600).is_err());
+        // keresés névvel, azonosítóval és előtaggal
+        assert_eq!(find_staff(&data, "KISS ANNA").unwrap().id, a.id);
+        assert_eq!(find_staff(&data, &a.id[..6]).unwrap().id, a.id);
+        assert!(find_staff(&data, "nincs ilyen").is_err());
+        assert_eq!(find_staff(&data, "anna").unwrap().id, a.id);
+        assert!(find_staff(&data, "").is_err());
+        // letiltás: a nyitott kódok is érvénytelenek, új kód nem adható
+        set_disabled(&data, &a.id, true).unwrap();
+        assert!(!fs::read_to_string(data.join("enroll.json")).unwrap().contains(&a.id));
+        assert!(issue_code(&data, &a.id, 3600).is_err());
+        assert!(!may_enroll(&data, &a.id));
+        set_disabled(&data, &a.id, false).unwrap();
+        assert!(issue_code(&data, &a.id, 3600).is_ok());
+        assert!(may_enroll(&data, &a.id));
+        assert!(!may_enroll(&data, &"0".repeat(32)));
+        // törlés
+        remove_staff(&data, &a.id).unwrap();
+        assert!(list_staff(&data).unwrap().is_empty());
+        assert!(remove_staff(&data, &a.id).is_err());
+        // a sima (dolgozó nélküli) kódkiadás továbbra is működik
+        assert!(create_enroll_code(&data, 3600).is_ok());
+    }
+
+    #[test]
+    fn device_limit_is_enforced() {
+        let (_d, data) = init_dir("srv");
+        let (a, _) = add_staff(&data, "Nagy Béla", 3600).unwrap();
+        // 5 létező postaláda hozzákötve
+        for _ in 0..MAX_DEVICES {
+            let mid = random_hex_id();
+            fs::create_dir_all(data.join("mailboxes").join(&mid)).unwrap();
+            fs::write(data.join("mailboxes").join(&mid).join("mailbox.json"), b"{}").unwrap();
+            let _l = DirLock::acquire(&data).unwrap();
+            link_mailbox(&data, &a.id, &mid).unwrap();
+        }
+        assert_eq!(list_staff(&data).unwrap()[0].devices, MAX_DEVICES);
+        assert!(issue_code(&data, &a.id, 3600).is_err());
+        assert!(!may_enroll(&data, &a.id));
+    }
+
+    #[test]
+    fn staff_lifecycle_through_a_real_server() {
+        use crate::mailbox::{connect_with_server_code, Inbox};
+        use crate::phase0_tests::{keystore_available, KEYSTORE_LOCK};
+        let _g = KEYSTORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !keystore_available() {
+            return;
+        }
+        let (_d, data) = init_dir("srv");
+        let srv = start(&data, Some("127.0.0.1:0")).unwrap();
+        let real = |code: &str| -> String {
+            let c = ServerCode::decode(code).unwrap();
+            ServerCode {
+                v: 1,
+                addr: format!("127.0.0.1:{}", srv.addr.port()),
+                pins: srv.pins.clone(),
+                enroll_token_b64: c.enroll_token_b64,
+                expires_unix: c.expires_unix,
+            }
+            .encode()
+            .unwrap()
+        };
+        let (anna, code) = add_staff(&data, "Kiss Anna", 3600).unwrap();
+        let dev = tempfile::tempdir().unwrap();
+        connect_with_server_code(dev.path(), &real(&code)).unwrap();
+        // egyszer használatos
+        let dev_b = tempfile::tempdir().unwrap();
+        assert!(connect_with_server_code(dev_b.path(), &real(&code)).is_err());
+        let v = list_staff(&data).unwrap();
+        assert_eq!((v[0].status(), v[0].devices), ("active", 1));
+        assert!(Inbox::open(dev.path()).and_then(|mut i| i.list()).is_ok());
+
+        // letiltva: a postaláda úgy viselkedik, mintha nem lenne
+        set_disabled(&data, &anna.id, true).unwrap();
+        assert!(Inbox::open(dev.path()).and_then(|mut i| i.list()).is_err());
+        set_disabled(&data, &anna.id, false).unwrap();
+        assert!(Inbox::open(dev.path()).and_then(|mut i| i.list()).is_ok());
+
+        // második eszköz új kóddal; letiltott dolgozóhoz kiadott kód nem használható
+        let code2 = issue_code(&data, &anna.id, 3600).unwrap();
+        set_disabled(&data, &anna.id, true).unwrap();
+        assert!(connect_with_server_code(dev_b.path(), &real(&code2)).is_err());
+        set_disabled(&data, &anna.id, false).unwrap();
+        let code3 = issue_code(&data, &anna.id, 3600).unwrap();
+        connect_with_server_code(dev_b.path(), &real(&code3)).unwrap();
+        assert_eq!(list_staff(&data).unwrap()[0].devices, 2);
+
+        // törlés: mindkét postaláda megszűnik
+        remove_staff(&data, &anna.id).unwrap();
+        assert!(Inbox::open(dev.path()).and_then(|mut i| i.list()).is_err());
+        assert!(Inbox::open(dev_b.path()).and_then(|mut i| i.list()).is_err());
+        assert!(list_staff(&data).unwrap().is_empty());
+        srv.stop();
+    }
+}

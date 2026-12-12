@@ -28,6 +28,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DAY_SECS: u64 = 24 * 3600;
 
+// Dolgozói nyilvántartás (vállalati mód, 1. fázis).
+#[path = "server_staff.rs"]
+pub mod staff;
+
 // ───────────────────────── Beállítások ─────────────────────────
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -199,6 +203,9 @@ struct EnrollFile {
 struct EnrollRec {
     hash_hex: String,
     expires_unix: u64,
+    /// Ha a kódot egy felvett dolgozóhoz adták ki (vállalati mód), az azonosítója.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    staff_id: Option<String>,
 }
 
 fn part_count(total_len: u64) -> u64 {
@@ -248,6 +255,10 @@ impl ServerState {
 
     fn load_mailbox(&self, mid: &str) -> Option<MailboxMeta> {
         if !is_hex_id(mid) {
+            return None;
+        }
+        // Letiltott dolgozó postaládája: úgy viselkedik, mintha nem létezne.
+        if staff::mailbox_is_disabled(&self.dir, mid) {
             return None;
         }
         serde_json::from_slice(&fs::read(self.mailbox_dir(mid).join("mailbox.json")).ok()?).ok()
@@ -411,6 +422,10 @@ impl ServerState {
             }
         }
         let path = self.dir.join("enroll.json");
+        let _dl = staff::DirLock::acquire(&self.dir).ok();
+        if _dl.is_none() {
+            return;
+        }
         if let Ok(data) = fs::read(&path) {
             if let Ok(mut ef) = serde_json::from_slice::<EnrollFile>(&data) {
                 let before = ef.tokens.len();
@@ -515,6 +530,7 @@ impl ServerState {
             return reply(Response::err(E_BAD_REQUEST));
         };
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _dl = staff::DirLock::acquire(&self.dir)?;
         let path = self.dir.join("enroll.json");
         let mut ef: EnrollFile = fs::read(&path)
             .ok()
@@ -537,6 +553,14 @@ impl ServerState {
         if count >= self.settings.max_mailboxes as usize {
             return reply(Response::err(E_QUOTA));
         }
+        // Dolgozóhoz kötött kód: a dolgozónak léteznie kell, nem lehet letiltva, és az
+        // eszközkorlátja sem telhetett be.
+        let staff_id = ef.tokens[pos].staff_id.clone();
+        if let Some(sid) = &staff_id {
+            if !staff::may_enroll(&self.dir, sid) {
+                return reply(Response::err(E_UNAUTHORIZED));
+            }
+        }
         // Egyszer használatos: előbb töröljük a tokent, aztán hozzuk létre a postaládát.
         ef.tokens.remove(pos);
         write_file_atomic(&path, &serde_json::to_vec_pretty(&ef)?)?;
@@ -550,6 +574,9 @@ impl ServerState {
                 tokens: Vec::new(),
             },
         )?;
+        if let Some(sid) = &staff_id {
+            staff::link_mailbox(&self.dir, sid, &mid)?;
+        }
         let mut r = Response::ok();
         r.mailbox_id = Some(mid);
         reply(r)
@@ -1332,32 +1359,8 @@ pub fn server_pins(data_dir: &Path) -> Result<Vec<String>> {
 
 /// Egyszer használatos csatlakozási kód kiadása egy új felhasználónak.
 pub fn create_enroll_code(data_dir: &Path, ttl_secs: u64) -> Result<String> {
-    let settings = load_settings(data_dir)?;
-    let pins = server_pins(data_dir)?;
-    let token = new_token();
-    let expires = now_unix() + ttl_secs.clamp(60, 30 * DAY_SECS);
-    let path = data_dir.join("enroll.json");
-    let mut ef: EnrollFile = fs::read(&path)
-        .ok()
-        .and_then(|d| serde_json::from_slice(&d).ok())
-        .unwrap_or_default();
-    ef.tokens.retain(|t| t.expires_unix > now_unix());
-    if ef.tokens.len() >= 32 {
-        return Err(anyhow!("Too many unused enrollment codes; wait for them to expire"));
-    }
-    ef.tokens.push(EnrollRec {
-        hash_hex: hex_encode(&token_hash(&token)),
-        expires_unix: expires,
-    });
-    write_file_atomic(&path, &serde_json::to_vec_pretty(&ef)?)?;
-    ServerCode {
-        v: 1,
-        addr: settings.public_addr,
-        pins,
-        enroll_token_b64: encode_b64url(&token),
-        expires_unix: expires,
-    }
-    .encode()
+    let _l = staff::DirLock::acquire(data_dir)?;
+    staff::create_enroll_code_locked(data_dir, ttl_secs, None)
 }
 
 /// Rövid állapotjelentés (nincs személyes adat: csak darabszámok).

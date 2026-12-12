@@ -47,6 +47,7 @@ pub use sharing::*;
 pub mod mailbox;
 pub mod proto;
 pub mod server;
+pub mod staff_ui;
 
 #[cfg(not(target_os = "windows"))]
 use keyring::Entry as KeyringEntry;

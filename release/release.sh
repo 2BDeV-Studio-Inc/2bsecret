@@ -28,7 +28,8 @@
 
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+ROOT="$(cd "$(dirname "$SELF")/.." && pwd)"
 TPL="$ROOT/release"
 cd "$ROOT"
 
@@ -55,7 +56,7 @@ while [ $# -gt 0 ]; do
     --upload) UPLOAD=1; shift ;;
     --upload-only) UPLOAD=1; UPLOAD_ONLY=1; shift ;;
     --dry-run) DRY=1; shift ;;
-    -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,28p' "$SELF"; exit 0 ;;
     *) echo "Ismeretlen kapcsoló: $1 (lásd: bash release/release.sh --help)" >&2; exit 2 ;;
   esac
 done

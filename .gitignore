@@ -55,3 +55,61 @@ Thumbs.db
 fuzz/target/
 fuzz/artifacts/
 fuzz/corpus/
+
+# kulcsok és titkok SOHA ne kerüljenek be
+release.key
+release-old.key
+*.key
+*.key.pem
+*.pem
+
+# kiadási kimenet és csomagok
+/release-out/
+*.deb
+*.zip
+
+# szerver adatkönyvtárak (tanúsítvány, postaládák)
+/2bsecret-server-data/
+/srv/
+
+# helyi segédmappák és foltozó szkriptek
+/area1/
+/area23/
+/apply*.py
+/staff_cmd.rs.txt
+/build.sh
+*.orig
+*.rej
+
+# szerkesztők, naplók
+.vs/
+*.log
+
+# kulcsok és titkok SOHA ne kerüljenek be
+release.key
+release-old.key
+*.key
+*.key.pem
+*.pem
+
+# kiadási kimenet és csomagok
+/release-out/
+*.deb
+*.zip
+
+# szerver adatkönyvtárak (tanúsítvány, postaládák)
+/2bsecret-server-data/
+/srv/
+
+# helyi segédmappák és foltozó szkriptek
+/area1/
+/area23/
+/apply*.py
+/staff_cmd.rs.txt
+/build.sh
+*.orig
+*.rej
+
+# szerkesztők, naplók
+.vs/
+*.log
