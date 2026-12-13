@@ -9,9 +9,42 @@ description = "Post-quantum hybrid file encryption with a graphical interface"
 [build-dependencies]
 winres = "0.1"
 
+# Feature-ök. Az alap build (`cargo build --release --locked`) mindent tartalmaz, ahogy eddig.
+# GUI nélküli szerver (tesztszerver, Termux):
+#   cargo build --release --locked --no-default-features --features server --bin twobsecret-server
+[features]
+default = ["gui", "server"]
+# Asztali alkalmazás: egui/eframe, fájlválasztó, frissítő (ureq), OS-kulcstár; a twobsecret,
+# a twobsecret-admin és a twobsecret-release bináris.
+gui = ["dep:eframe", "dep:egui", "dep:rfd", "dep:ureq", "keystore"]
+# OS-kulcstár (Linux Secret Service, macOS Keychain). Windowson a DPAPI mindig benne van.
+keystore = ["dep:keyring"]
+# A postaláda-szerver bináris (twobsecret-server). Asztali függőséget nem hoz.
+server = []
+
+[[bin]]
+name = "twobsecret"
+path = "src/main.rs"
+required-features = ["gui"]
+
+[[bin]]
+name = "twobsecret-admin"
+path = "src/bin/twobsecret-admin.rs"
+required-features = ["gui"]
+
+[[bin]]
+name = "twobsecret-release"
+path = "src/bin/twobsecret-release.rs"
+required-features = ["gui"]
+
+[[bin]]
+name = "twobsecret-server"
+path = "src/bin/twobsecret-server.rs"
+required-features = ["server"]
+
 [dependencies]
-eframe = "0.27"
-egui = "0.27"
+eframe = { version = "0.27", optional = true }
+egui = { version = "0.27", optional = true }
 aes-gcm-siv = "0.11"
 argon2 = "0.5"
 ml-kem = { version = "0.3", features = ["getrandom", "zeroize"] }
@@ -20,7 +53,7 @@ base64 = "0.22"
 dirs = "6"
 hkdf = "0.12"
 rand = "0.8"
-rfd = "0.14"
+rfd = { version = "0.14", optional = true }
 tar = "0.4"
 rpassword = "7"
 serde = { version = "1.0", features = ["derive"] }
@@ -35,7 +68,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-pki-types = { version = "1", features = ["std"] }
 x509-parser = "0.18"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "crypto"] }
-ureq = { version = "2.12", default-features = false, features = ["tls"] }
+ureq = { version = "2.12", default-features = false, features = ["tls"], optional = true }
 # 3a TOTP (mind a négy már a Cargo.lock-ban volt, átmeneti függőségként).
 hmac = "0.12"
 sha1 = "0.10"
@@ -78,10 +111,10 @@ windows-dpapi = "0.2"
 # perzisztens backendet, `crypto-rust`-tal (tiszta Rust kriptó, NINCS szukseg
 # OpenSSL-re / libssl3-ra a rendszeren).
 [target.'cfg(target_os = "linux")'.dependencies]
-keyring = { version = "3.6.3", default-features = false, features = ["linux-native-sync-persistent", "crypto-rust"] }
+keyring = { version = "3.6.3", default-features = false, features = ["linux-native-sync-persistent", "crypto-rust"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-keyring = { version = "3.6.3", default-features = false, features = ["apple-native"] }
+keyring = { version = "3.6.3", default-features = false, features = ["apple-native"], optional = true }
 
 [dev-dependencies]
 proptest = "1"

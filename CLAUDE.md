@@ -14,7 +14,9 @@ Ed25519 + ML-DSA-65, file formats v5/v6/v7. Private keys are protected by DPAPI 
 keyring. Server: TLS 1.3 with SPKI pinning, enrolment codes (`2bsrv1:`), prekeys, ALPN `2bsp/1`.
 
 ## Commands
-- Build: `cargo build --release --locked`
+- Build: `cargo build --release --locked` (features: default = gui + server; `gui` = eframe/egui/rfd/ureq + `keystore`).
+- Server only, no desktop deps: `cargo build --release --locked --no-default-features --features server --bin twobsecret-server`
+  (CI guards it; client identity code compiles but fails closed without `keystore`).
 - Tests: `cargo test --release --locked` (about 106 lib + 36 integration; slow Argon2/ML-DSA tests, 4-5 min).
   Some tests need a real OS keyring. On a headless box run them under
   `dbus-run-session` with gnome-keyring unlocked (see `.github/workflows/ci.yml`).

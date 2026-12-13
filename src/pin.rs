@@ -149,7 +149,9 @@ pub fn check_pin_rules(pin: &str) -> Result<()> {
     let steps: Vec<i16> = d.windows(2).map(|w| w[1] as i16 - w[0] as i16).collect();
     let sequence = steps.iter().all(|s| *s == steps[0]) && matches!(steps[0], -1..=1);
     // Rövid ismétlődő minta: legfeljebb fél hosszú periódussal (121212, 123123, 112112).
-    let repeating = (1..=d.len() / 2).any(|p| d.len().is_multiple_of(p) && d.chunks(p).all(|c| c == &d[..p]));
+    // `%`: az `is_multiple_of` csak Rust 1.87 óta stabil, a README 1.78-at ígér.
+    #[allow(clippy::manual_is_multiple_of)]
+    let repeating = (1..=d.len() / 2).any(|p| d.len() % p == 0 && d.chunks(p).all(|c| c == &d[..p]));
     if sequence || repeating {
         return Err(anyhow!("This PIN is too easy to guess (repeated or sequential digits)"));
     }
@@ -158,7 +160,33 @@ pub fn check_pin_rules(pin: &str) -> Result<()> {
 
 // ───────────────────────── Bors és számláló-tükör (OS) ─────────────────────────
 
-#[cfg(not(target_os = "windows"))]
+/// Kulcstár nélküli build (GUI nélküli szerver): a PIN nem használható (zárt hiba).
+#[cfg(all(not(target_os = "windows"), not(feature = "keystore")))]
+mod os {
+    use super::*;
+
+    fn unavailable() -> anyhow::Error {
+        anyhow!("PIN unlock needs the OS key store; this build was made without it")
+    }
+    pub fn pepper_store(_dir: &Path, _fp: &str, _pepper: &[u8]) -> Result<()> {
+        Err(unavailable())
+    }
+    pub fn pepper_load(_dir: &Path, _fp: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        Err(unavailable())
+    }
+    pub fn pepper_delete(_dir: &Path, _fp: &str) {}
+    pub fn mirror_get(_fp: &str) -> Result<Option<(String, u32)>> {
+        Err(unavailable())
+    }
+    pub fn mirror_set(_fp: &str, _wrap_id: &str, _fails: u32) -> Result<()> {
+        Err(unavailable())
+    }
+    pub fn mirror_delete(_fp: &str) {}
+
+    pub const HAS_MIRROR: bool = false;
+}
+
+#[cfg(all(not(target_os = "windows"), feature = "keystore"))]
 mod os {
     use super::*;
     use keyring::Entry;

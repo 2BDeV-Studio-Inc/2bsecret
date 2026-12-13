@@ -5,6 +5,7 @@ use aes_gcm_siv::{
 use anyhow::{anyhow, Context, Result};
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
+#[cfg(feature = "gui")]
 use eframe::egui;
 use hkdf::Hkdf;
 use ml_kem::{
@@ -12,6 +13,7 @@ use ml_kem::{
     MlKem768,
 };
 use rand::{rngs::OsRng, RngCore};
+#[cfg(feature = "gui")]
 use rfd::FileDialog;
 use secrecy::{ExposeSecret, Secret};
 use serde::{Deserialize, Serialize};
@@ -30,15 +32,23 @@ use windows_dpapi::{decrypt_data, encrypt_data, Scope};
 
 // 1. fázis: aláíró kulcsok, névjegyek, meghívó, v6 (többcímzetteses, aláírt) formátum.
 mod cli;
+#[cfg(feature = "gui")]
 mod jobs;
+#[cfg(feature = "gui")]
 use jobs::JobResult;
 pub mod progress;
 mod sharing;
+#[cfg(feature = "gui")]
 mod sharing_ui;
+#[cfg(feature = "gui")]
 mod server_ui;
+#[cfg(feature = "gui")]
 mod ui;
+#[cfg(feature = "gui")]
 mod update_keys;
+#[cfg(feature = "gui")]
 pub mod update;
+#[cfg(feature = "gui")]
 mod update_ui;
 pub use cli::{run_cli, startup_path};
 pub use sharing::*;
@@ -47,6 +57,7 @@ pub use sharing::*;
 pub mod mailbox;
 pub mod proto;
 pub mod server;
+#[cfg(feature = "gui")]
 pub mod staff_ui;
 // Vállalati mód, 2. fázis: cégkulcs, cégkönyvtár.
 pub mod org;
@@ -54,7 +65,7 @@ pub mod totp;
 /// 3b: helyi feloldás PIN-nel (második burkolás, bors az OS-kulcstárban).
 pub mod pin;
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), feature = "keystore"))]
 use keyring::Entry as KeyringEntry;
 
 const MAGIC: &[u8; 8] = b"2BRECIP\0";
@@ -110,6 +121,7 @@ const LEGACY_FINGERPRINT_HEX_LEN: usize = 16;
 const X25519_PK_LEN: usize = 32;
 const ML_KEM_768_EK_LEN: usize = 1184;
 
+#[cfg(feature = "gui")]
 pub struct App {
     pub selected_file: Option<PathBuf>,
     pub status: String,
@@ -160,10 +172,13 @@ pub struct App {
 }
 
 /// Ennyi tétlenség után a program törli a memóriából az összes beírt jelszót.
+#[cfg(feature = "gui")]
 const AUTO_LOCK_AFTER: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 /// 3b: a PIN-nel feloldott identitás ennyi tétlenség után zárol (a 3c házirendje majd állítja).
+#[cfg(feature = "gui")]
 pub(crate) const PIN_SESSION_IDLE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
+#[cfg(feature = "gui")]
 impl Drop for App {
     fn drop(&mut self) {
         self.master_password.zeroize();
@@ -177,6 +192,7 @@ impl Drop for App {
     }
 }
 
+#[cfg(feature = "gui")]
 impl App {
     /// Van-e a memóriában bármilyen beírt jelszó, vagy feloldott identitás?
     fn has_unlocked_secrets(&self) -> bool {
@@ -379,6 +395,7 @@ impl Drop for FileCleanupGuard {
     }
 }
 
+#[cfg(feature = "gui")]
 impl Default for App {
     fn default() -> Self {
         let device_dir = default_device_dir();
@@ -423,6 +440,7 @@ impl Default for App {
     }
 }
 
+#[cfg(feature = "gui")]
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // ── Automatikus zárolás tétlenség esetén ──
@@ -440,6 +458,7 @@ impl eframe::App for App {
 }
 
 /// Mentő ablak után: ha a felhasználó kiterjesztés nélkül adta meg a nevet, hozzáfűzzük.
+#[cfg(feature = "gui")]
 pub(crate) fn ensure_ext(path: PathBuf, ext: &str) -> PathBuf {
     if path.extension().is_some() {
         path
@@ -942,12 +961,22 @@ fn unprotect_blob(protection_mode: &str, protected_b64: &str) -> Result<Zeroizin
     ))
 }
 
+#[cfg(all(not(target_os = "windows"), not(feature = "keystore")))]
+fn load_keyring_master_key(_create_if_missing: bool) -> Result<Zeroizing<Vec<u8>>> {
+    // GUI nélküli szerverbuild (`--no-default-features --features server`): nincs OS-kulcstár,
+    // így eszközidentitás sem használható. Zárt hiba, nem csendes, kulcstár nélküli tárolás.
+    Err(anyhow!(
+        "This build has no OS key store support (built without the `keystore` feature); \
+         device identities cannot be created or unlocked. Use the full desktop build."
+    ))
+}
+
 /// Betölti a keyring védelmi kulcsot. Új kulcsot CSAK akkor hoz létre, ha a
 /// bejegyzés bizonyítottan nem létezik (`NoEntry`) ÉS `create_if_missing` igaz.
 /// Bármilyen más hiba (zárolt keyring, átmeneti hiba, hozzáférési probléma)
 /// hibaként megy tovább — különben egy átmeneti hiba felülírná a meglévő
 /// kulcsot, és a hozzá tartozó identitás végleg elveszne.
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), feature = "keystore"))]
 fn load_keyring_master_key(create_if_missing: bool) -> Result<Zeroizing<Vec<u8>>> {
     let entry = KeyringEntry::new("2bsecret", "device-protection-key")
         .map_err(|e| anyhow!("Keyring access error: {e}"))?;
@@ -1348,6 +1377,7 @@ pub fn export_public_key(device_dir: &Path) -> Result<PathBuf> {
     Ok(out)
 }
 
+#[cfg(feature = "gui")]
 pub fn import_recipient_public_key(device_dir: &Path) -> Result<RecipientPublic> {
     let path = FileDialog::new()
         .add_filter("JSON", &["json"])

@@ -32,6 +32,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build
         run: cargo build --release --locked --all-targets
+      - name: Server without GUI (no desktop dependencies)
+        # A tesztszerverhez (Termux, fej nélküli gép) a szerver egui, keyring, rfd és ureq nélkül is
+        # fordul. Ez a lépés őrzi meg: ha egy asztali függőség bekerül, a build elbukik.
+        run: |
+          cargo build --release --locked --no-default-features --features server --bin twobsecret-server
+          if cargo tree -e normal --prefix none --no-default-features --features server \
+              | grep -Eq '^(eframe|egui|winit|rfd|keyring|ureq|dbus|zbus) '; then
+            echo "desktop dependency in the server-only build" >&2
+            exit 1
+          fi
       - name: Test (with a real Secret Service keyring)
         # A tesztek a rendszer kulcstárát használják (privát kulcs védelme), ezért
         # egy ideiglenes D-Bus munkamenetben, feloldott gnome-keyringgel futnak.

@@ -328,6 +328,14 @@ cargo build --release --locked
 
 A kész fájlok: `target/release/twobsecret`, `target/release/twobsecret-server`, `target/release/twobsecret-release`.
 
+**Csak a szerver, grafikus felület nélkül** (fej nélküli gép, tesztszerver, Termux): egui, OS-kulcstár, fájlválasztó és frissítő nélkül; csak C fordító kell (a `ring` miatt), grafikus rendszerkönyvtár nem.
+
+```
+cargo build --release --locked --no-default-features --features server --bin twobsecret-server
+```
+
+Ez a build csak a `twobsecret-server`-t adja, eszközidentitást (kliens) nem tud kezelni. Az alap build (`cargo build --release --locked`) és a `.deb` ettől nem változik.
+
 **`.deb` csomag** (csak Linuxon vagy WSL-ben, Windowson nem működik):
 
 ```
@@ -728,6 +736,14 @@ cargo build --release --locked
 ```
 
 Outputs: `target/release/twobsecret`, `target/release/twobsecret-server`, `target/release/twobsecret-release`.
+
+**Server only, without the graphical interface** (headless machine, test server, Termux): no egui, OS keyring, file dialog or updater; only a C compiler is needed (for `ring`), no graphics libraries.
+
+```
+cargo build --release --locked --no-default-features --features server --bin twobsecret-server
+```
+
+This build produces only `twobsecret-server` and cannot handle device identities (client). The default build (`cargo build --release --locked`) and the `.deb` are unchanged.
 
 **`.deb` package** (Linux or WSL only, does not work on Windows):
 

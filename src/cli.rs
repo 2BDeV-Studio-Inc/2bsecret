@@ -299,6 +299,7 @@ pub fn startup_path(argv: &[String]) -> Option<PathBuf> {
     argv.iter().map(PathBuf::from).find(|p| p.exists())
 }
 
+#[cfg(feature = "gui")]
 impl App {
     /// Előre kijelölt fájllal indított alkalmazás (fájlhozzárendelés, jobb klikk).
     pub fn with_selected_file(mut self, path: PathBuf) -> Self {
