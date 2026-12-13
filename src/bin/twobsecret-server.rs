@@ -42,7 +42,8 @@ COMMANDS:
 
   org init
         Create the organisation key (business mode, phase 2). Asks for a new admin
-        password; the key is stored encrypted in the data directory.
+        password (at least 16 characters, hard to guess); the key is stored encrypted
+        in the data directory.
   org status
         Organisation key fingerprint and the state of the signed directory.
   org devices
@@ -284,7 +285,7 @@ fn org_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
                     anyhow::bail!("The passwords do not match");
                 }
             }
-            twobsecret::check_password_strength(pw.as_bytes())?;
+            twobsecret::check_admin_password_strength(pw.as_bytes())?;
             let fp = org::init_org(dir, pw.as_bytes())?;
             println!("Organisation key created.\nFingerprint: {}", twobsecret::format_fingerprint(&fp));
             println!("New employee codes now carry this fingerprint. Devices enrolled earlier must be");

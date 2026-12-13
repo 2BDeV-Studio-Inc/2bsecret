@@ -778,6 +778,39 @@ pub fn check_password_strength(password: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// A cégkulcs (admin) jelszavának legkisebb hossza (3d).
+pub const MIN_ADMIN_PASSWORD_CHARS: usize = 16;
+const MIN_ADMIN_PASSWORD_ENTROPY_BITS: f64 = 80.0;
+
+/// Erős admin jelszó (3d): a cégkulcs (új kulcs, jelszócsere, export előtt). A mesterjelszó
+/// szabályai ([`check_password_strength`]), plusz legalább 16 karakter és 80 bit becsült entrópia:
+/// a kiexportált kulcsfájl egy admin gépén offline támadható. Ahogy a mesterjelszónál, a felület
+/// és a parancssor ellenőrzi, nem a kriptográfiai API.
+pub fn check_admin_password_strength(password: &[u8]) -> Result<()> {
+    check_password_strength(password)?;
+    let s = std::str::from_utf8(password).map_err(|_| anyhow!("The password must be valid UTF-8 text"))?;
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() < MIN_ADMIN_PASSWORD_CHARS {
+        return Err(anyhow!(
+            "The organisation (admin) password is too short: use at least {MIN_ADMIN_PASSWORD_CHARS} characters \
+             (a passphrase of several random words works best)"
+        ));
+    }
+    // Hosszabb ismétlődő minta is (pl. ugyanaz a szó háromszor): a mesterjelszó csak 8 karakterig nézi.
+    let max_period = chars.len() / 2;
+    if (1..=max_period).any(|p| (0..chars.len()).all(|i| chars[i] == chars[i % p])) {
+        return Err(anyhow!(
+            "The organisation (admin) password repeats itself; use several different random words"
+        ));
+    }
+    if estimate_entropy_bits(&chars) < MIN_ADMIN_PASSWORD_ENTROPY_BITS {
+        return Err(anyhow!(
+            "The organisation (admin) password is too easy to guess: make it longer (several random words work well)"
+        ));
+    }
+    Ok(())
+}
+
 /// A fingerprint mindkét publikus kulcsot (X25519 + ML-KEM-768) együtt hash-eli,
 /// hogy a kettő ne legyen szétszedhető/összekeverhető más identitás feléivel.
 pub fn fingerprint_from_public_key(x25519_pk: &[u8], ml_kem_pk: &[u8]) -> String {
@@ -2793,6 +2826,25 @@ mod phase0_tests {
     #[test]
     fn non_utf8_password_is_rejected_by_the_policy() {
         assert!(check_password_strength(&[0xff, 0xfe, 0xfd, 0xfc]).is_err());
+    }
+
+    /// 3d: erős admin jelszó = a mesterjelszó szabályai + 16 karakter + 80 bit + hosszú ismétlés tiltva.
+    #[test]
+    fn admin_password_rule_is_stricter() {
+        for weak in [
+            "short",
+            "Tq7#vLm2@Rx9$Kp", // jó mesterjelszó, de csak 15 karakter
+            "aaaaaaaaaaaaaaaaaaaaaaaa",
+            "password password password",
+            "Zebra-Lamp-91!Zebra-Lamp-91!", // 14 karakteres minta kétszer
+        ] {
+            assert!(check_admin_password_strength(weak.as_bytes()).is_err(), "should reject {weak:?}");
+        }
+        assert!(check_password_strength(b"Tq7#vLm2@Rx9$Kp").is_ok());
+        assert!(check_admin_password_strength(&[0xff, 0xfe, 0xfd, 0xfc]).is_err());
+        for strong in ["Correct-Horse-Battery-Staple-91", "a different, long admin passphrase 42"] {
+            check_admin_password_strength(strong.as_bytes()).unwrap();
+        }
     }
 
     // ── Argon2 paraméterek ──

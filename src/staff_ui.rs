@@ -150,7 +150,8 @@ impl AdminApp {
             self.err(anyhow::anyhow!("The two passwords do not match"));
             return;
         }
-        let r = crate::check_password_strength(self.org_pw.as_bytes())
+        // 3d: erős admin jelszó (legalább 16 karakter, 80 bit), mint a parancssorban.
+        let r = crate::check_admin_password_strength(self.org_pw.as_bytes())
             .and_then(|_| org::init_org(&self.dir, self.org_pw.as_bytes()));
         match r {
             Ok(fp) => {
@@ -1079,6 +1080,12 @@ mod tests {
         assert!(matches!(app.org_fp, Ok(None)));
         *app.org_pw = "short".into();
         *app.org_pw2 = "short".into();
+        app.create_org();
+        assert!(matches!(app.org_fp, Ok(None)));
+        // jó mesterjelszó, de admin jelszónak rövid (15 karakter)
+        *app.org_pw = "Tq7#vLm2@Rx9$Kp".into();
+        *app.org_pw2 = "Tq7#vLm2@Rx9$Kp".into();
+        assert!(crate::check_password_strength(app.org_pw.as_bytes()).is_ok());
         app.create_org();
         assert!(matches!(app.org_fp, Ok(None)));
         *app.org_pw = "Correct-Horse-Battery-Staple-91".into();

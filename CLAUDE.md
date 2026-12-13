@@ -30,7 +30,8 @@ keyring. Server: TLS 1.3 with SPKI pinning, enrolment codes (`2bsrv1:`), prekeys
   (`release/build-old-glibc.sh` may be run: it builds in a container and never touches keys.)
 - **Do not `git push`.** The owner pushes himself. Commits are fine when asked.
 - Do not break public APIs used by `tests/cross_platform.rs` and `tests/tests_windows_gui.rs`.
-- Password strength is enforced in the GUI and in CLI `init` only, not in the crypto API.
+- Password strength is enforced in the GUI and in CLI `init` only, not in the crypto API. The organisation (admin)
+  password has a stricter rule, `check_admin_password_strength` (16 chars, 80 bits, no repeats) for `org init` and the panel.
 - Never put passwords on the command line; use prompt, `--password-file` or `TWOBSECRET_PASSWORD_FILE`.
 - Fail closed on integrity problems (contacts seal, revocation list, manifests).
 - Keep `Cargo.lock` in sync and build with `--locked`. RustSec exceptions (webbrowser RUSTSEC-2026-0257,
