@@ -27,13 +27,16 @@
 #                    buildet fordítja, és egy ideiglenes, elszigetelt gnome-keyringet használ
 #                    (dbus-run-session), a kernel-kulcstárat (keyutils) pedig nem használja; a saját
 #                    kulcstáradhoz nem nyúl, ezt a teszt maga ellenőrzi. Termuxon nem fut.
+#   --self-test      csak a takarítás biztonsági ellenőrzése (nincs build, nincs szerver): üres, /,
+#                    a projekten belüli, a TMPDIR-en kívüli, idegen nevű, beágyazott, symlink útvonalat
+#                    nem törölhet; a tests/test_server_script.rs futtatja
 #   -h, --help       ez a súgó
 set -euo pipefail
 
 SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
-ROOT="$(cd "$(dirname "$SELF")/.." && pwd)"
+ROOT="$(cd "$(dirname "$SELF")/.." && pwd -P)"
 
-TWOFA=0; PORT=7443; PUBLIC_HOST=""; HOURS=72; BIN=""; KEEP=0; CHECK=0; CLIENT=0
+SELFTEST=0; TWOFA=0; PORT=7443; PUBLIC_HOST=""; HOURS=72; BIN=""; KEEP=0; CHECK=0; CLIENT=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --2fa) TWOFA=1; shift ;;
@@ -44,7 +47,8 @@ while [ $# -gt 0 ]; do
     --keep) KEEP=1; shift ;;
     --check) CHECK=1; shift ;;
     --client) CLIENT=1; shift ;;
-    -h|--help) sed -n '2,30p' "$SELF"; exit 0 ;;
+    --self-test) SELFTEST=1; shift ;;
+    -h|--help) sed -n '2,33p' "$SELF"; exit 0 ;;
     *) echo "Ismeretlen kapcsoló: $1 (súgó: bash scripts/test-server.sh --help)" >&2; exit 2 ;;
   esac
 done
@@ -65,8 +69,30 @@ if [ "$CLIENT" = 1 ]; then
   done
 fi
 
+# ── Biztonságos törlés: csak a saját ideiglenes mappánkat ──
+# Az ideiglenes mappák gyökere kanonikus útvonalként (TMPDIR vagy /tmp). Nem lehet üres, nem lehet /,
+# és nem lehet a projekten belül, így rossz TMPDIR-rel sem kerülhet a repóba semmi.
+tmp_root() {
+  local r="${TMPDIR:-/tmp}"
+  r="$(cd -- "$r" 2>/dev/null && pwd -P)" || return 1
+  [ -n "$r" ] && [ "$r" != "/" ] || return 1
+  case "$r/" in "$ROOT"/*) return 1 ;; esac
+  printf '%s' "$r"
+}
+# safe_rm_tmpdir MAPPA GYÖKÉR: csak akkor töröl, ha a MAPPA nem üres, közvetlenül a GYÖKÉR alatt van,
+# a neve 2bsecret-testsrv.*, létező valódi mappa (nem symlink). Különben semmit nem töröl, 1-gyel tér vissza.
+safe_rm_tmpdir() {
+  local dir="$1" root="$2" rest
+  [ -n "$dir" ] && [ -n "$root" ] && [ "$root" != "/" ] || return 1
+  case "$dir" in "$root"/2bsecret-testsrv.?*) ;; *) return 1 ;; esac
+  rest="${dir#"$root"/}"
+  case "$rest" in */*|*..*) return 1 ;; esac
+  [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
+  rm -rf -- "$dir"
+}
+
 # ── Takarítás: minden kilépési úton (Ctrl+C, hiba, normál vég) ──
-TMP=""; SRV_PID=""
+TMP=""; TMPROOT=""; SRV_PID=""
 cleanup() {
   local rc=$?
   trap - EXIT INT TERM
@@ -80,11 +106,13 @@ cleanup() {
       printf 'Az adatmappa megmaradt (--keep): %s\n' "$TMP"
       printf 'Ha már nem kell: rm -rf "%s"\n' "$TMP"
     else
-      # Csak a saját mktemp-mappánkat töröljük (név-ellenőrzéssel).
-      case "$(basename "$TMP")" in
-        2bsecret-testsrv.*) rm -rf -- "$TMP" && printf 'Ideiglenes adatmappa törölve.\n' ;;
-        *) warn "Váratlan mappanév, nem törlöm: $TMP" ;;
-      esac
+      # Csak a saját mktemp-mappánkat töröljük; minden más esetben hibával állunk meg.
+      if safe_rm_tmpdir "$TMP" "$TMPROOT"; then
+        printf 'Ideiglenes adatmappa törölve.\n'
+      else
+        printf '\033[31mHIBA: nem törlöm, mert nem a saját ideiglenes mappánk: %s\033[0m\n' "$TMP" >&2
+        rc=1
+      fi
     fi
   fi
   exit "$rc"
@@ -92,6 +120,54 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+# ── Önteszt: a takarítás semmi mást nem törölhet ──
+if [ "$SELFTEST" = 1 ]; then
+  TMPROOT="$(tmp_root)" || die "Az ideiglenes mappa (TMPDIR) nem használható"
+  base="$(mktemp -d "$TMPROOT/2bsecret-testsrv.XXXXXXXX")"
+  st_fail=0
+  st_bad() { printf '\033[31m✗ %s\033[0m\n' "$*" >&2; st_fail=1; }
+  root="$base/root"
+  mkdir -p "$root/2bsecret-testsrv.ok/sub" "$root/other.x" "$base/victim"
+  touch "$root/2bsecret-testsrv.ok/sub/keep" "$root/other.x/keep" "$base/victim/keep"
+  ln -s "$base/victim" "$root/2bsecret-testsrv.link"
+  refuse() {   # a hívásnak meg kell tagadnia, és semmi nem tűnhet el
+    if safe_rm_tmpdir "$1" "$2"; then st_bad "törölt: dir='$1' root='$2'"; fi
+    for k in "$base/victim/keep" "$root/other.x/keep" "$root/2bsecret-testsrv.ok/sub/keep"; do
+      [ -e "$k" ] || st_bad "eltűnt: $k (dir='$1' root='$2')"
+    done
+  }
+  refuse "" "$root"
+  refuse "$root/2bsecret-testsrv.ok" ""
+  refuse "/" "$root"
+  refuse "$root" "$root"
+  refuse "$root/" "$root"
+  refuse "$root/2bsecret-testsrv." "$root"
+  refuse "$base/victim" "$root"
+  refuse "$root/other.x" "$root"
+  refuse "$root/2bsecret-testsrv.ok/sub" "$root"
+  refuse "$root/2bsecret-testsrv.ok/../other.x" "$root"
+  refuse "$root/2bsecret-testsrv.link" "$root"
+  refuse "$root/2bsecret-testsrv.missing" "$root"
+  refuse "/2bsecret-testsrv.x" "/"
+  refuse "$ROOT/scripts" "$ROOT"
+  refuse "$ROOT" "$(dirname "$ROOT")"
+  [ -L "$root/2bsecret-testsrv.link" ] && [ -e "$base/victim/keep" ] || st_bad "a symlink vagy a célja sérült"
+  safe_rm_tmpdir "$root/2bsecret-testsrv.ok" "$root" || st_bad "a jó mappát nem törölte"
+  [ -e "$root/2bsecret-testsrv.ok" ] && st_bad "a jó mappa megmaradt"
+  [ -e "$base/victim/keep" ] && [ -e "$root/other.x/keep" ] || st_bad "a jó mappa törlése mást is vitt"
+  # Rossz TMPDIR: /, a projekt, a projekten belüli mappa, nem létező mappa.
+  for bad in / "$ROOT" "$ROOT/scripts" "$base/nincs-ilyen"; do
+    if ( TMPDIR="$bad"; tmp_root >/dev/null ); then st_bad "tmp_root elfogadta: $bad"; fi
+  done
+  ( TMPDIR="$base"; tmp_root >/dev/null ) || st_bad "tmp_root elutasította a jó mappát"
+  [ -f "$SELF" ] || st_bad "a szkript maga eltűnt"
+  rm -f -- "$root/2bsecret-testsrv.link"
+  safe_rm_tmpdir "$base" "$TMPROOT" || st_bad "az önteszt mappáját nem törölte: $base"
+  [ "$st_fail" = 0 ] || die "Önteszt: HIBA"
+  ok "Önteszt: a takarítás csak a saját ideiglenes mappát törli"
+  exit 0
+fi
 
 # ── 1. Bináris ──
 say "1. Szerver bináris"
@@ -135,7 +211,8 @@ ADDR="$PUBLIC_HOST:$PORT"
 # ── 3. Adatmappa, cégkulcs, dolgozók ──
 say "2. Ideiglenes szerver: $ADDR"
 umask 077
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/2bsecret-testsrv.XXXXXXXX")"
+TMPROOT="$(tmp_root)" || die "Az ideiglenes mappa (TMPDIR=${TMPDIR:-/tmp}) nem használható: létező mappa legyen, ne a /, és ne a projekten belül"
+TMP="$(mktemp -d "$TMPROOT/2bsecret-testsrv.XXXXXXXX")"
 DATA="$TMP/data"
 PWFILE="$TMP/org-password.txt"
 LOG="$TMP/server.log"
