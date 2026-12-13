@@ -90,6 +90,18 @@ pub enum Request {
     /// Az aláírt házirend (`org::policy`). Ha a kiadott változat nem nagyobb, mint `since`, a
     /// válasz test nélküli (`policy_version` = a kiadott változat): nincs változás.
     PolicyGet { since: u64 },
+    // ── 3d: távoli admin (képesség: `admin-v1`). Minden `Admin*` kérés a közös kapun megy át:
+    // MAK-belépés, aktív dolgozó, admin a `staff.json`-ban ÉS a tanúsítványban, TOTP-munkamenet,
+    // bekapcsolt távoli mód (a cégkulcs nincs a szerveren). Lásd docs/PHASE3D-PERMISSIONS.md. A
+    // válasz teste JSON (`Admin*Body`), a hossza legfeljebb `MAX_ADMIN_BODY`.
+    /// A dolgozók listája (`AdminStaffBody`).
+    AdminStaffList {},
+    /// Az eszközök, a beküldött ujjlenyomatok, a tanúsítványok és a könyvtár állapota (`AdminDevicesBody`).
+    AdminDevices {},
+    /// Az aktuális aláírt házirend és a legnagyobb kiadott változat (`AdminPolicyBody`).
+    AdminPolicyGet {},
+    /// Hány kézbesített üzenet törlődne ilyen megőrzési idő mellett (`AdminRetentionBody`).
+    AdminRetentionPreview { retention_days: u32 },
 }
 
 /// Tagsági feltöltés jelzése: üres token a feltöltői kérésekben. Ilyenkor a szerver a
@@ -194,8 +206,10 @@ pub const CAP_ORG: &str = "org-v1";
 pub const CAP_TOTP: &str = "totp-v1";
 /// Képesség: aláírt házirend (3c: `PolicyGet`).
 pub const CAP_POLICY: &str = "policy-v1";
+/// Képesség: távoli admin (3d: `Admin*` műveletek).
+pub const CAP_ADMIN: &str = "admin-v1";
 /// Amit ez a szerver a `Ping` válaszában bejelent. Új műveletcsoport = új képesség (a meglévők nem változnak).
-pub const SERVER_CAPS: &[&str] = &[CAP_ORG, CAP_TOTP, CAP_POLICY];
+pub const SERVER_CAPS: &[&str] = &[CAP_ORG, CAP_TOTP, CAP_POLICY, CAP_ADMIN];
 
 // Hibakódok (a válaszban és a kliens hibaüzeneteiben).
 pub const E_UNAUTHORIZED: &str = "unauthorized";
@@ -218,6 +232,98 @@ pub const E_TOTP_USED: &str = "totp_code_used";
 /// A cég aláírt házirendje tiltja (3c; pl. `allow_guests = false` mellett a tokenes feltöltés).
 /// A régebbi kliens általános hibát lát.
 pub const E_POLICY: &str = "policy_denied";
+/// 3d: a hívó admin, de a távoli mód ki van kapcsolva, vagy a cégkulcs a szerveren van. Csak a
+/// sikeres admin-azonosítás után jön (nem-admin ezt sem tudja meg).
+pub const E_ADMIN_DISABLED: &str = "admin_disabled";
+/// 3d: a letiltás / törlés sebességkorlátja (a kvótán felül).
+pub const E_ADMIN_RATE: &str = "admin_rate_limited";
+
+// ───────────────────────── 3d: távoli admin, válasz-testek ─────────────────────────
+
+/// Az `Admin*` válaszok testének felső korlátja.
+pub const MAX_ADMIN_BODY: u64 = 8 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AdminStaff {
+    pub id: String,
+    pub name: String,
+    pub created_unix: u64,
+    pub disabled: bool,
+    /// Admin a `staff.json`-ban (a tanúsítvány szerepköre az `AdminDevices`-ben látszik).
+    pub admin: bool,
+    pub devices: u32,
+    pub pending_until: Option<u64>,
+    /// A kétlépcsős belépés állapota: `off`, `pending`, `active`, `locked`, `broken`.
+    pub totp: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AdminStaffBody {
+    pub staff: Vec<AdminStaff>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AdminDevice {
+    pub staff_id: String,
+    pub name: String,
+    pub mailbox_id: String,
+    /// A beküldött identitás ujjlenyomata (ezt kell a dolgozóval összevetni).
+    pub fingerprint: Option<String>,
+    pub submitted_unix: Option<u64>,
+    pub approved_unix: Option<u64>,
+    /// `disabled`, `no-identity`, `pending`, `approved`, `key-changed`.
+    pub state: String,
+    pub cert_serial: Option<u64>,
+    pub cert_not_after: Option<u64>,
+    pub cert_role: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AdminPending {
+    pub name: String,
+    pub device: String,
+    pub kind: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AdminDirectory {
+    pub version: u64,
+    pub issued_unix: u64,
+    pub max_age_secs: u64,
+    pub entries: u64,
+    pub revocations: u64,
+    pub pending: Vec<AdminPending>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AdminDevicesBody {
+    pub devices: Vec<AdminDevice>,
+    /// A kiadott könyvtár állapota (`None`: még nincs kiadva, vagy érvénytelen: `directory_error`).
+    pub directory: Option<AdminDirectory>,
+    pub directory_error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AdminPolicyBody {
+    /// Az aláírt `policy.json` szövege (a panel a saját horgonyával ellenőrzi), ha van.
+    pub policy_json: Option<String>,
+    /// A valaha kiadott legnagyobb változat: az új aláírásnak ennél nagyobbnak kell lennie.
+    pub high_water: u64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AdminRetentionBody {
+    pub files: u64,
+    pub bytes: u64,
+}
 
 // ───────────────────────── Keretezés ─────────────────────────
 

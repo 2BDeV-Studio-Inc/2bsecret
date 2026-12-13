@@ -39,6 +39,9 @@ pub mod org;
 // TOTP a szerver felé (vállalati mód, 3a).
 #[path = "server_twofa.rs"]
 pub mod twofa;
+/// 3d: távoli admin (`Admin*` műveletek, közös kapu, távoli mód kapcsolója).
+#[path = "server_admin.rs"]
+pub mod admin;
 
 // ───────────────────────── Beállítások ─────────────────────────
 
@@ -277,6 +280,8 @@ pub struct ServerState {
     totp_key: Option<crate::totp::RecordKey>,
     /// 3c: az aláírt házirend (fájlváltozáskor újraolvasva és ellenőrizve).
     policy: org::PolicyCache,
+    /// 3d: a távoli admin kapu állapota (tanúsítvány-gyorsítótár, kvóta, sebességkorlát, számláló).
+    admin: admin::AdminState,
 }
 
 struct Session {
@@ -284,6 +289,9 @@ struct Session {
     authed: Option<String>,
     /// Ezen a kapcsolaton megvan-e a TOTP-munkamenet (kód vagy érvényes jegy).
     step_up: bool,
+    /// 3d: kinek a TOTP-titkával (és melyik generációjával) jött létre a munkamenet; a távoli admin
+    /// kapu ezt veti össze a mostani rekorddal (közben visszaállított 2FA = nincs munkamenet).
+    step_up_staff: Option<(String, String)>,
     challenge: Option<(String, [u8; 32])>,
     exporter: [u8; 32],
 }
@@ -665,6 +673,10 @@ impl ServerState {
                 let mid = require_owner(sess)?;
                 self.op_policy_get(&mid, since)
             }
+            Request::AdminStaffList {}
+            | Request::AdminDevices {}
+            | Request::AdminPolicyGet {}
+            | Request::AdminRetentionPreview { .. } => self.op_admin(sess, req),
         }
     }
 
@@ -1398,6 +1410,7 @@ fn serve_connection(state: Arc<ServerState>, tls_cfg: Arc<rustls::ServerConfig>,
         peer,
         authed: None,
         step_up: false,
+        step_up_staff: None,
         challenge: None,
         exporter,
     };
@@ -1517,6 +1530,7 @@ pub fn start(data_dir: &Path, listen_override: Option<&str>) -> Result<RunningSe
         tickets: Mutex::new(HashMap::new()),
         totp_key,
         policy: org::PolicyCache::default(),
+        admin: admin::AdminState::default(),
     });
     let stop = Arc::new(AtomicBool::new(false));
     let (st, sp) = (state.clone(), stop.clone());
@@ -1643,6 +1657,7 @@ fn offline_state(data_dir: &Path) -> Result<ServerState> {
         tickets: Mutex::new(HashMap::new()),
         totp_key: None,
         policy: org::PolicyCache::default(),
+        admin: admin::AdminState::default(),
     })
 }
 

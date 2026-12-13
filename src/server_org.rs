@@ -25,13 +25,16 @@ use super::*;
 use crate::org::{
     self as o, IdentityClaim, OrgCert, OrgKeyFile, OrgPublicKey, OrgSigner, RevokedCert, SignedCert,
     TrustAnchor, VerifiedSnapshot, CERT_RENEW_BEFORE_SECS, DEFAULT_MAX_DIRECTORY_AGE_SECS,
-    MAX_CLAIM_BYTES, MAX_DIRECTORY_BYTES, ROLE_MEMBER,
+    MAX_CLAIM_BYTES, MAX_DIRECTORY_BYTES, ROLE_ADMIN, ROLE_MEMBER,
 };
 use crate::org::policy::{self as pol, PolicySettings, VerifiedPolicy};
 use std::collections::HashMap;
 use std::time::SystemTime;
 
 const ORG_KEY_FILE: &str = "org.key.json";
+/// 3d: a gyökérkulcs nyilvános fele külön fájlban. Ebből ellenőriz a szerver, ha a titkos kulcs
+/// (`org.key.json`) már csak az admin gépén van (távoli mód).
+const ORG_PUB_FILE: &str = "org.pub.json";
 const POLICY_FILE: &str = "policy.json";
 /// A valaha kiadott legnagyobb házirend-változat (decimális szám). Ha a `policy.json` eltűnik vagy
 /// sérül, a változatszám akkor sem eshet vissza (a kliensek visszagörgetésnek vennék).
@@ -58,9 +61,75 @@ fn load_key_file(dir: &Path) -> Result<Option<OrgKeyFile>> {
     Ok(Some(f))
 }
 
-/// A gyökérkulcs publikus fele, ha a szerver vállalati módban van.
+fn load_pub_file(dir: &Path) -> Result<Option<OrgPublicKey>> {
+    let Some(data) = read_limited(&dir.join(ORG_PUB_FILE), 64 * 1024)? else {
+        return Ok(None);
+    };
+    let p: OrgPublicKey = serde_json::from_slice(&data)
+        .map_err(|_| anyhow!("{ORG_PUB_FILE} is damaged; refusing to continue"))?;
+    p.fingerprint()?;
+    Ok(Some(p))
+}
+
+fn write_pub_file(dir: &Path, public: &OrgPublicKey) -> Result<()> {
+    write_file_atomic(&dir.join(ORG_PUB_FILE), &serde_json::to_vec_pretty(public)?)
+}
+
+/// A gyökérkulcs publikus fele, ha a szerver vállalati módban van: a titkos kulcsfájlból, vagy
+/// (ha az már nincs a szerveren) az `org.pub.json`-ból. Ha mindkettő megvan, egyezniük kell
+/// (különben hiba: fail closed).
 pub fn org_public(dir: &Path) -> Result<Option<OrgPublicKey>> {
-    Ok(load_key_file(dir)?.map(|f| f.public))
+    match (load_key_file(dir)?, load_pub_file(dir)?) {
+        (Some(k), Some(p)) if k.public != p => {
+            Err(anyhow!("{ORG_KEY_FILE} and {ORG_PUB_FILE} name different keys; refusing to continue"))
+        }
+        (Some(k), _) => Ok(Some(k.public)),
+        (None, p) => Ok(p),
+    }
+}
+
+/// 3d: a titkos gyökérkulcs a szerver adatkönyvtárában van-e (távoli módban nem lehet).
+pub fn key_on_server(dir: &Path) -> bool {
+    dir.join(ORG_KEY_FILE).exists()
+}
+
+/// Honnan jön a titkos gyökérkulcs egy aláíráshoz.
+#[derive(Clone, Copy, Debug)]
+pub enum OrgKeySource<'a> {
+    /// A szerver adatkönyvtárából (`org.key.json`, helyi panel).
+    Server,
+    /// Egy kiexportált kulcsfájlból (az admin gépén; `--org-key FÁJL`).
+    File(&'a Path),
+}
+
+fn load_key_at(path: &Path) -> Result<OrgKeyFile> {
+    let data = read_limited(path, 64 * 1024)?
+        .ok_or_else(|| anyhow!("The organisation key file {} does not exist", path.display()))?;
+    let f: OrgKeyFile = serde_json::from_slice(&data)
+        .map_err(|_| anyhow!("{} is not an organisation key file", path.display()))?;
+    f.public.fingerprint()?;
+    Ok(f)
+}
+
+/// A kulcsfájl a forrásból; külső fájlnál ellenőrzi, hogy ennek a szervernek a kulcsa.
+fn key_from(dir: &Path, src: OrgKeySource) -> Result<OrgKeyFile> {
+    match src {
+        OrgKeySource::Server => load_key_file(dir)?.ok_or_else(|| {
+            if load_pub_file(dir).ok().flatten().is_some() {
+                anyhow!("The organisation key is not on this server; give the exported key file (--org-key FILE)")
+            } else {
+                anyhow!("This server has no organisation key yet (run `org init` first)")
+            }
+        }),
+        OrgKeySource::File(path) => {
+            let f = load_key_at(path)?;
+            let own = org_public(dir)?.ok_or_else(|| anyhow!("This server has no organisation key yet"))?;
+            if f.public != own {
+                return Err(anyhow!("{} is not this organisation's key", path.display()));
+            }
+            Ok(f)
+        }
+    }
 }
 
 /// A gyökérkulcs ujjlenyomata (ez kerül a dolgozói csatlakozási kódokba).
@@ -76,21 +145,95 @@ pub fn init_org(dir: &Path, password: &[u8]) -> Result<String> {
     if dir.join(ORG_KEY_FILE).exists() {
         return Err(anyhow!("This server already has an organisation key"));
     }
+    if load_pub_file(dir)?.is_some() {
+        return Err(anyhow!("This server already has an organisation key (kept on the admin's computer)"));
+    }
     let f = o::create_org_key(password)?;
     let fp = f.public.fingerprint()?;
     write_file_atomic_new(&dir.join(ORG_KEY_FILE), &serde_json::to_vec_pretty(&f)?)?;
+    write_pub_file(dir, &f.public)?;
     Ok(fp)
 }
 
 fn unlock(dir: &Path, password: &[u8]) -> Result<OrgSigner> {
-    let f = load_key_file(dir)?
-        .ok_or_else(|| anyhow!("This server has no organisation key yet (run `org init` first)"))?;
-    o::unlock_org_key(&f, password)
+    unlock_from(dir, OrgKeySource::Server, password)
+}
+
+fn unlock_from(dir: &Path, src: OrgKeySource, password: &[u8]) -> Result<OrgSigner> {
+    o::unlock_org_key(&key_from(dir, src)?, password)
 }
 
 /// Ellenőrzi az admin jelszót (pl. a felület a feloldás előtt).
 pub fn check_password(dir: &Path, password: &[u8]) -> Result<()> {
     unlock(dir, password).map(|_| ())
+}
+
+/// Ellenőrzi az admin jelszót egy adott kulcsforrással.
+pub fn check_password_with(dir: &Path, src: OrgKeySource, password: &[u8]) -> Result<()> {
+    unlock_from(dir, src, password).map(|_| ())
+}
+
+// ───────────────────────── 3d: a kulcs helye (export, eltávolítás, jelszócsere) ─────────────────────────
+
+fn write_new_private(path: &Path, data: &[u8]) -> Result<()> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(path)
+        .with_context(|| format!("Cannot create {} (it must not exist yet)", path.display()))?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    Ok(())
+}
+
+/// A (jelszóval titkosított) kulcsfájl másolata az admin gépére. A jelszót ellenőrzi (a másolat
+/// biztosan feloldható); az erősségét a hívó ellenőrzi ([`crate::check_admin_password_strength`]).
+/// Meglévő fájlt nem ír felül. Közben megírja az `org.pub.json`-t is (a kulcs eltávolítása után
+/// ebből ellenőriz a szerver). Vissza: az ujjlenyomat.
+pub fn export_key(dir: &Path, password: &[u8], out: &Path) -> Result<String> {
+    let _l = staff::DirLock::acquire(dir)?;
+    let f = load_key_file(dir)?.ok_or_else(|| anyhow!("The organisation key is not on this server"))?;
+    let signer = o::unlock_org_key(&f, password)?;
+    write_pub_file(dir, &f.public)?;
+    write_new_private(out, &serde_json::to_vec_pretty(&f)?)?;
+    // Visszaolvasás: a kiírt fájl ugyanaz a kulcs, és ugyanazzal a jelszóval nyílik.
+    let back = load_key_at(out)?;
+    o::unlock_org_key(&back, password).context("Self-check of the exported key failed")?;
+    Ok(signer.fingerprint)
+}
+
+/// A titkos kulcs eltávolítása a szerverről (távoli mód előfeltétele). Csak ha az `exported`
+/// fájl ugyanez a kulcs, és a jelszóval feloldható: így nem lehet véletlenül elveszíteni. A
+/// nyilvános fél (`org.pub.json`) marad. Vissza: az ujjlenyomat.
+pub fn remove_key_from_server(dir: &Path, exported: &Path, password: &[u8]) -> Result<String> {
+    let _l = staff::DirLock::acquire(dir)?;
+    let f = load_key_file(dir)?.ok_or_else(|| anyhow!("The organisation key is not on this server"))?;
+    let copy = load_key_at(exported)?;
+    if copy.public != f.public {
+        return Err(anyhow!("{} is a different key; refusing to remove this server's key", exported.display()));
+    }
+    let signer = o::unlock_org_key(&copy, password).context("The exported copy cannot be opened with this password")?;
+    write_pub_file(dir, &f.public)?;
+    fs::remove_file(dir.join(ORG_KEY_FILE)).context("Cannot remove the organisation key")?;
+    Ok(signer.fingerprint)
+}
+
+/// A kulcsfájl jelszavának cseréje (a szerveren vagy egy kiexportált fájlban). Az új jelszó
+/// erősségét a hívó ellenőrzi.
+pub fn change_key_password(dir: &Path, src: OrgKeySource, old: &[u8], new: &[u8]) -> Result<()> {
+    let _l = staff::DirLock::acquire(dir)?;
+    let f = key_from(dir, src)?;
+    let next = o::rewrap_org_key(&f, old, new)?;
+    let bytes = serde_json::to_vec_pretty(&next)?;
+    match src {
+        OrgKeySource::Server => write_file_atomic(&dir.join(ORG_KEY_FILE), &bytes),
+        OrgKeySource::File(path) => write_file_atomic(path, &bytes),
+    }
 }
 
 // ───────────────────────── Igénylések ─────────────────────────
@@ -164,6 +307,8 @@ pub(super) fn staff_certs(dir: &Path, staff_id: &str) -> Result<Vec<SignedCert>>
 struct Desired {
     staff_id: String,
     name: String,
+    /// 3d: a tanúsítvány szerepköre a `staff.json` szerint (`member` / `admin`).
+    role: &'static str,
     mailbox_id: String,
     fingerprint: String,
     claim: IdentityClaim,
@@ -177,6 +322,7 @@ fn desired(dir: &Path) -> Vec<Desired> {
             let (afp, _) = d.approved.clone()?;
             let (claim, fp) = load_claim(dir, &d.mailbox_id)?;
             (fp == afp).then_some(Desired {
+                role: if d.admin { ROLE_ADMIN } else { ROLE_MEMBER },
                 staff_id: d.staff_id,
                 name: d.name,
                 mailbox_id: d.mailbox_id,
@@ -192,7 +338,7 @@ fn desired(dir: &Path) -> Vec<Desired> {
 pub struct PendingChange {
     pub name: String,
     pub device: String,
-    /// `add`, `renew`, `rename`, `key-changed`, vagy `revoke: <ok>`.
+    /// `add`, `renew`, `rename`, `key-changed`, `role: admin|member`, vagy `revoke: <ok>`.
     pub kind: String,
 }
 
@@ -242,13 +388,16 @@ fn plan(dir: &Path, prev: Option<&VerifiedSnapshot>, now: u64) -> Plan {
             Some((c, sc)) => {
                 let same_key = c.fingerprint == d.fingerprint;
                 let same_name = c.display_name == d.name;
+                let same_role = c.role == d.role;
                 let fresh = c.not_after > now + CERT_RENEW_BEFORE_SECS;
-                if same_key && same_name && fresh {
+                if same_key && same_name && same_role && fresh {
                     p.keep.push(sc);
                     continue;
                 }
                 let kind = if !same_key {
                     "key-changed"
+                } else if !same_role {
+                    if d.role == ROLE_ADMIN { "role: admin" } else { "role: member" }
                 } else if !same_name {
                     "rename"
                 } else {
@@ -332,16 +481,18 @@ pub struct DeviceView {
     pub state: DeviceState,
     /// A kiadott, érvényes tanúsítvány (sorszám, lejárat), ha van.
     pub cert: Option<(u64, u64)>,
+    /// 3d: a kiadott tanúsítvány szerepköre (`member` / `admin`).
+    pub cert_role: Option<String>,
 }
 
 /// Az összes dolgozói eszköz, név szerint.
 pub fn list_devices(dir: &Path) -> Result<Vec<DeviceView>> {
     let published = load_published(dir, now_unix()).ok().flatten();
-    let certs: HashMap<String, (u64, u64, String)> = published
+    let certs: HashMap<String, (u64, u64, String, String)> = published
         .map(|p| {
             p.certs
                 .into_iter()
-                .map(|c| (c.device_id, (c.serial, c.not_after, c.fingerprint)))
+                .map(|c| (c.device_id, (c.serial, c.not_after, c.fingerprint, c.role)))
                 .collect()
         })
         .unwrap_or_default();
@@ -360,10 +511,9 @@ pub fn list_devices(dir: &Path) -> Result<Vec<DeviceView>> {
                     (Some(_), Some(_)) => DeviceState::KeyChanged,
                 }
             };
-            let cert = certs
-                .get(&d.mailbox_id)
-                .filter(|(_, _, fp)| Some(fp) == fingerprint.as_ref())
-                .map(|(s, na, _)| (*s, *na));
+            let issued = certs.get(&d.mailbox_id).filter(|(_, _, fp, _)| Some(fp) == fingerprint.as_ref());
+            let cert = issued.map(|(s, na, _, _)| (*s, *na));
+            let cert_role = issued.map(|(_, _, _, r)| r.clone());
             DeviceView {
                 staff_id: d.staff_id,
                 name: d.name,
@@ -373,6 +523,7 @@ pub fn list_devices(dir: &Path) -> Result<Vec<DeviceView>> {
                 fingerprint,
                 state,
                 cert,
+                cert_role,
             }
         })
         .collect();
@@ -473,7 +624,7 @@ fn publish_directory_locked(dir: &Path, signer: &OrgSigner) -> Result<DirectoryI
         .max(now.saturating_mul(1000));
     let mut certs = p.keep;
     for d in p.issue {
-        let c = o::new_cert(&org_id, &d.staff_id, &d.name, &d.mailbox_id, next_serial, now, ROLE_MEMBER, d.claim.bundle)?;
+        let c = o::new_cert(&org_id, &d.staff_id, &d.name, &d.mailbox_id, next_serial, now, d.role, d.claim.bundle)?;
         debug_assert_eq!(c.fingerprint, d.fingerprint);
         next_serial += 1;
         certs.push(o::sign_cert(signer, &c)?);
@@ -518,7 +669,12 @@ fn publish_directory_locked(dir: &Path, signer: &OrgSigner) -> Result<DirectoryI
 /// A pillanatkép újraaláírása a jelenlegi jóváhagyásokkal (letiltás, törlés, visszavonás után,
 /// vagy hogy ne legyen elavult). Admin jelszó kell.
 pub fn publish_directory(dir: &Path, password: &[u8]) -> Result<DirectoryInfo> {
-    let signer = unlock(dir, password)?;
+    publish_directory_with(dir, OrgKeySource::Server, password)
+}
+
+/// Mint a [`publish_directory`], megadott kulcsforrással (3d: `--org-key FÁJL`).
+pub fn publish_directory_with(dir: &Path, src: OrgKeySource, password: &[u8]) -> Result<DirectoryInfo> {
+    let signer = unlock_from(dir, src, password)?;
     let _l = staff::DirLock::acquire(dir)?;
     publish_locked(dir, &signer)
 }
@@ -532,7 +688,18 @@ pub fn approve_device(
     mailbox_id: &str,
     expected_fp: &str,
 ) -> Result<DirectoryInfo> {
-    let signer = unlock(dir, password)?;
+    approve_device_with(dir, OrgKeySource::Server, password, mailbox_id, expected_fp)
+}
+
+/// Mint az [`approve_device`], megadott kulcsforrással.
+pub fn approve_device_with(
+    dir: &Path,
+    src: OrgKeySource,
+    password: &[u8],
+    mailbox_id: &str,
+    expected_fp: &str,
+) -> Result<DirectoryInfo> {
+    let signer = unlock_from(dir, src, password)?;
     let _l = staff::DirLock::acquire(dir)?;
     let (_, fp) = load_claim(dir, mailbox_id)
         .ok_or_else(|| anyhow!("No valid identity was submitted from this device"))?;
@@ -548,7 +715,12 @@ pub fn approve_device(
 /// Egy eszköz visszavonása (pl. elveszett): a jóváhagyás törlődik, a tanúsítványa a
 /// visszavonási listára kerül. A dolgozó többi eszköze érintetlen.
 pub fn revoke_device(dir: &Path, password: &[u8], mailbox_id: &str) -> Result<DirectoryInfo> {
-    let signer = unlock(dir, password)?;
+    revoke_device_with(dir, OrgKeySource::Server, password, mailbox_id)
+}
+
+/// Mint a [`revoke_device`], megadott kulcsforrással.
+pub fn revoke_device_with(dir: &Path, src: OrgKeySource, password: &[u8], mailbox_id: &str) -> Result<DirectoryInfo> {
+    let signer = unlock_from(dir, src, password)?;
     let _l = staff::DirLock::acquire(dir)?;
     staff::remove_approval_locked(dir, mailbox_id)?;
     publish_locked(dir, &signer)
@@ -581,6 +753,17 @@ pub fn load_policy(dir: &Path) -> Result<Option<VerifiedPolicy>> {
     pol::verify_policy(&bytes, &anchor, now_unix())
         .map(Some)
         .context("The published organisation policy is invalid; sign it again")
+}
+
+/// A valaha kiadott legnagyobb házirend-változat (a kiadott fájl és a `policy.version` közül a
+/// nagyobb). Egy távol aláírt új házirendnek ennél nagyobbnak kell lennie (3d).
+pub fn policy_high_water(dir: &Path) -> u64 {
+    let current = policy_bytes(dir).ok().flatten().and_then(|b| pol::peek_policy_version(&b)).unwrap_or(0);
+    let hwm = fs::read_to_string(dir.join(POLICY_HWM_FILE))
+        .ok()
+        .and_then(|t| t.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    current.max(hwm)
 }
 
 /// A kiadott házirend állapota (admin nézet).
@@ -632,8 +815,13 @@ fn resign_policy_locked(dir: &Path, signer: &OrgSigner, settings: Option<PolicyS
 /// Új házirend kiadása (admin jelszó kell). A könyvtárat is újraaláírja, ha már ki van adva, hogy
 /// a pillanatkép elavulási ideje is a házirendé legyen.
 pub fn publish_policy(dir: &Path, password: &[u8], settings: PolicySettings) -> Result<PolicyInfo> {
+    publish_policy_with(dir, OrgKeySource::Server, password, settings)
+}
+
+/// Mint a [`publish_policy`], megadott kulcsforrással.
+pub fn publish_policy_with(dir: &Path, src: OrgKeySource, password: &[u8], settings: PolicySettings) -> Result<PolicyInfo> {
     settings.validate()?;
-    let signer = unlock(dir, password)?;
+    let signer = unlock_from(dir, src, password)?;
     let _l = staff::DirLock::acquire(dir)?;
     let info = resign_policy_locked(dir, &signer, Some(settings))?
         .ok_or_else(|| anyhow!("The policy could not be signed"))?;

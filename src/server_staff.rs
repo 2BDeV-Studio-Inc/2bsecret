@@ -80,7 +80,21 @@ struct StaffRec {
     /// A cégkönyvtárba jóváhagyott eszközök (2. fázis): postaláda → identitás-ujjlenyomat.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     approved: Vec<ApprovedDevice>,
+    /// 3d: szerepkör (`member` / `admin`). Admin csak akkor, ha az eszköz tanúsítványa is `admin`
+    /// (azt a cégkulcs írja alá); a lefokozás itt azonnal hat.
+    #[serde(default = "member_role", skip_serializing_if = "is_member_role")]
+    role: String,
 }
+
+fn member_role() -> String {
+    ROLE_MEMBER.to_string()
+}
+
+fn is_member_role(r: &String) -> bool {
+    r == ROLE_MEMBER
+}
+
+use crate::org::{ROLE_ADMIN, ROLE_MEMBER};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct ApprovedDevice {
@@ -106,6 +120,9 @@ pub struct StaffView {
     pub devices: usize,
     /// Ha van még fel nem használt, érvényes kód: lejárata.
     pub pending_until: Option<u64>,
+    /// 3d: admin szerepkör a `staff.json`-ban (a távoli admin műveletekhez az eszköz
+    /// tanúsítványának is `admin`-nak kell lennie).
+    pub admin: bool,
 }
 
 impl StaffView {
@@ -181,6 +198,7 @@ pub fn list_staff(dir: &Path) -> Result<Vec<StaffView>> {
             name: s.name.clone(),
             created_unix: s.created_unix,
             disabled: s.disabled,
+            admin: s.role == ROLE_ADMIN,
             devices: s.mailboxes.iter().filter(|m| mailbox_exists(dir, m)).count(),
             pending_until: ef
                 .tokens
@@ -214,6 +232,7 @@ pub fn add_staff(dir: &Path, name: &str, ttl_secs: u64) -> Result<(StaffView, St
         disabled: false,
         mailboxes: Vec::new(),
         approved: Vec::new(),
+        role: member_role(),
     });
     save_staff(dir, &sf)?;
     drop(_l);
@@ -275,6 +294,26 @@ pub fn set_disabled(dir: &Path, staff_id: &str, disabled: bool) -> Result<()> {
         }
     }
     save_staff(dir, &sf)
+}
+
+/// 3d: szerepkör beállítása (helyben: parancssor, helyi panel). Az előléptetés a könyvtár
+/// következő aláírásával hat (új, `admin` szerepű tanúsítvány); a lefokozás azonnal, mert a
+/// távoli kapu a `staff.json`-t ÉS a tanúsítványt is nézi.
+pub fn set_role(dir: &Path, staff_id: &str, admin: bool) -> Result<()> {
+    let _l = DirLock::acquire(dir)?;
+    let mut sf = load_staff(dir);
+    let s = sf
+        .staff
+        .iter_mut()
+        .find(|s| s.id == staff_id)
+        .ok_or_else(|| anyhow!("No such employee"))?;
+    s.role = if admin { ROLE_ADMIN } else { ROLE_MEMBER }.to_string();
+    save_staff(dir, &sf)
+}
+
+/// 3d: admin-e a dolgozó a `staff.json` szerint (aktív is kell legyen).
+pub(super) fn is_admin(dir: &Path, staff_id: &str) -> bool {
+    load_staff(dir).staff.iter().any(|s| s.id == staff_id && !s.disabled && s.role == ROLE_ADMIN)
 }
 
 /// Dolgozó végleges törlése: a kódjai és a postaládái is törlődnek.
@@ -399,6 +438,8 @@ pub(super) struct StaffDevice {
     pub mailbox_id: String,
     /// A jóváhagyott identitás ujjlenyomata és ideje, ha van.
     pub approved: Option<(String, u64)>,
+    /// 3d: admin szerepkör a `staff.json`-ban.
+    pub admin: bool,
 }
 
 /// Az összes dolgozó összes létező postaládája.
@@ -411,6 +452,7 @@ pub(super) fn staff_devices(dir: &Path) -> Vec<StaffDevice> {
                 staff_id: s.id.clone(),
                 name: s.name.clone(),
                 staff_disabled: s.disabled || mailbox_is_disabled(dir, mid),
+                admin: s.role == ROLE_ADMIN,
                 mailbox_id: mid.clone(),
                 approved: s
                     .approved

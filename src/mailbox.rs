@@ -4117,4 +4117,8 @@ mod phase2_tests {
         st.emulate_legacy_ping(false);
     }
 
+    /// 3d-1: a távoli admin kapu és az olvasó műveletek.
+    mod admin3d {
+        include!("mailbox_admin_tests.rs");
+    }
 }

@@ -39,11 +39,23 @@ COMMANDS:
         Block / unblock all of the employee's devices.
   staff remove NAME|ID
         Delete the employee and their mailboxes.
+  staff role NAME|ID admin|member
+        Make an employee an admin of the company (3d, local only), or a member again.
+        Demotion takes effect at once; promotion after the next directory signature
+        (the device certificate must say admin too).
 
   org init
         Create the organisation key (business mode, phase 2). Asks for a new admin
         password (at least 16 characters, hard to guess); the key is stored encrypted
         in the data directory.
+  org key export --out FILE
+        Copy the (password-encrypted) organisation key to FILE, for the admin's own
+        computer (remote admin, 3d). Needs a strong admin password.
+  org key remove-from-server --exported FILE
+        Delete the organisation key from this server; only if FILE is the same key and
+        opens with the password. The public half stays (org.pub.json).
+  org key passwd [--org-key FILE] [--new-password-file FILE]
+        Change the admin password of the key (on the server, or of the exported FILE).
   org status
         Organisation key fingerprint and the state of the signed directory.
   org devices
@@ -62,7 +74,7 @@ COMMANDS:
         Also re-signs the organisation policy, if there is one.
   org policy [show]
         The signed organisation policy (phase 3c) and which side enforces each field.
-  org policy set KEY=VALUE... [--yes [--delete-expired]]
+  org policy set KEY=VALUE... [--yes [--delete-expired]] [--org-key FILE]
         Change the policy (the first `set` starts from the current behaviour), show
         the changes and sign a new version after confirmation. A shorter retention
         deletes stored messages older than that: the count is shown, and with --yes
@@ -74,7 +86,16 @@ COMMANDS:
         The policy binds honest clients; it is not DLP.
 
   The org commands that need the admin password read it from --password-file FILE
-  (first line) or $TWOBSECRET_ORG_PASSWORD_FILE, otherwise they ask for it.
+  (first line) or $TWOBSECRET_ORG_PASSWORD_FILE, otherwise they ask for it. When the
+  key is no longer on the server, the signing commands (publish, approve, revoke,
+  policy set) take it from --org-key FILE.
+
+  admin remote status
+        Remote admin (3d): switch, key location, number of admins, operation counters
+        (counts only; no names, ids or times are recorded).
+  admin remote on|off
+        Allow / stop remote admin operations. `on` is refused while the organisation
+        key is on this server.
 
 The data directory defaults to ./2bsecret-server-data (or $TWOBSECRET_SERVER_DIR).
 ";
@@ -154,6 +175,7 @@ fn real_main() -> anyhow::Result<()> {
         }
         "staff" => staff_cmd(&dir, rest)?,
         "org" => org_cmd(&dir, rest)?,
+        "admin" => admin_cmd(&dir, rest)?,
         _ => print!("{USAGE}"),
     }
     Ok(())
@@ -184,12 +206,13 @@ fn staff_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
             }
             for s in all {
                 println!(
-                    "{}  {:<28} {:<24} devices: {}  {}",
+                    "{}  {:<28} {:<24} devices: {}  {}{}",
                     &s.id[..8],
                     s.name,
                     s.status(),
                     s.devices,
-                    twofa::state_of(dir, &s.id).label()
+                    twofa::state_of(dir, &s.id).label(),
+                    if s.admin { "  ADMIN" } else { "" }
                 );
             }
         }
@@ -228,7 +251,26 @@ fn staff_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
             println!("Removed {} and their mailboxes.", s.name);
             directory_hint(dir);
         }
-        _ => println!("Usage: staff list | add NAME | code NAME | disable NAME | enable NAME | remove NAME | totp require on|off | totp reset NAME"),
+        "role" => {
+            let s = staff::find_staff(dir, &need()?)?;
+            let admin = match rest.get(2).map(String::as_str) {
+                Some("admin") => true,
+                Some("member") => false,
+                _ => anyhow::bail!("Usage: staff role NAME admin|member"),
+            };
+            staff::set_role(dir, &s.id, admin)?;
+            if admin {
+                println!(
+                    "{} is an admin in staff.json. Remote admin needs the device certificate to say admin too: \
+                     run `org publish` (it re-issues their certificates), and they need two-factor login.",
+                    s.name
+                );
+            } else {
+                println!("{} is a member again; remote admin access ended at once.", s.name);
+                directory_hint(dir);
+            }
+        }
+        _ => println!("Usage: staff list | add NAME | code NAME | disable NAME | enable NAME | remove NAME | role NAME admin|member | totp require on|off | totp reset NAME"),
     }
     Ok(())
 }
@@ -385,8 +427,9 @@ fn org_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
                 _ => anyhow::bail!("Ambiguous device id; give more characters"),
             };
             print_signing_scope(dir);
+            let key_file = org_key_file(rest);
             let pw = org_password(rest, "Organisation (admin) password: ")?;
-            let info = org::revoke_device(dir, pw.as_bytes(), &dev.mailbox_id)?;
+            let info = org::revoke_device_with(dir, key_source(&key_file), pw.as_bytes(), &dev.mailbox_id)?;
             println!(
                 "Revoked device {} of {}. Directory version {} with {} device(s).",
                 &dev.mailbox_id[..8],
@@ -420,8 +463,9 @@ fn org_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
                     )
                 })?;
             print_signing_scope(dir);
+            let key_file = org_key_file(rest);
             let pw = org_password(rest, "Organisation (admin) password: ")?;
-            let info = org::approve_device(dir, pw.as_bytes(), &dev.mailbox_id, &want)?;
+            let info = org::approve_device_with(dir, key_source(&key_file), pw.as_bytes(), &dev.mailbox_id, &want)?;
             println!(
                 "Approved {} (device {}). Directory version {} with {} device(s).",
                 s.name,
@@ -433,11 +477,145 @@ fn org_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
         "policy" => policy_cmd(dir, &rest[1..])?,
         "publish" => {
             print_signing_scope(dir);
+            let key_file = org_key_file(rest);
             let pw = org_password(rest, "Organisation (admin) password: ")?;
-            let info = org::publish_directory(dir, pw.as_bytes())?;
+            let info = org::publish_directory_with(dir, key_source(&key_file), pw.as_bytes())?;
             println!("Directory re-signed: version {}, {} device(s), {} revoked certificate(s).", info.version, info.entries, info.revocations);
         }
-        _ => println!("Usage: org init | status | devices | certs | approve NAME --fingerprint FP | revoke DEVICE | publish | policy [show|set KEY=VALUE...]  [--password-file FILE]"),
+        "key" => key_cmd(dir, &rest[1..])?,
+        _ => println!("Usage: org init | status | devices | certs | approve NAME --fingerprint FP | revoke DEVICE | publish | policy [show|set KEY=VALUE...] | key export|remove-from-server|passwd  [--password-file FILE] [--org-key FILE]"),
+    }
+    Ok(())
+}
+
+/// `--org-key FILE`: a kiexportált kulcsfájl (ha a kulcs már nincs a szerveren).
+fn org_key_file(rest: &[String]) -> Option<PathBuf> {
+    rest.iter()
+        .position(|a| a == "--org-key")
+        .and_then(|i| rest.get(i + 1))
+        .map(PathBuf::from)
+}
+
+fn key_source(f: &Option<PathBuf>) -> twobsecret::server::org::OrgKeySource<'_> {
+    match f {
+        Some(p) => twobsecret::server::org::OrgKeySource::File(p),
+        None => twobsecret::server::org::OrgKeySource::Server,
+    }
+}
+
+fn path_opt(rest: &[String], name: &str) -> anyhow::Result<PathBuf> {
+    rest.iter()
+        .position(|a| a == name)
+        .and_then(|i| rest.get(i + 1))
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow::anyhow!("{name} FILE is required"))
+}
+
+/// 3d: a cégkulcs helye (export, eltávolítás a szerverről, jelszócsere). Csak helyben.
+fn key_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
+    use twobsecret::server::org;
+    match rest.first().map(String::as_str) {
+        Some("export") => {
+            let out = path_opt(rest, "--out")?;
+            let pw = org_password(rest, "Organisation (admin) password: ")?;
+            twobsecret::check_admin_password_strength(pw.as_bytes()).map_err(|e| {
+                anyhow::anyhow!(
+                    "{e:#}. The exported key file can be attacked offline on the admin's computer: set a \
+                     stronger password first (`org key passwd`)"
+                )
+            })?;
+            let fp = org::export_key(dir, pw.as_bytes(), &out)?;
+            println!("Organisation key exported to {} (encrypted with the admin password).", out.display());
+            println!("Fingerprint: {}", twobsecret::format_fingerprint(&fp));
+            println!("Keep it on the admin's computer only. For remote admin remove it from this server next:");
+            println!("  twobsecret-server org key remove-from-server --exported {}", out.display());
+        }
+        Some("remove-from-server") => {
+            let exported = path_opt(rest, "--exported")?;
+            let pw = org_password(rest, "Organisation (admin) password: ")?;
+            let fp = org::remove_key_from_server(dir, &exported, pw.as_bytes())?;
+            println!("The organisation key ({}) was removed from this server.", twobsecret::format_fingerprint(&fp));
+            println!("Signing now needs the exported file: --org-key {}", exported.display());
+            println!("Note: on SSDs and copy-on-write file systems the old bytes may survive on disk; the key");
+            println!("stays protected by the admin password. Switch remote admin on with `admin remote on`.");
+        }
+        Some("passwd") => {
+            let key_file = org_key_file(rest);
+            let old = org_password(rest, "Current organisation (admin) password: ")?;
+            let new = match rest.iter().position(|a| a == "--new-password-file").and_then(|i| rest.get(i + 1)) {
+                Some(f) => org_password(&["--password-file".to_string(), f.clone()], "")?,
+                None => {
+                    let a = zeroize::Zeroizing::new(rpassword::prompt_password("New organisation (admin) password: ")?);
+                    let b = zeroize::Zeroizing::new(rpassword::prompt_password("Repeat the new password: ")?);
+                    if *a != *b {
+                        anyhow::bail!("The passwords do not match");
+                    }
+                    a
+                }
+            };
+            twobsecret::check_admin_password_strength(new.as_bytes())?;
+            org::change_key_password(dir, key_source(&key_file), old.as_bytes(), new.as_bytes())?;
+            println!(
+                "Admin password changed{}.",
+                key_file.as_ref().map(|p| format!(" for {}", p.display())).unwrap_or_default()
+            );
+            println!("Other copies of the key file still open with the old password; delete them.");
+        }
+        _ => println!("Usage: org key export --out FILE | remove-from-server --exported FILE | passwd [--org-key FILE] [--new-password-file FILE]"),
+    }
+    Ok(())
+}
+
+/// 3d: a távoli mód kapcsolója és a névtelen számláló. Csak helyben.
+fn admin_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
+    use twobsecret::server::admin;
+    match (rest.first().map(String::as_str), rest.get(1).map(String::as_str)) {
+        (Some("remote"), Some(v @ ("on" | "off"))) => {
+            admin::set_remote(dir, v == "on")?;
+            let st = admin::remote_status(dir)?;
+            if v == "on" {
+                println!("Remote admin is ON. Admins: {}.", st.admins);
+                if st.admins == 0 {
+                    println!("No admin yet: `staff role NAME admin`, then `org publish --org-key FILE`.");
+                }
+            } else {
+                println!("Remote admin is OFF; only this local tool and the local panel can manage the server.");
+            }
+        }
+        (Some("remote"), None | Some("status")) => {
+            let st = admin::remote_status(dir)?;
+            println!(
+                "Remote admin: {}",
+                if st.effective() {
+                    "ON"
+                } else if st.switched_on {
+                    "switched on, but NOT serving (the organisation key is on this server, or there is none)"
+                } else {
+                    "off"
+                }
+            );
+            println!(
+                "Organisation key: {}",
+                if !st.org_initialised {
+                    "none"
+                } else if st.key_on_server {
+                    "on this server"
+                } else {
+                    "not on this server (admin's computer)"
+                }
+            );
+            println!("Admins: {}", st.admins);
+            let c = admin::admin_counters(dir);
+            if c.ops.is_empty() {
+                println!("No remote admin operations counted yet.");
+            } else {
+                println!("Operations since Unix day {} (counts only):", c.since_unix_day);
+                for (op, n) in c.ops {
+                    println!("  {op:<20} ok {:<6} denied {:<6} rate-limited {}", n.ok, n.denied, n.rate_limited);
+                }
+            }
+        }
+        _ => println!("Usage: admin remote status | admin remote on | admin remote off"),
     }
     Ok(())
 }
@@ -507,7 +685,7 @@ fn policy_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
                     skip_next = false;
                     continue;
                 }
-                if a == "--password-file" {
+                if a == "--password-file" || a == "--org-key" {
                     skip_next = true;
                     continue;
                 }
@@ -580,8 +758,9 @@ fn policy_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
                     return Ok(());
                 }
             }
+            let key_file = org_key_file(rest);
             let pw = org_password(rest, "Organisation (admin) password: ")?;
-            let info = org::publish_policy(dir, pw.as_bytes(), next)?;
+            let info = org::publish_policy_with(dir, key_source(&key_file), pw.as_bytes(), next)?;
             println!("Policy signed: version {}. Clients pick it up at their next sync (every 15 minutes).", info.version);
         }
         _ => println!("Usage: org policy [show] | org policy set KEY=VALUE... [--yes] [--password-file FILE]"),

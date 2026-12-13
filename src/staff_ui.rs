@@ -63,6 +63,21 @@ pub struct AdminApp {
     policy_expiring: (usize, u64),
     /// Az admin kifejezetten tudomásul vette a törlést (enélkül nem írható alá).
     policy_delete_ack: bool,
+    // ── 3d: a cégkulcs helye, távoli mód ──
+    /// A titkos cégkulcs a szerver adatkönyvtárában van-e.
+    key_on_server: bool,
+    /// A kiexportált kulcsfájl útvonala (ha a kulcs már nincs a szerveren).
+    org_key_file: String,
+    remote: Option<server::admin::RemoteStatus>,
+    confirm_role: Option<StaffView>,
+}
+
+/// A kulcsforrás: a kiexportált fájl, vagy (ha `None`) a szerver adatkönyvtára.
+fn key_src(p: &Option<PathBuf>) -> org::OrgKeySource<'_> {
+    match p {
+        Some(p) => org::OrgKeySource::File(p),
+        None => org::OrgKeySource::Server,
+    }
 }
 
 fn now_unix() -> u64 {
@@ -111,6 +126,10 @@ impl AdminApp {
             confirm_policy: None,
             policy_expiring: (0, 0),
             policy_delete_ack: false,
+            key_on_server: false,
+            org_key_file: String::new(),
+            remote: None,
+            confirm_role: None,
         };
         a.refresh();
         a
@@ -134,6 +153,8 @@ impl AdminApp {
         self.totp_required = twofa::is_required(&self.dir);
         self.policy_info = org::policy_info(&self.dir).map_err(|e| format!("{e:#}"));
         self.twofa = self.staff.iter().map(|s| (s.id.clone(), twofa::state_of(&self.dir, &s.id))).collect();
+        self.key_on_server = org::key_on_server(&self.dir);
+        self.remote = server::admin::remote_status(&self.dir).ok();
         if self.org_pw_used.map(|t| t.elapsed() > ORG_PW_IDLE).unwrap_or(false) {
             self.forget_org_password();
         }
@@ -143,6 +164,16 @@ impl AdminApp {
         self.org_pw = Zeroizing::new(String::new());
         self.org_pw2 = Zeroizing::new(String::new());
         self.org_pw_used = None;
+    }
+
+    /// 3d: a kiexportált kulcsfájl, ha a kulcs már nincs a szerveren (különben `None`: a szerveré).
+    fn key_path(&self) -> Option<PathBuf> {
+        (!self.key_on_server).then(|| PathBuf::from(self.org_key_file.trim()))
+    }
+
+    /// Van-e mivel aláírni: jelszó, és (ha a kulcs nincs a szerveren) a kulcsfájl útvonala.
+    fn can_sign(&self) -> bool {
+        !self.org_pw.is_empty() && (self.key_on_server || !self.org_key_file.trim().is_empty())
     }
 
     fn create_org(&mut self) {
@@ -169,7 +200,8 @@ impl AdminApp {
 
     fn approve(&mut self, d: &DeviceView) {
         let Some(fp) = d.fingerprint.clone() else { return };
-        match org::approve_device(&self.dir, self.org_pw.as_bytes(), &d.mailbox_id, &fp) {
+        let kp = self.key_path();
+        match org::approve_device_with(&self.dir, key_src(&kp), self.org_pw.as_bytes(), &d.mailbox_id, &fp) {
             Ok(info) => {
                 self.org_pw_used = Some(Instant::now());
                 self.ok(format!(
@@ -183,7 +215,8 @@ impl AdminApp {
     }
 
     fn revoke(&mut self, d: &DeviceView) {
-        match org::revoke_device(&self.dir, self.org_pw.as_bytes(), &d.mailbox_id) {
+        let kp = self.key_path();
+        match org::revoke_device_with(&self.dir, key_src(&kp), self.org_pw.as_bytes(), &d.mailbox_id) {
             Ok(info) => {
                 self.org_pw_used = Some(Instant::now());
                 self.ok(format!(
@@ -199,7 +232,8 @@ impl AdminApp {
     }
 
     fn publish(&mut self) {
-        match org::publish_directory(&self.dir, self.org_pw.as_bytes()) {
+        let kp = self.key_path();
+        match org::publish_directory_with(&self.dir, key_src(&kp), self.org_pw.as_bytes()) {
             Ok(info) => {
                 self.org_pw_used = Some(Instant::now());
                 self.ok(format!("Directory re-signed: {} device(s).", info.entries));
@@ -233,7 +267,8 @@ impl AdminApp {
             self.err(anyhow::anyhow!("Confirm the deletion of the stored messages first"));
             return;
         }
-        match org::publish_policy(&self.dir, self.org_pw.as_bytes(), draft) {
+        let kp = self.key_path();
+        match org::publish_policy_with(&self.dir, key_src(&kp), self.org_pw.as_bytes(), draft) {
             Ok(info) => {
                 self.org_pw_used = Some(Instant::now());
                 self.policy_draft = None;
@@ -418,7 +453,7 @@ impl AdminApp {
                 ui.horizontal(|ui| {
                     ui.label("Admin password:");
                     ui.add(egui::TextEdit::singleline(&mut *self.org_pw).password(true).desired_width(180.0));
-                    let can = !self.org_pw.is_empty() && (n == 0 || self.policy_delete_ack);
+                    let can = self.can_sign() && (n == 0 || self.policy_delete_ack);
                     if ui.add_enabled(can, egui::Button::new("Sign policy")).clicked() {
                         self.sign_policy();
                     }
@@ -511,10 +546,34 @@ impl AdminApp {
                 }
             }
         }
+        // 3d: hol a kulcs, és a távoli mód állapota (a kapcsoló: `twobsecret-server admin remote on|off`).
+        if self.key_on_server {
+            ui.small("The organisation key is stored (encrypted) on this server.");
+        } else {
+            ui.horizontal(|ui| {
+                ui.label("Organisation key file:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.org_key_file)
+                        .hint_text("path of the exported key (org key export)")
+                        .desired_width(320.0),
+                );
+            });
+            ui.small("The key is not on this server (remote admin): signing needs the exported key file from the admin's computer.");
+        }
+        if let Some(r) = &self.remote {
+            let (color, text) = if r.effective() {
+                (green, format!("Remote admin: ON ({} admin(s)).", r.admins))
+            } else if r.switched_on {
+                (red, "Remote admin is switched on but NOT serving: the organisation key is on this server.".to_string())
+            } else {
+                (egui::Color32::GRAY, "Remote admin: off (switch: twobsecret-server admin remote on|off).".to_string())
+            };
+            ui.colored_label(color, text);
+        }
         ui.horizontal(|ui| {
             ui.label("Admin password:");
             ui.add(egui::TextEdit::singleline(&mut *self.org_pw).password(true).desired_width(180.0));
-            if ui.add_enabled(!self.org_pw.is_empty(), egui::Button::new("Re-sign directory")).clicked() {
+            if ui.add_enabled(self.can_sign(), egui::Button::new("Re-sign directory")).clicked() {
                 self.publish();
             }
             if !self.org_pw.is_empty() && ui.small_button("Forget password").clicked() {
@@ -564,7 +623,7 @@ impl AdminApp {
                     let can = matches!(d.state, DeviceState::Pending | DeviceState::KeyChanged);
                     if can
                         && ui
-                            .add_enabled(!self.org_pw.is_empty(), egui::Button::new("Approve…"))
+                            .add_enabled(self.can_sign(), egui::Button::new("Approve…"))
                             .on_disabled_hover_text("Enter the admin password first")
                             .clicked()
                     {
@@ -572,7 +631,7 @@ impl AdminApp {
                     }
                     if d.approved_unix.is_some()
                         && ui
-                            .add_enabled(!self.org_pw.is_empty(), egui::Button::new("Revoke device…"))
+                            .add_enabled(self.can_sign(), egui::Button::new("Revoke device…"))
                             .on_hover_text("For a lost or replaced device: only this device leaves the directory")
                             .on_disabled_hover_text("Enter the admin password first")
                             .clicked()
@@ -748,7 +807,14 @@ impl AdminApp {
                     ui.strong("");
                     ui.end_row();
                     for s in &self.staff {
-                        ui.label(&s.name);
+                        if s.admin {
+                            ui.horizontal(|ui| {
+                                ui.label(&s.name);
+                                ui.small("ADMIN").on_hover_text("Company admin (staff.json). Remote admin also needs an admin certificate: re-sign the directory after promoting.");
+                            });
+                        } else {
+                            ui.label(&s.name);
+                        }
                         let mut st = s.status().to_string();
                         if let (Some(u), false) = (s.pending_until, s.disabled) {
                             if s.devices == 0 {
@@ -783,6 +849,13 @@ impl AdminApp {
                             {
                                 action = Some(('f', s.clone()));
                             }
+                            let role = if s.admin { "Make member…" } else { "Make admin…" };
+                            if ui.add_enabled(!s.disabled, egui::Button::new(role))
+                                .on_hover_text("Company admin role (remote admin, phase 3d). Demotion is immediate; promotion needs a directory signature.")
+                                .clicked()
+                            {
+                                action = Some(('a', s.clone()));
+                            }
                             if ui.button("Remove…").clicked() {
                                 action = Some(('r', s.clone()));
                             }
@@ -796,6 +869,7 @@ impl AdminApp {
                 Some(('t', s)) => self.toggle(&s),
                 Some(('r', s)) => self.confirm_remove = Some((s.id, s.name)),
                 Some(('f', s)) => self.confirm_reset_2fa = Some((s.id, s.name)),
+                Some(('a', s)) => self.confirm_role = Some(s),
                 _ => {}
             }
             ui.separator();
@@ -933,6 +1007,49 @@ impl AdminApp {
             self.remove(&id, &name);
         } else if cancel {
             self.confirm_remove = None;
+        }
+
+        // 3d: szerepkör (helyben). Előléptetés: aláírás kell hozzá; lefokozás: azonnal hat.
+        let mut do_role: Option<StaffView> = None;
+        let mut cancel_role = false;
+        if let Some(s) = &self.confirm_role {
+            let title = if s.admin { format!("Make {} a member?", s.name) } else { format!("Make {} an admin?", s.name) };
+            egui::Window::new(title)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_max_width(520.0);
+                    if s.admin {
+                        ui.label(format!("{}'s remote admin access ends at once. Re-sign the directory later to issue member certificates.", s.name));
+                    } else {
+                        ui.label(format!(
+                            "{} can manage this server remotely once (1) the directory is re-signed (their device \
+                             certificates then say admin), (2) they log in with two-factor, and (3) remote admin is on.",
+                            s.name
+                        ));
+                        ui.small("An admin can see the employee list, devices and the policy, and (later) issue codes and block people. Signing always needs the organisation key and its password.");
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button(if s.admin { "Make member" } else { "Make admin" }).clicked() {
+                            do_role = Some(s.clone());
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel_role = true;
+                        }
+                    });
+                });
+        }
+        if let Some(s) = do_role {
+            self.confirm_role = None;
+            match staff::set_role(&self.dir, &s.id, !s.admin) {
+                Ok(()) if s.admin => self.ok(format!("{} is a member again.", s.name)),
+                Ok(()) => self.ok(format!("{} is an admin; re-sign the directory to issue the admin certificate.", s.name)),
+                Err(e) => self.err(e),
+            }
+            self.refresh();
+        } else if cancel_role {
+            self.confirm_role = None;
         }
 
         // 3a: Reset 2FA (elveszett telefon). Csak a személyazonosság ellenőrzése után.
@@ -1126,6 +1243,31 @@ mod tests {
         std::fs::write(data.join("policy.json"), b"{broken").unwrap();
         app.refresh();
         assert!(app.policy_info.is_err());
+        frame(&mut app);
+        // 3d: szerepkör (megerősítő ablak, ADMIN jelölés), aláírás a kiexportált kulcsfájllal
+        let anna = app.staff.iter().find(|s| s.name == "Kiss Anna").unwrap().clone();
+        app.confirm_role = Some(anna.clone());
+        frame(&mut app);
+        app.confirm_role = None;
+        staff::set_role(&data, &anna.id, true).unwrap();
+        app.refresh();
+        assert!(app.staff.iter().any(|s| s.id == anna.id && s.admin));
+        assert!(app.key_on_server && app.can_sign());
+        frame(&mut app);
+        let keys = tempfile::tempdir().unwrap();
+        let exported = keys.path().join("org.key.json");
+        org::export_key(&data, app.org_pw.as_bytes(), &exported).unwrap();
+        org::remove_key_from_server(&data, &exported, app.org_pw.as_bytes()).unwrap();
+        app.refresh();
+        assert!(!app.key_on_server && !app.can_sign(), "no key file given yet");
+        frame(&mut app);
+        app.org_key_file = exported.display().to_string();
+        assert!(app.can_sign());
+        app.publish();
+        assert!(matches!(app.status, Some((true, _))), "{:?}", app.status);
+        server::admin::set_remote(&data, true).unwrap();
+        app.refresh();
+        assert!(app.remote.as_ref().unwrap().effective());
         frame(&mut app);
         app.forget_org_password();
         assert!(app.org_pw.is_empty());

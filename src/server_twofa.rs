@@ -183,6 +183,16 @@ impl ServerState {
         staff::active_member(&self.dir, mid).is_some()
     }
 
+    /// 3d: van-e ezen a kapcsolaton érvényes TOTP-munkamenet ennek a dolgozónak, a mostani
+    /// (meg nem változott, megerősített) titkával. A kötelezőségtől független: az admin kapu mindig kéri.
+    pub(super) fn totp_session_valid(&self, sess: &Session, staff_id: &str) -> bool {
+        let Some((sid, generation)) = sess.step_up_staff.as_ref() else { return false };
+        if !sess.step_up || sid != staff_id {
+            return false;
+        }
+        matches!(load_record(&self.dir, staff_id), Ok(Some(r)) if r.confirmed && r.generation == *generation)
+    }
+
     fn totp_info(&self, sess: &Session, staff_id: Option<&str>) -> TotpInfo {
         let rec = staff_id.and_then(|s| load_record(&self.dir, s).ok().flatten());
         TotpInfo {
@@ -215,6 +225,7 @@ impl ServerState {
             },
         );
         sess.step_up = true;
+        sess.step_up_staff = Some((staff_id.to_string(), generation.to_string()));
         TotpInfo {
             required: Some(is_required(&self.dir)),
             enrolled: Some(true),
@@ -336,11 +347,11 @@ impl ServerState {
             // A dolgozó még aktív, ugyanaz, és a titka azóta nem lett visszaállítva.
             let (sid, _) = staff::active_member(&self.dir, &mid)?;
             let rec = load_record(&self.dir, &staff_id).ok()??;
-            (sid == staff_id && rec.confirmed && rec.generation == generation).then_some(())
-        })()
-        .is_some();
-        if ok {
+            (sid == staff_id && rec.confirmed && rec.generation == generation).then_some((staff_id, generation))
+        })();
+        if let Some(who) = ok {
             sess.step_up = true;
+            sess.step_up_staff = Some(who);
             reply(Response::ok())
         } else {
             self.fail(sess.peer);

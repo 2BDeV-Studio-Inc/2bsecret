@@ -196,9 +196,34 @@ pub fn create_org_key(password: &[u8]) -> Result<OrgKeyFile> {
     Ok(file)
 }
 
-/// A gyökérkulcs feloldása. Rossz jelszónál, sérült fájlnál vagy ha a titkos és a
-/// publikus fél nem illik össze, hibát ad (fail closed).
-pub fn unlock_org_key(file: &OrgKeyFile, password: &[u8]) -> Result<OrgSigner> {
+/// A gyökérkulcs jelszavának cseréje (3d): ugyanaz a kulcs, új só és új Argon2id-csomagolás. A
+/// régi jelszóval kell feloldani; az új jelszó erősségét a hívó ellenőrzi
+/// ([`crate::check_admin_password_strength`]).
+pub fn rewrap_org_key(file: &OrgKeyFile, old_password: &[u8], new_password: &[u8]) -> Result<OrgKeyFile> {
+    if new_password.is_empty() {
+        return Err(anyhow!("The organisation password cannot be empty"));
+    }
+    let seeds = unwrap_org_seeds(file, old_password)?;
+    let mut salt = [0u8; ARGON2_SALT_LEN];
+    OsRng.fill_bytes(&mut salt);
+    let (mem, time, lanes) = org_argon2_params();
+    let wrapped = wrap_with_password(seeds.as_ref(), new_password, &salt, mem, time, lanes)?;
+    let next = OrgKeyFile {
+        argon2_mem_kib: mem,
+        argon2_time_cost: time,
+        argon2_lanes: lanes,
+        salt_b64: B64.encode(salt),
+        wrapped_b64: B64.encode(wrapped),
+        ..file.clone()
+    };
+    let check = unlock_org_key(&next, new_password).context("Self-check of the re-wrapped organisation key failed")?;
+    if check.public != file.public {
+        return Err(anyhow!("Internal error: the re-wrapped key differs"));
+    }
+    Ok(next)
+}
+
+fn unwrap_org_seeds(file: &OrgKeyFile, password: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     if file.format != ORG_KEY_FORMAT || file.version != ORG_KEY_VERSION {
         return Err(anyhow!("Unsupported organisation key file"));
     }
@@ -219,6 +244,13 @@ pub fn unlock_org_key(file: &OrgKeyFile, password: &[u8]) -> Result<OrgSigner> {
         file.argon2_lanes,
     )
     .map_err(|_| anyhow!("Wrong organisation password (or the key file is damaged)"))?;
+    Ok(Zeroizing::new(seeds.to_vec()))
+}
+
+/// A gyökérkulcs feloldása. Rossz jelszónál, sérült fájlnál vagy ha a titkos és a
+/// publikus fél nem illik össze, hibát ad (fail closed).
+pub fn unlock_org_key(file: &OrgKeyFile, password: &[u8]) -> Result<OrgSigner> {
+    let seeds = unwrap_org_seeds(file, password)?;
     let pubs = crate::sharing::signing_public_from_seeds(&seeds)?;
     if B64.encode(&pubs.ed25519) != file.public.ed25519_b64
         || B64.encode(&pubs.ml_dsa) != file.public.ml_dsa_b64
