@@ -1,0 +1,161 @@
+name: Test builds (Windows, macOS)
+
+# TESZTBUILD, nem kiadás: csak kézzel indítható (Actions → "Test builds" → Run workflow).
+# Nincs titok, nincs aláírás, nincs latest.json, nincs feltöltés a CDN-re vagy a Releases-be.
+# A binárisok 7 napig letölthetők artifactként, SHA-256 összegekkel. Leírás: docs/TESTBUILDS.md.
+# A kiadási folyamat (release/kiadas.sh, release/release.sh) ettől független.
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_tests:
+        description: "Run the test suite on each platform"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: testbuilds-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Színkód nélkül: az összegzés a teszt kimenetéből keres („... ignored”, „SKIPPED”).
+  CARGO_TERM_COLOR: never
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            exe: ".exe"
+          - name: macos-aarch64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            exe: ""
+          - name: macos-x86_64
+            # Standard (nem „larger”) x64 macOS-futtató. A címke ellenőrizve 2026-12-13-án az
+            # actions/runner-images README-jében („macOS 15 | x64 | macos-15-large, or macos-15-intel”);
+            # ugyanott van már macos-26-intel is, ha a 15-öst kivezetik.
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+            exe: ""
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Az actions/* hash-re pinelve (ez a workflow artifactot ad). Ellenőrizve 2026-12-13-án:
+      # gh api repos/actions/checkout/git/ref/tags/v4 → 11d5960… (= v4.4.0).
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build
+        id: build
+        run: >
+          cargo build --release --locked --target ${{ matrix.target }}
+          --bin twobsecret --bin twobsecret-server --bin twobsecret-admin
+
+      - name: Test
+        if: inputs.run_tests
+        # A kulcstárat igénylő tesztek maguk hagyják ki magukat, ha a futtató kulcstára nem
+        # használható („SKIPPED <teszt> (OS key store unavailable)”); az összegzés listázza őket.
+        # --nocapture: e nélkül a sikeres tesztek kimenete (így a SKIPPED sor is) elveszne.
+        run: |
+          cargo test --release --locked --target ${{ matrix.target }} -- --nocapture --color never 2>&1 \
+            | tee test-output.txt
+
+      - name: Package
+        # Elbukott teszt esetén is: a futás piros, de a build kipróbálható (az összegzés mutatja).
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          TARGET: ${{ matrix.target }}
+          EXE: ${{ matrix.exe }}
+          NAME: ${{ matrix.name }}
+        run: |
+          sum() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
+          mkdir -p dist
+          for b in twobsecret twobsecret-server twobsecret-admin; do
+            cp "target/$TARGET/release/$b$EXE" dist/
+          done
+          VERSION="$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
+          cat > dist/TESTBUILD.txt <<EOF
+          2BSecret TEST BUILD - NOT A RELEASE, NOT SIGNED
+          version (Cargo.toml): $VERSION
+          commit: $GITHUB_SHA
+          target: $TARGET
+          run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+          Instructions: docs/TESTBUILDS.md
+          EOF
+          (cd dist && sum twobsecret* TESTBUILD.txt > SHA256SUMS.txt)
+          mkdir -p upload
+          if [ "$EXE" = ".exe" ]; then
+            cp dist/* upload/
+          else
+            # tar: a futtathatósági jog megmarad (az artifact-zip elhagyná).
+            tar -czf "upload/twobsecret-testbuild-$NAME.tar.gz" -C dist .
+            cp dist/SHA256SUMS.txt upload/
+          fi
+          (cd upload && sum -- * > ../upload-sums.txt)
+
+      # gh api repos/actions/upload-artifact/git/ref/tags/v4 → ea165f8… (= v4.6.2).
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        with:
+          name: twobsecret-testbuild-${{ matrix.name }}-${{ github.sha }}
+          path: upload/
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Summary
+        if: always()
+        env:
+          NAME: ${{ matrix.name }}
+        run: |
+          {
+            echo "## $NAME"
+            echo
+            echo "Unsigned test build of \`$GITHUB_SHA\`, kept for 7 days. Not a release."
+            if [ -f dist/SHA256SUMS.txt ]; then
+              echo
+              echo "### SHA-256 (binaries)"
+              echo '```'
+              cat dist/SHA256SUMS.txt
+              echo '```'
+              echo "### SHA-256 (artifact files)"
+              echo '```'
+              cat upload-sums.txt
+              echo '```'
+            fi
+            if [ -f test-output.txt ]; then
+              echo "### Tests"
+              echo '```'
+              grep -E '^test result:' test-output.txt || echo "no test result lines"
+              echo '```'
+              echo "### Skipped at run time (OS key store unavailable on this runner)"
+              skipped="$(grep -oE 'SKIPPED [^ ]+' test-output.txt | sed 's/^SKIPPED /- /' | sort -u || true)"
+              echo "${skipped:-none}"
+              echo
+              echo "### Ignored (#[ignore])"
+              ignored="$(grep -oE 'test [^ ]+ \.\.\. ignored' test-output.txt \
+                | sed -E 's/^test ([^ ]+) \.\.\. ignored/- \1/' | sort -u || true)"
+              echo "${ignored:-none}"
+            else
+              echo
+              echo "Tests were not run."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

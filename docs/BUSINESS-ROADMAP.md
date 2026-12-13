@@ -227,6 +227,13 @@ A 3a a TOTP-titkokat a szerver TLS-kulcsából levezetett kulccsal titkosítja, 
 reprodukálható build-leírás, aláírt kiadások, incidenskezelési terv (a `KEY-MANAGEMENT.md` tapasztalataival), független külső audit
 előkészítése (hatókör, kód-összefoglaló, tesztlefedettség). A régi glibc-re épülő kiadás (Debian 12 konténer vagy `cargo-zigbuild`) itt kötelező.
 
+Teendő (felvéve 2026-12-13): a `.github/workflows/ci.yml` akcióit commit-hash-re kell pinelni, a taggel megjegyzésben, ahogy a
+`testbuilds.yml` már teszi az `actions/*` hivatkozásokkal (`actions/checkout@<sha> # v4.4.0`). A hash-t mindig `gh api
+repos/<owner>/<action>/git/ref/tags/<tag>` alapján kell ellenőrizni, annotált tagnél a mutatott commitig követve. Ugyanez kell a
+`security.yml`, a `codeql.yml` és a `fuzz.yml` hivatkozásaira, és a harmadik féltől származó akciókra is (`dtolnay/rust-toolchain`,
+`Swatinem/rust-cache`, `EmbarkStudios/cargo-deny-action`; ezek a `testbuilds.yml`-ben is még taggel szerepelnek). A frissítéshez
+Dependabot `github-actions` ökoszisztéma, hogy a pinelt hash-ek ne avuljanak el.
+
 ### 4.6 Tesztek és elfogadás
 Naplólánc: hamisítás, csonkítás, ellenőrzés. Helyreállítás: kör, küszöb, `inspect` jelzés. Gyökérváltás: régi/új kliens. Fuzz: új parserek.
 Elfogadás: pilot 3–5 valódi felhasználóval két hétig, nyitott hibák nélkül; kulcsváltás és helyreállítás próbája lejátszva egy ellenőrzött
