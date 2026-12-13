@@ -31,7 +31,7 @@ keyring. Server: TLS 1.3 with SPKI pinning, enrolment codes (`2bsrv1:`), prekeys
 - **Do not `git push`.** The owner pushes himself. Commits are fine when asked.
 - Do not break public APIs used by `tests/cross_platform.rs` and `tests/tests_windows_gui.rs`.
 - Password strength is enforced in the GUI and in CLI `init` only, not in the crypto API. The organisation (admin)
-  password has a stricter rule, `check_admin_password_strength` (16 chars, 80 bits, no repeats) for `org init` and the panel.
+  password has a stricter rule, `check_admin_password_strength` (16 chars, 80 bits, no repeats): `org init`, key export/passwd, panel.
 - Never put passwords on the command line; use prompt, `--password-file` or `TWOBSECRET_PASSWORD_FILE`.
 - Fail closed on integrity problems (contacts seal, revocation list, manifests).
 - Keep `Cargo.lock` in sync and build with `--locked`. RustSec exceptions (webbrowser RUSTSEC-2026-0257,
@@ -101,7 +101,16 @@ Plan: `docs/PHASE3-PLAN.md`. Stop points: report after each part; permission mat
   unknown_sender, fs_policy (clamp), unlock_min (master_password disables PIN; keystore_only behaves as pin, mode not
   offered yet), autolock_minutes, secure_delete_original default, max_directory_age_days, min_client_version (no send).
   CLI `twobsecret-server org policy [show|set K=V… --yes]`; admin panel *Company policy*. Honest clients, not DLP.
-Planned: groups (new v8 format, v6 caps at 64 recipients), authenticated remote admin, CSV import; phase 4 hash-chained
+- 3d remote admin: matrix APPROVED (`docs/PHASE3D-PERMISSIONS.md`, commit 7c10922), built in three stops.
+  3d-1 DONE 2026-12-13 (commits 35e52eb password rule, da1fbc9 code): `src/server_admin.rs` (`server::admin`): one gate for every `Admin*` op
+  (login → active → admin in `staff.json` AND in the device's signed cert → TOTP session bound to the secret's
+  generation → remote mode on and key NOT on server, else `admin_disabled` → quota 120/10 min); first four fail as
+  `unauthorized`. Read ops only (AdminStaffList/Devices/PolicyGet/RetentionPreview), cap `admin-v1`. `staff role`,
+  cert role from `staff.json` (`role: admin|member` pending change), `org.pub.json`, `org key export|remove-from-server|passwd`,
+  `--org-key FILE` (`OrgKeySource`), `admin remote on|off|status`, `check_admin_password_strength` (16 chars, 80 bits,
+  no repeats). No log: anonymous counts in `admin-counters.json`. Local panel: role button, key-file field, remote status.
+  Next: 3d-2 (mutating ops, step-up/new-code TOTP, rate limit), then 3d-3 (remote panel).
+Planned: groups (new v8 format, v6 caps at 64 recipients), CSV import; phase 4 hash-chained
 metadata log, optional company recovery (Shamir), hardware keys/passkeys, root rotation tooling, packaging, threat model, SBOM.
 Recovery key for the company is OPTIONAL and must be visible in the UI when on (it breaks zero-trust).
 

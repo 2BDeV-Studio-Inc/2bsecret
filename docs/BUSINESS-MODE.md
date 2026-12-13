@@ -35,7 +35,8 @@ A dolgozó megadható teljes névvel, az azonosító elejével vagy egy egyérte
 ## Biztonsági megjegyzések
 * A kód csak hash-ként van a lemezen; elveszett kódot nem lehet visszanézni, csak újat kiadni.
 * **Az admin felületnek nincs saját belépése:** aki a szerver adatkönyvtárába írhat, az rendszergazda. A
-  könyvtár legyen csak a szerver üzemeltetőjéé (`chmod 700`). Hitelesített távoli admin a 3. fázisban jön.
+  könyvtár legyen csak a szerver üzemeltetőjéé (`chmod 700`). Hitelesített távoli admin: 3d (lent), a helyi
+  admin ettől továbbra is mindenre jogosult.
 * A nyilvántartást (`staff.json`) és a kódokat (`enroll.json`) egy `admin.lock` zárfájl védi a párhuzamos
   írás ellen (szerver, parancssor, felület); a megragadt zár 20 mp után magától megszűnik.
 * A letiltás egy `disabled` jelzőfájl a postaláda mappájában; nem módosítja a `mailbox.json`-t.
@@ -414,3 +415,51 @@ Minden mező kötelező, tartományellenőrzéssel; ismeretlen mező: elutasít�
   (`allow_guests = off` mellett a tokenes feltöltésük `policy_denied`, általános hibaként látszik).
 * Régebbi szerver (`policy-v1` nélkül): a kliens nem küld `PolicyGet`-et; a meglévő házirend (ha volt) marad.
 
+
+---
+
+# 3. fázis, 3d-1: távoli admin (kapu, olvasó műveletek, a cégkulcs helye)
+
+A jogosultsági mátrix: `docs/PHASE3D-PERMISSIONS.md` (jóváhagyva 2026-12-13). A 3d-1 a közös kaput, az olvasó
+műveleteket, a távoli mód kapcsolóját és a cégkulcs áthelyezését adja. Módosító távoli művelet még nincs (3d-2), és
+távoli módú panel sincs (3d-3): a hálózati admin most csak olvasni tud.
+
+## Admin szerep
+
+* `twobsecret-server --dir D staff role NÉV admin|member` (helyben), vagy a helyi panel *Make admin… / Make member…*
+  gombja. Az admin a listában `ADMIN` jelölést kap.
+* Admin **két forrásból, ÉS kapcsolattal**: a `staff.json` `role` mezője ÉS az eszköz érvényes, `admin` szerepű
+  tanúsítványa a kiadott könyvtárban. **Előléptetés:** a következő könyvtár-aláírás (`org publish`) új, `admin`
+  szerepű tanúsítványt ad (a régi visszavonva; a függő változás `role: admin`). **Lefokozás:** a `staff.json`
+  átírása azonnal hat, aláírás nélkül is; a tanúsítvány a következő aláírásnál lesz `member`.
+* A `staff.json`-ba kézzel beírt `admin` szerep tanúsítvány nélkül semmit nem ad.
+
+## A cégkulcs helye
+
+* Új cégkulcs (`org init`, panel), jelszócsere és export: **erős admin jelszó** kell (a mesterjelszó szabályai, plusz
+  legalább 16 karakter, 80 bit becsült entrópia, nem ismétlődő minta). Gyengébb jelszavú meglévő kulcs helyben működik.
+* `org key export --out FÁJL`: a titkosított kulcsfájl másolata (0600, meglévő fájlt nem ír felül, visszaolvasva
+  ellenőrzi). Közben megírja az `org.pub.json`-t (a nyilvános felet).
+* `org key remove-from-server --exported FÁJL`: törli az `org.key.json`-t, csak ha a FÁJL ugyanaz a kulcs és a jelszóval
+  nyílik. Ezután a szerver az `org.pub.json`-ból ellenőriz; ha mindkét fájl megvan és eltér: hiba (fail closed).
+  SSD-n és copy-on-write fájlrendszeren a régi bájtok a lemezen maradhatnak; a kulcsot az admin jelszó védi.
+* `org key passwd [--org-key FÁJL] [--new-password-file FÁJL]`: jelszócsere (ugyanaz a kulcs, új só és burok). A
+  kulcs többi másolata a régi jelszóval nyílik tovább: törölni kell őket.
+* Kulcs nélkül az aláíró parancsok `--org-key FÁJL`-lal mennek (`org publish|approve|revoke|policy set`), a helyi
+  panelen pedig megjelenik az *Organisation key file* mező.
+
+## Távoli mód
+
+* `twobsecret-server admin remote on|off|status` (csak helyben). Bekapcsolni csak akkor lehet, ha van cégkulcs és az
+  **nincs a szerveren**; a futó szerver minden kérésnél újra nézi (ha a kulcs visszakerül: `admin_disabled`).
+* Képesség: `admin-v1`. Műveletek (3d-1, csak olvasás, érvényes TOTP-munkamenet kell): `AdminStaffList`,
+  `AdminDevices` (ujjlenyomatok, tanúsítványok szereppel, a könyvtár állapota), `AdminPolicyGet` (az aláírt
+  `policy.json` szövege és a legnagyobb kiadott változat; a panel a saját horgonyával ellenőrzi),
+  `AdminRetentionPreview { retention_days }` (csak darabszám és bájt).
+* A kapu sorrendje: belépés → aktív dolgozó → admin (`staff.json` ÉS tanúsítvány) → TOTP-munkamenet → távoli mód →
+  kvóta (120 kérés / 10 perc adminonként). Az első négy bármelyike hiányzik: mindig `unauthorized`, hibás próbának
+  számít. Az `admin_disabled` csak ezek után jön, így egy nem-admin azt sem tudja meg, be van-e kapcsolva a mód.
+* A TOTP-munkamenetet az admin kapu akkor is kéri, ha a TOTP nem kötelező a cégnél, és a titok generációjához köti:
+  egy közben visszaállított 2FA a nyitott kapcsolatot és a jegyet is érvényteleníti.
+* **Napló nincs:** az `admin-counters.json` csak műveletenkénti darabszámot tárol (`ok`, `denied`, `rate_limited`) és a
+  számlálás kezdőnapját; név, azonosító, postaláda, IP-cím, időpont nincs benne. Az `admin remote status` kiírja.
