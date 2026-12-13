@@ -14,10 +14,12 @@ jobs:
   fuzz:
     name: cargo-fuzz (${{ matrix.target }})
     runs-on: ubuntu-latest
+    # Időkorlát: egy beragadt célpont se fusson a GitHub 6 órás határáig (a futás maga 1 / 15 perc).
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        target: [v6_header, proto_json, invite_file]
+        target: [v6_header, proto_json, invite_file, org_formats, totp_formats, pin_formats, policy_formats]
     steps:
       - uses: actions/checkout@v4
       - name: System packages
