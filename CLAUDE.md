@@ -37,6 +37,9 @@ keyring. Server: TLS 1.3 with SPKI pinning, enrolment codes (`2bsrv1:`), prekeys
 - Keep `Cargo.lock` in sync and build with `--locked`. RustSec exceptions (webbrowser RUSTSEC-2026-0257,
   curve25519-dalek AVX-512 RUSTSEC-2026-0620) are documented in `.cargo/audit.toml` / `deny.toml`.
 - Binaries and release artefacts are not committed (`.gitignore`): no `*.deb`, `release-out/`, keys, `*.pem`.
+- **Design rule (scaling):** new server-side state (file, marker, in-memory table, cache, counter) goes into the
+  "Megosztott állapot" table of `docs/SCALING.md` in the SAME commit, all four columns filled; if it cannot be shared
+  between instances, say so there with the way out. Multi-instance work itself is phase 5 (roadmap), owner approval only.
 
 ## Update signing key (important state)
 - `src/update_keys.rs` (`UPDATE_KEYS`) holds only the NEW public key since 0.8.4. The old release key leaked

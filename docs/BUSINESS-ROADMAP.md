@@ -1,4 +1,4 @@
-# Vállalati mód: 2., 3. és 4. fázis (megvalósítási terv Claude Code-nak)
+# Vállalati mód: 2., 3., 4. és 5. fázis (megvalósítási terv Claude Code-nak)
 
 Állapot: az **1. fázis kész** (0.8.5): dolgozók felvétele névvel, egyszer használatos kód, letiltás/törlés,
 `twobsecret-admin` (helyi), `server staff ...` parancsok, `admin.lock`. Lásd `docs/BUSINESS-MODE.md`.
@@ -243,6 +243,38 @@ Dependabot `github-actions` ökoszisztéma, hogy a pinelt hash-ek ne avuljanak e
 Naplólánc: hamisítás, csonkítás, ellenőrzés. Helyreállítás: kör, küszöb, `inspect` jelzés. Gyökérváltás: régi/új kliens. Fuzz: új parserek.
 Elfogadás: pilot 3–5 valódi felhasználóval két hétig, nyitott hibák nélkül; kulcsváltás és helyreállítás próbája lejátszva egy ellenőrzött
 "tűzgyakorlatban".
+
+---
+
+## 5. fázis: skálázás (több szerverpéldány) — VÁZLAT, nem indult
+
+Csak a tulajdonos külön jóváhagyására, a 4. fázis után. A mostani szerver egy példányra készül (egy adatkönyvtár,
+egy metaadat-mutex, memóriabeli jegyek és számlálók). Az állapot teljes listája és a példányonkénti következmények:
+`docs/SCALING.md` („Megosztott állapot”).
+
+### 5.0 Szabály addig is (minden fázisra)
+Új szerveroldali állapot csak a `docs/SCALING.md` táblázatába jegyezve kerülhet be, ugyanabban a commitban; ha több
+példánynál nem osztható meg, ki kell mondani, és meg kell adni az irányt. Így a 3d–3f és a 4. fázis nem nehezíti meg utólag
+a skálázást.
+
+### 5.1 Metaadat-tár
+A „közös, írt” állapot adatbázisba (vagy atomi átnevezést és megbízható zárat adó tárolóra). Az egyszer használatos dolgok
+(előkulcs, beléptető kód, TOTP-időlépés) feltételes, „csak ha még megvan” frissítéssel, hogy két példány ne használja kétszer.
+Migráció a meglévő adatkönyvtárból, visszaúttal.
+
+### 5.2 Közös korlátok
+IP-fék, admin-kvóta, TOTP-hibaszámláló egy helyen; különben a példányszámmal szorzódnak.
+
+### 5.3 Munkamenetek
+TOTP-jegyek közös tárban (csak hash), vagy ragadós munkamenet a terheléselosztón. A kapcsolathoz kötött állapot marad.
+
+### 5.4 Fájltároló és TLS
+Titkosított blobok objektumtárban is lehetnek. Minden példány ugyanazt a TLS-kulcsot használja (SPKI-pinelés, ebből a
+TOTP-titkok kulcsa is); a rotáció a 4. fázis gyökér-/kulcsváltásával együtt.
+
+### 5.5 Tesztek és elfogadás
+Két példány közös tárral: egy kód csak egyszer váltható be, egy előkulcs csak egyszer adható ki, a kvóták és fékek nem
+szorzódnak, letiltás minden példányon azonnal hat. A kliens protokollja (`2bsp/1`) nem változik.
 
 ---
 
