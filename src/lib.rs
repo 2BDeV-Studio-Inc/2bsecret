@@ -2635,7 +2635,10 @@ mod phase0_tests {
         match protect_private_key(b"availability probe") {
             Ok(_) => true,
             Err(e) => {
-                eprintln!("SKIPPED (OS key store unavailable): {e:#}");
+                // A libtest a tesztszálat a teszt nevéről nevezi el; a testbuilds.yml
+                // összegzése ebből a sorból listázza a kihagyott teszteket.
+                let name = std::thread::current().name().unwrap_or("?").to_string();
+                eprintln!("SKIPPED {name} (OS key store unavailable): {e:#}");
                 false
             }
         }
