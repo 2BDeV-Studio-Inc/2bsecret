@@ -336,6 +336,8 @@ cargo build --release --locked --no-default-features --features server --bin two
 
 Ez a build csak a `twobsecret-server`-t adja, eszközidentitást (kliens) nem tud kezelni. Az alap build (`cargo build --release --locked`) és a `.deb` ettől nem változik.
 
+Gyors próbaszerver a helyi hálózaton (ideiglenes adatmappa, cégkulcs, két tesztdolgozó, Anna és Béla, a kódjaikkal; Ctrl+C-re leáll és mindent töröl): `bash scripts/test-server.sh` (súgó: `--help`, kötelező kétlépcsős belépéssel: `--2fa`). Csak tesztre, éles szervernek nem való.
+
 **`.deb` csomag** (csak Linuxon vagy WSL-ben, Windowson nem működik):
 
 ```
@@ -744,6 +746,8 @@ cargo build --release --locked --no-default-features --features server --bin two
 ```
 
 This build produces only `twobsecret-server` and cannot handle device identities (client). The default build (`cargo build --release --locked`) and the `.deb` are unchanged.
+
+Quick test server on the local network (temporary data directory, organisation key, two test employees, Anna and Béla, with their codes; Ctrl+C stops it and deletes everything): `bash scripts/test-server.sh` (help: `--help`; with required two-factor login: `--2fa`). For testing only, not for production.
 
 **`.deb` package** (Linux or WSL only, does not work on Windows):
 
