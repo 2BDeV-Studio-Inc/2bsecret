@@ -14,6 +14,11 @@ tempfile = "3"
 
 [dependencies.twobsecret]
 path = ".."
+# Csak a formátum-értelmezők kellenek: asztali függőség (eframe → zbus → rustix 0.37) nélkül. A régi
+# rustix 0.37 nightly fordítóval nem fordul le (rustc_layout_scalar_valid_range_start), a cargo fuzz pedig
+# nightly-t használ.
+default-features = false
+features = ["server"]
 
 # Külön workspace: a fuzz-build nem szólhat bele a fő projekt Cargo.lock-jába.
 [workspace]
