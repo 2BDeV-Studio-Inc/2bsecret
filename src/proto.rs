@@ -86,6 +86,10 @@ pub enum Request {
     TotpVerify { code: String },
     /// Korábban kapott munkamenet-jegy beváltása egy új kapcsolaton.
     AuthTicket { ticket_b64: String },
+    // ── 3c: aláírt házirend (tulajdonosi belépés kell; képesség: `policy-v1`) ──
+    /// Az aláírt házirend (`org::policy`). Ha a kiadott változat nem nagyobb, mint `since`, a
+    /// válasz test nélküli (`policy_version` = a kiadott változat): nincs változás.
+    PolicyGet { since: u64 },
 }
 
 /// Tagsági feltöltés jelzése: üres token a feltöltői kérésekben. Ilyenkor a szerver a
@@ -142,6 +146,9 @@ pub struct Response {
     /// A TOTP-műveletek válasza (csak azokban; a régi kliensek nem hívják őket).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totp: Option<TotpInfo>,
+    /// `PolicyGet`: a kiadott házirend változatszáma (csak abban a válaszban; a régi kliensek nem hívják).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_version: Option<u64>,
 }
 
 /// TOTP-állapot és -eredmény. A titok csak a `TotpEnrollBegin` válaszában van.
@@ -185,8 +192,10 @@ impl Response {
 pub const CAP_ORG: &str = "org-v1";
 /// Képesség: TOTP a szerver felé (3a: `TotpStatus`, `TotpEnrollBegin`, `TotpEnrollFinish`, `TotpVerify`, `AuthTicket`).
 pub const CAP_TOTP: &str = "totp-v1";
+/// Képesség: aláírt házirend (3c: `PolicyGet`).
+pub const CAP_POLICY: &str = "policy-v1";
 /// Amit ez a szerver a `Ping` válaszában bejelent. Új műveletcsoport = új képesség (a meglévők nem változnak).
-pub const SERVER_CAPS: &[&str] = &[CAP_ORG, CAP_TOTP];
+pub const SERVER_CAPS: &[&str] = &[CAP_ORG, CAP_TOTP, CAP_POLICY];
 
 // Hibakódok (a válaszban és a kliens hibaüzeneteiben).
 pub const E_UNAUTHORIZED: &str = "unauthorized";
@@ -206,6 +215,9 @@ pub const E_TOTP_RESET: &str = "totp_reset_needed";
 /// A kód jó, de már felhasználták (ugyanabban a 30 mp-es lépésben): a következőt kell beírni.
 /// Nem számít hibás próbának.
 pub const E_TOTP_USED: &str = "totp_code_used";
+/// A cég aláírt házirendje tiltja (3c; pl. `allow_guests = false` mellett a tokenes feltöltés).
+/// A régebbi kliens általános hibát lát.
+pub const E_POLICY: &str = "policy_denied";
 
 // ───────────────────────── Keretezés ─────────────────────────
 

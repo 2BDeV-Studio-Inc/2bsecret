@@ -346,8 +346,10 @@ impl App {
     /// Az ismeretlen feladó párbeszéd (bármelyik fülön látszik, ha kell).
     pub(crate) fn unknown_sender_ui(&mut self, ui: &mut egui::Ui) {
         let mut choice: Option<UnknownChoice> = None;
-        // Vállalati módban az ismeretlen feladó fájlja nem nyílik meg (roadmap: Refuse).
-        let enterprise = self.pending_unknown.is_some() && crate::mailbox::is_enterprise(&self.device_dir);
+        // Vállalati módban az ismeretlen feladó fájlja nem nyílik meg (roadmap: Refuse), hacsak a cég
+        // aláírt házirendje (3c, `unknown_sender = warn`) nem engedi a figyelmeztetés utáni döntést.
+        let company = self.pending_unknown.is_some() && crate::mailbox::is_enterprise(&self.device_dir);
+        let enterprise = company && self.srv.policy.refuses_unknown_sender(true);
         if let Some(u) = self.pending_unknown.as_ref().filter(|_| enterprise) {
             {
                 ui.add_space(6.0);
@@ -374,6 +376,13 @@ impl App {
                     "The signature is checked, but nobody has confirmed that this key belongs to that \
                      person. Compare the fingerprint with them on another channel.",
                 );
+                if company {
+                    ui.colored_label(
+                        WARN,
+                        "This sender is not in your company directory. Your company's policy lets you decide, \
+                         but only open the file if you were expecting it.",
+                    );
+                }
                 ui.horizontal(|ui| {
                     if ui.button("Add as contact and decrypt").clicked() {
                         choice = Some(UnknownChoice::AddAndDecrypt);

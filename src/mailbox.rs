@@ -961,6 +961,12 @@ pub fn send_via_server_opts_with(
     if recipients.is_empty() {
         return Err(anyhow!("Select at least one recipient"));
     }
+    // 3c: a cég házirendje (becsületes kliens): régi kliens nem küld; az FS csak szigorodhat.
+    let policy = effective_policy(device_dir);
+    if let Some(why) = policy.send_blocked() {
+        return Err(anyhow!(why));
+    }
+    let fs = policy.clamp_fs(fs);
     let stage = device_dir.join("outbox").join(random_hex_id());
     fs::create_dir_all(&stage)?;
     #[cfg(unix)]
@@ -1167,7 +1173,10 @@ const ORG_FILE: &str = "org.json";
 const ORG_SEAL_FILE: &str = "org.seal";
 const ORG_SNAPSHOT_FILE: &str = "org_snapshot.json";
 const ORG_SEAL_DOMAIN: &[u8] = b"2BSecret org anchor seal v1\0";
-const ORG_STATE_VERSION: u32 = 1;
+/// 3c: `version 2` (új mezők: `policy_version`, `policy`, `policy_fault`). Az 1-es állapotot
+/// betöltéskor átvesszük, a következő mentés már 2-esként írja (egyirányú: a 0.8.5 a 2-est
+/// nem olvassa).
+const ORG_STATE_VERSION: u32 = 2;
 /// A gyökér ujjlenyomata a vállalati csatlakozási kódból jön (ajánlott).
 pub const PIN_FROM_CODE: &str = "code";
 /// 1. fázisú eszköz: az ujjlenyomatot a szerver adta (TOFU); az adminnal egyeztetni kell.
@@ -1196,6 +1205,101 @@ pub struct OrgState {
     /// A saját eszköz tanúsítványa (ha az admin jóváhagyta).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own_cert: Option<crate::org::OrgCert>,
+    /// 3c: az utoljára elfogadott házirend változata (0: még nincs).
+    #[serde(default)]
+    pub policy_version: u64,
+    /// 3c: az utoljára elfogadott (a horgonnyal ellenőrzött) házirend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<StoredPolicy>,
+    /// 3c: a szerver érvénytelen házirendet küldött (vagy visszagörgetést próbált). Amíg érvényes,
+    /// újabb nem jön, ez megmarad: a meglévő házirend él, ha nincs, a szigorú alapérték.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_fault: Option<String>,
+}
+
+/// Az elfogadott házirend a helyi állapotban (a pecsét alatt).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StoredPolicy {
+    pub issued_unix: u64,
+    pub settings: crate::org::policy::PolicySettings,
+}
+
+/// Az eszközön érvényes házirend (3c). Becsületes klienseket köt, nem DLP.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EffectivePolicy {
+    /// `None`: nincs házirend (személyes mód, vagy a cég még nem adott ki): a beépített viselkedés.
+    pub settings: Option<crate::org::policy::PolicySettings>,
+    /// Az elfogadott házirend változata (0: nincs, vagy szigorú alapérték).
+    pub version: u64,
+    pub issued_unix: u64,
+    /// A házirend régebbi, mint a saját `max_directory_age_days` értéke (figyelmeztetés).
+    pub stale: bool,
+    /// Hiba (érvénytelen házirend, sérült helyi állapot): a szöveg a felületnek szól.
+    pub fault: Option<String>,
+    /// A szigorú alapérték van érvényben (hiba, és nincs korábbi érvényes házirend).
+    pub strict: bool,
+}
+
+impl EffectivePolicy {
+    fn strict_with(fault: String) -> Self {
+        EffectivePolicy {
+            settings: Some(crate::org::policy::PolicySettings::strict()),
+            fault: Some(fault),
+            strict: true,
+            ..Default::default()
+        }
+    }
+
+    /// Ismeretlen feladó fájlja nem nyílhat meg. Vállalati módban házirend nélkül is (2. fázis).
+    pub fn refuses_unknown_sender(&self, enterprise: bool) -> bool {
+        enterprise
+            && self
+                .settings
+                .as_ref()
+                .map(|s| s.unknown_sender == crate::org::policy::UnknownSender::Refuse)
+                .unwrap_or(true)
+    }
+
+    /// A választott forward secrecy szigorítása a házirendhez (lazítani soha nem lazít).
+    pub fn clamp_fs(&self, fs: ForwardSecrecy) -> ForwardSecrecy {
+        use crate::org::policy::FsPolicy;
+        match self.settings.as_ref().map(|s| s.fs_policy) {
+            Some(FsPolicy::Required) => ForwardSecrecy::Required,
+            Some(FsPolicy::Preferred) if fs == ForwardSecrecy::Off => ForwardSecrecy::Preferred,
+            _ => fs,
+        }
+    }
+
+    /// Megengedett-e a PIN-es feloldás (`unlock_min`).
+    pub fn pin_allowed(&self) -> bool {
+        self.settings
+            .as_ref()
+            .map(|s| s.unlock_min != crate::org::policy::UnlockMin::MasterPassword)
+            .unwrap_or(true)
+    }
+
+    /// A feloldott identitás tétlenségi ideje (`autolock_minutes`), ha a házirend megadja.
+    pub fn autolock_secs(&self) -> Option<u64> {
+        self.settings.as_ref().map(|s| s.autolock_minutes as u64 * 60)
+    }
+
+    /// Az „eredeti biztonságos törlése” jelölő alapértéke, ha a házirend megadja.
+    pub fn secure_delete_default(&self) -> Option<bool> {
+        self.settings.as_ref().map(|s| s.secure_delete_original)
+    }
+
+    /// Ha ez a kliens régebbi a házirend `min_client_version` értékénél: miért nem küldhet.
+    pub fn send_blocked(&self) -> Option<String> {
+        let min = &self.settings.as_ref()?.min_client_version;
+        crate::org::policy::client_older_than(env!("CARGO_PKG_VERSION"), min).then(|| {
+            format!(
+                "Your company requires app version {min} or newer for sending (this is {}). Update the \
+                 app; until then you can still receive files.",
+                env!("CARGO_PKG_VERSION")
+            )
+        })
+    }
 }
 
 impl OrgState {
@@ -1203,9 +1307,48 @@ impl OrgState {
     pub fn org_fp(&self) -> &str {
         self.anchor.org_id.as_deref().unwrap_or(&self.enrolled_fp)
     }
-    /// Elavult-e a helyi könyvtár (régebbi, mint a `max_age_secs`), vagy még nincs.
+    /// Elavult-e a helyi könyvtár (régebbi, mint a megengedett kor), vagy még nincs. A kor a
+    /// házirend `max_directory_age_days` értéke, ha van; különben a pillanatkép `max_age_secs`-e.
     pub fn stale(&self, now: u64) -> bool {
-        self.snapshot_version == 0 || now.saturating_sub(self.issued_unix) > self.max_age_secs
+        self.snapshot_version == 0 || now.saturating_sub(self.issued_unix) > self.directory_max_age_secs()
+    }
+
+    /// A könyvtár megengedett kora (3c: a házirendből; szigorú alapértéknél annak 7 napja).
+    pub fn directory_max_age_secs(&self) -> u64 {
+        self.effective_policy(0)
+            .settings
+            .map(|s| s.max_directory_age_secs())
+            .unwrap_or(self.max_age_secs)
+    }
+
+    /// Az érvényes házirend: az elfogadott; ha nincs, és hiba volt, a szigorú alapérték; ha
+    /// egyik sem, nincs (beépített viselkedés). `now = 0`: az elavulást nem számolja.
+    pub fn effective_policy(&self, now: u64) -> EffectivePolicy {
+        match (&self.policy, &self.policy_fault) {
+            (Some(p), fault) => EffectivePolicy {
+                stale: now != 0 && now.saturating_sub(p.issued_unix) > p.settings.max_directory_age_secs(),
+                settings: Some(p.settings.clone()),
+                version: self.policy_version,
+                issued_unix: p.issued_unix,
+                fault: fault.clone(),
+                strict: false,
+            },
+            (None, Some(f)) => EffectivePolicy::strict_with(f.clone()),
+            (None, None) => EffectivePolicy::default(),
+        }
+    }
+}
+
+/// Az eszközön érvényes házirend (3c). Személyes módban nincs. Vállalati módban sérült helyi
+/// állapot mellett a szigorú alapérték (fail closed, de senkit nem zár ki).
+pub fn effective_policy(device_dir: &Path) -> EffectivePolicy {
+    if !is_enterprise(device_dir) {
+        return EffectivePolicy::default();
+    }
+    match load_org_state(device_dir) {
+        Ok(Some(s)) => s.effective_policy(now_secs()),
+        Ok(None) => EffectivePolicy::default(),
+        Err(e) => EffectivePolicy::strict_with(format!("{e:#}")),
     }
 }
 
@@ -1243,8 +1386,14 @@ pub fn load_org_state(device_dir: &Path) -> Result<Option<OrgState>> {
             ))
         }
     }
-    let s: OrgState = serde_json::from_slice(&data).map_err(|_| anyhow!("{ORG_FILE} is damaged"))?;
+    let mut s: OrgState = serde_json::from_slice(&data).map_err(|_| anyhow!("{ORG_FILE} is damaged"))?;
+    // 1 → 2: a 2. fázisú állapot házirend nélkül; a következő mentés már 2-esként írja.
+    if s.version == 1 && s.policy_version == 0 && s.policy.is_none() && s.policy_fault.is_none() {
+        s.version = ORG_STATE_VERSION;
+    }
     if s.version != ORG_STATE_VERSION
+        || (s.policy_version == 0) != s.policy.is_none()
+        || s.policy.as_ref().map(|p| p.settings.validate().is_err()).unwrap_or(false)
         || s.anchor.roots.is_empty()
         || !s.anchor.roots.iter().all(|r| crate::org::is_fingerprint(r))
         || !crate::org::is_fingerprint(&s.enrolled_fp)
@@ -1307,6 +1456,9 @@ fn ensure_org_state(device_dir: &Path, profile: &ServerProfile) -> Result<OrgSta
         entries: 0,
         submitted_fp: None,
         own_cert: None,
+        policy_version: 0,
+        policy: None,
+        policy_fault: None,
     };
     save_org_state(device_dir, &s)?;
     Ok(s)
@@ -1348,6 +1500,9 @@ pub fn adopt_server_org(device_dir: &Path) -> Result<Option<String>> {
         entries: 0,
         submitted_fp: None,
         own_cert: None,
+        policy_version: 0,
+        policy: None,
+        policy_fault: None,
     };
     save_org_state(device_dir, &s)?;
     Ok(Some(fp))
@@ -1396,6 +1551,19 @@ pub struct OrgSyncReport {
     /// A saját eszköznek van érvényes tanúsítványa.
     pub own_cert: bool,
     pub merge: OrgMerge,
+    /// 3c: a házirend szinkronjának eredménye (a könyvtár sikeres szinkronja után).
+    pub policy: std::result::Result<PolicySyncReport, String>,
+}
+
+/// A házirend-szinkron eredménye.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PolicySyncReport {
+    /// A szerver ismeri-e a házirendet (`policy-v1`).
+    pub supported: bool,
+    /// Volt-e új, elfogadott házirend.
+    pub changed: bool,
+    /// Az elfogadott változat (0: nincs).
+    pub version: u64,
 }
 
 fn verify_cached_snapshot(device_dir: &Path, state: &OrgState, now: u64) -> Result<Option<crate::org::VerifiedSnapshot>> {
@@ -1458,6 +1626,7 @@ pub fn sync_org_directory(device_dir: &Path) -> Result<OrgSyncReport> {
             stale: state.stale(now),
             own_cert: state.own_cert.as_ref().map(|c| c.not_after > now).unwrap_or(false),
             merge: OrgMerge::default(),
+            policy: sync_org_policy(device_dir).map_err(|e| format!("{e:#}")),
         });
     }
     let bytes = read_body(&mut inbox.conn.tls, len, crate::org::MAX_DIRECTORY_BYTES)?;
@@ -1510,15 +1679,103 @@ pub fn sync_org_directory(device_dir: &Path) -> Result<OrgSyncReport> {
         .find(|c| c.device_id == profile.mailbox_id && Some(&c.fingerprint) == own_fp.as_ref())
         .cloned();
     save_org_state(device_dir, &state)?;
+    let stale = state.stale(now);
     Ok(OrgSyncReport {
         version: v.body.version,
         issued_unix: v.body.issued_unix,
         entries: v.certs.len(),
         changed: true,
-        stale: v.stale,
+        stale,
         own_cert: state.own_cert.is_some(),
         merge,
+        policy: sync_org_policy(device_dir).map_err(|e| format!("{e:#}")),
     })
+}
+
+/// Egy a szervertől kapott házirend elfogadhatósága: aláírás a horgonnyal, és szigorúan újabb
+/// változat, mint az elfogadott (visszajátszás ellen), egyezően a bejelentettel.
+fn check_new_policy(
+    bytes: &[u8],
+    state: &OrgState,
+    announced: Option<u64>,
+    now: u64,
+) -> Result<crate::org::policy::VerifiedPolicy> {
+    let v = crate::org::policy::verify_policy(bytes, &state.anchor, now)?;
+    if v.body.version <= state.policy_version || announced != Some(v.body.version) {
+        return Err(anyhow!(
+            "The server sent an organisation policy that is not newer than the one already accepted \
+             (possible rollback)"
+        ));
+    }
+    Ok(v)
+}
+
+/// A házirend letöltése és ellenőrzése (3c). A rögzített horgonnyal ellenőrzött, szigorúan
+/// újabb házirendet fogadja el. Bármilyen hibánál a meglévő házirend marad; ha nincs, a hiba
+/// megjegyződik, és a szigorú alapérték lép életbe (soha nem lazul a hiba miatt). Ha a szerver
+/// azt mondja, nincs házirend, a meglévő akkor is marad.
+pub fn sync_org_policy(device_dir: &Path) -> Result<PolicySyncReport> {
+    let mut state = load_org_state(device_dir)?.ok_or_else(no_org_error)?;
+    if state.anchor.org_id.is_none() {
+        return Err(anyhow!("Sync the company directory before the organisation policy."));
+    }
+    let mut report = PolicySyncReport { supported: false, changed: false, version: state.policy_version };
+    let mut inbox = Inbox::open(device_dir)?;
+    if !inbox.conn.server_caps()?.iter().any(|c| c == CAP_POLICY) {
+        // Régebbi szerver: nincs házirend; a meglévő (ha volt) marad.
+        return Ok(report);
+    }
+    report.supported = true;
+    let (resp, len) = inbox.conn.call_raw(&Request::PolicyGet { since: state.policy_version }, &[])?;
+    if !resp.ok && resp.error.as_deref() == Some(E_NOT_FOUND) {
+        return Ok(report);
+    }
+    let resp = check_ok(resp)?;
+    if len == 0 {
+        return Ok(report);
+    }
+    let bytes = read_body(&mut inbox.conn.tls, len, crate::org::policy::MAX_POLICY_BYTES)?;
+    drop(inbox);
+    accept_fetched_policy(device_dir, &mut state, &bytes, resp.policy_version, now_secs())?;
+    report.changed = true;
+    report.version = state.policy_version;
+    Ok(report)
+}
+
+/// A szervertől kapott házirend-bájtok elfogadása vagy elutasítása (a hálózati résztől külön, hogy
+/// a rosszindulatú szerver minden válasza tesztelhető legyen). Elutasításnál a meglévő házirend
+/// marad, a hiba a `policy_fault`-ba kerül.
+fn accept_fetched_policy(
+    device_dir: &Path,
+    state: &mut OrgState,
+    bytes: &[u8],
+    announced: Option<u64>,
+    now: u64,
+) -> Result<()> {
+    match check_new_policy(bytes, state, announced, now) {
+        Ok(v) => {
+            state.policy_version = v.body.version;
+            state.policy = Some(StoredPolicy { issued_unix: v.body.issued_unix, settings: v.body.settings });
+            state.policy_fault = None;
+            save_org_state(device_dir, state)?;
+            Ok(())
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            if state.policy_fault.as_deref() != Some(msg.as_str()) {
+                state.policy_fault = Some(msg.clone());
+                save_org_state(device_dir, state)?;
+            }
+            Err(anyhow!(
+                "{msg}. {}",
+                if state.policy.is_some() {
+                    "The last valid company policy stays in force."
+                } else {
+                    "The strict default policy is in force until a valid one arrives."
+                }
+            ))
+        }
+    }
 }
 
 // ───────────────────────── 3a: TOTP a szerver felé ─────────────────────────
@@ -1697,7 +1954,7 @@ pub fn load_org_people(device_dir: &Path) -> Result<OrgPeople> {
     }
     let mut people: Vec<OrgPerson> = by_staff.into_values().collect();
     people.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    Ok(OrgPeople { people, own_other_devices: own_other, stale: v.stale, issued_unix: v.body.issued_unix })
+    Ok(OrgPeople { people, own_other_devices: own_other, stale: state.stale(now), issued_unix: v.body.issued_unix })
 }
 
 /// Név szerinti keresés (kis- és nagybetű nem számít, részszó is jó).
@@ -3041,6 +3298,374 @@ mod phase2_tests {
         fs::write(data.join("org.key.json"), b"{ broken").unwrap();
         assert!(staff::issue_code(&data, &staff::find_staff(&data, "Anna").unwrap().id, 600).is_err());
         assert!(sorg::publish_directory(&data, ORG_PW).is_err());
+    }
+
+    fn policy_get(p: &ServerProfile, mak: &EdSigningKey, since: u64) -> Result<(Option<u64>, Vec<u8>)> {
+        let mut inbox = Inbox::open_with(p.clone(), mak)?;
+        let (resp, len) = inbox.conn.call_raw(&Request::PolicyGet { since }, &[])?;
+        let resp = check_ok(resp)?;
+        Ok((resp.policy_version, read_body(&mut inbox.conn.tls, len, crate::org::policy::MAX_POLICY_BYTES)?))
+    }
+
+    /// 3c, szerveroldal: `PolicyGet`, a szerver által kényszerített mezők (vendégek, fájlméret,
+    /// megőrzés, TOTP-jegy), hamis és visszagörgetett `policy.json`, a könyvtár újraaláírása.
+    #[test]
+    fn org_policy_get_server_enforcement_forgery_and_rollback() {
+        use crate::org::policy::{verify_policy, PolicySettings};
+        use crate::server::org as sorg;
+        use crate::server::staff;
+        let env = Env::new(|s| s.retention_secs = 5 * 24 * 3600);
+        let data = env.data.clone();
+        let state = env.srv.as_ref().unwrap().state().clone();
+        let org_fp = sorg::init_org(&data, ORG_PW).unwrap();
+        let (_, code_a) = staff::add_staff(&data, "Kiss Anna", 3600).unwrap();
+        let (_, code_b) = staff::add_staff(&data, "Nagy Béla", 3600).unwrap();
+        let (pa, mak_a) = env.enroll_code(&code_a);
+        let (pb, mak_b) = env.enroll_code(&code_b);
+        let (outsider, mak_o) = env.mailbox();
+        let (ba, sa) = fake_identity();
+        submit(&pa, &mak_a, &claim_for(&pa.mailbox_id, &ba, &sa)).unwrap();
+        sorg::approve_device(&data, ORG_PW, &pa.mailbox_id, &ba.fingerprint().unwrap()).unwrap();
+        assert!(Conn::open(&env.addr(), &env.pins()).unwrap().server_caps().unwrap().iter().any(|c| c == CAP_POLICY));
+
+        // Házirend nélkül: not_found, és a mostani viselkedés (vendégek, config.json értékei).
+        assert!(format!("{:#}", policy_get(&pa, &mak_a, 0).unwrap_err()).contains(E_NOT_FOUND));
+        assert!(state.guests_allowed());
+        assert_eq!((state.retention_secs(), state.ticket_secs()), (5 * 24 * 3600, crate::totp::SESSION_SECS));
+        let (guest, _) = env.mailbox_ref(&pb, &mak_b);
+        let tmp = tempfile::tempdir().unwrap();
+        upload_as(&guest, None, tmp.path(), b"guest before the policy").unwrap();
+
+        // Kiadás: rossz jelszóval nem, tartományon kívüli értékkel nem.
+        let mut st = PolicySettings::initial();
+        st.allow_guests = false;
+        st.max_file_mb = 1;
+        st.retention_days = 30;
+        st.totp_every_hours = 2;
+        st.max_directory_age_days = 2;
+        assert!(sorg::publish_policy(&data, b"wrong password here!", st.clone()).is_err());
+        let mut bad = st.clone();
+        bad.totp_every_hours = 0;
+        assert!(sorg::publish_policy(&data, ORG_PW, bad).is_err());
+        let p1 = sorg::publish_policy(&data, ORG_PW, st.clone()).unwrap();
+        let p1_bytes = fs::read(data.join("policy.json")).unwrap();
+        // a könyvtár is újra lett aláírva, a házirend elavulási idejével (a 0.8.5-ös kliensnek is)
+        assert_eq!(sorg::directory_info(&data).unwrap().unwrap().max_age_secs, 2 * 24 * 3600);
+
+        // PolicyGet: dolgozónak az aláírt házirend, ellenőrizhetően; nincs változásnál üres válasz;
+        // kívülállónak nem.
+        let (ver, bytes) = policy_get(&pa, &mak_a, 0).unwrap();
+        let snap = crate::org::verify_snapshot(&fetch_dir(&pa, &mak_a).unwrap(), &anchor_for(&org_fp), now_secs()).unwrap();
+        let v = verify_policy(&bytes, &snap.anchor(), now_secs()).unwrap();
+        assert_eq!((ver, &v.body.settings), (Some(p1.version), &st));
+        let (ver2, empty) = policy_get(&pa, &mak_a, p1.version).unwrap();
+        assert!(empty.is_empty() && ver2 == Some(p1.version));
+        assert!(policy_get(&outsider, &mak_o, 0).is_err());
+
+        // A szerver kényszerít: vendégfeltöltés és új vendégtoken tiltva (policy_denied), a tagsági
+        // feltöltés megy, de legfeljebb 1 MiB; megőrzés: a kisebb (config 5 nap); jegy: 2 óra.
+        let e = format!("{:#}", upload_as(&guest, None, tmp.path(), b"guest after").unwrap_err());
+        assert!(e.contains(E_POLICY), "{e}");
+        assert!(Inbox::open_with(pb.clone(), &mak_b).unwrap().issue_upload_token().is_err());
+        let auth_a = MemberAuth { profile: pa.clone(), mak: EdSigningKey::from_bytes(&mak_a.to_bytes()) };
+        upload_as(&member_ref(&pb), Some(&auth_a), tmp.path(), b"small member file").unwrap();
+        assert!(upload_as(&member_ref(&pb), Some(&auth_a), tmp.path(), &vec![7u8; 2 * 1024 * 1024]).is_err());
+        assert_eq!(state.max_file_bytes(), 1024 * 1024);
+        assert_eq!(state.retention_secs(), 5 * 24 * 3600, "never above config.json");
+        assert_eq!(state.ticket_secs(), 2 * 3600);
+        state.reset_throttle();
+
+        // A könyvtár újraaláírása a házirendet is újraaláírja (új változat, ugyanazok a mezők).
+        sorg::publish_directory(&data, ORG_PW).unwrap();
+        let p2 = sorg::policy_info(&data).unwrap().unwrap();
+        assert!(p2.version > p1.version && p2.settings == st && !p2.stale);
+
+        // Lazítás új változattal: a vendégek újra feltölthetnek.
+        let mut st3 = st.clone();
+        st3.allow_guests = true;
+        let p3 = sorg::publish_policy(&data, ORG_PW, st3).unwrap();
+        assert!(p3.version > p2.version && state.guests_allowed());
+        // Visszagörgetés: a régi (érvényes) fájl visszaírva: a szerver a régebbit nem veszi át.
+        fs::write(data.join("policy.json"), &p1_bytes).unwrap();
+        assert!(state.guests_allowed(), "rollback ignored");
+        // ... és a dolgozó sem kap belőle újat (a változatszám kisebb, mint amit már látott).
+        assert!(policy_get(&pa, &mak_a, p3.version).unwrap().1.is_empty());
+        // Hibás aláírású (a saját kulccsal aláírt, de utólag módosított) házirend: nem töltődik be.
+        let p3_bytes = fs::read(data.join("policy.json")).unwrap();
+        let mut tampered: serde_json::Value = serde_json::from_slice(&p3_bytes).unwrap();
+        let body = tampered["body"].as_str().unwrap().replace("\"totp_every_hours\":2", "\"totp_every_hours\":72");
+        tampered["body"] = body.into();
+        fs::write(data.join("policy.json"), serde_json::to_vec(&tampered).unwrap()).unwrap();
+        assert_eq!(state.ticket_secs(), 2 * 3600, "tampered policy ignored, last valid kept");
+        assert!(sorg::policy_info(&data).is_err());
+        assert_eq!(sorg::PolicyCache::default().effective(&data).0, Some(PolicySettings::strict()));
+        // Törölt fájl egy érvényes után: az utolsó érvényes marad (nem a „nincs házirend” 12 órája).
+        fs::remove_file(data.join("policy.json")).unwrap();
+        assert_eq!(state.ticket_secs(), 2 * 3600, "deleted policy: last valid kept");
+        assert!(state.guests_allowed());
+        fs::write(data.join("policy.json"), &p3_bytes).unwrap();
+        assert_eq!(state.ticket_secs(), 2 * 3600);
+        // Hamis (idegen kulccsal aláírt) házirend: a szerver nem tölti be, az utolsó érvényes marad.
+        let evil = crate::org::unlock_org_key(&crate::org::create_org_key(ORG_PW).unwrap(), ORG_PW).unwrap();
+        let mut strict_looking = PolicySettings::initial();
+        strict_looking.allow_guests = false;
+        let forged = crate::org::policy::sign_policy(
+            &evil,
+            &crate::org::policy::new_policy_body(&org_fp, p3.version + 10, now_secs(), strict_looking),
+        )
+        .unwrap();
+        fs::write(data.join("policy.json"), &forged).unwrap();
+        assert!(state.guests_allowed(), "forged policy ignored, last valid kept");
+        assert!(sorg::policy_info(&data).is_err());
+        // Érvénytelen fájl, korábbi érvényes nélkül (pl. újraindítás után): szigorú alapérték.
+        let fresh = sorg::PolicyCache::default();
+        let (eff, msg) = fresh.effective(&data);
+        assert_eq!(eff, Some(PolicySettings::strict()));
+        assert!(msg.unwrap().contains("strict default"));
+        // Eltűnt fájl: az utolsó érvényes marad (nem lazul a „nincs házirend” felé).
+        fs::remove_file(data.join("policy.json")).unwrap();
+        assert_eq!(fresh.effective(&data).0, Some(PolicySettings::strict()));
+        // A szigorú alapérték semmiből nem zár ki: egy érvénytelen házirenddel induló szerver (nincs
+        // korábbi érvényes) a vendég- és a tagsági feltöltést is fogadja, a fájlméret a config.json-é.
+        fs::write(data.join("policy.json"), &forged).unwrap();
+        let srv2 = server::start(&data, Some("127.0.0.1:0")).unwrap();
+        let st2 = srv2.state().clone();
+        assert!(st2.guests_allowed() && st2.max_file_bytes() == server::load_settings(&data).unwrap().max_file_bytes);
+        assert_eq!(st2.retention_secs(), 5 * 24 * 3600);
+        let port = srv2.addr.port();
+        let mut guest2 = guest.clone();
+        guest2.addr = format!("127.0.0.1:{port}");
+        let mut bela_member = member_ref(&pb);
+        bela_member.addr = guest2.addr.clone();
+        let mut pa2 = pa.clone();
+        pa2.addr = guest2.addr.clone();
+        let auth_a2 = MemberAuth { profile: pa2, mak: EdSigningKey::from_bytes(&mak_a.to_bytes()) };
+        upload_as(&guest2, None, tmp.path(), b"guest with a strict server").unwrap();
+        upload_as(&bela_member, Some(&auth_a2), tmp.path(), b"member with a strict server").unwrap();
+        srv2.stop();
+        fs::remove_file(data.join("policy.json")).unwrap();
+        // A könyvtár kiadását az érvénytelen házirend nem akasztja meg.
+        fs::write(data.join("policy.json"), &forged).unwrap();
+        sorg::publish_directory(&data, ORG_PW).unwrap();
+        assert_eq!(fs::read(data.join("policy.json")).unwrap(), forged, "invalid policy is not re-signed");
+
+        // Rövidebb megőrzés: az admin előre látja, hány kézbesített üzenet törlődne.
+        let (n_now, _) = server::files_expiring_with_retention(&data, 1).unwrap();
+        assert_eq!(n_now, 0, "everything is fresh");
+        let files_dir = data.join("mailboxes").join(&pb.mailbox_id).join("files");
+        let first = fs::read_dir(&files_dir).unwrap().flatten().next().unwrap().path().join("meta.json");
+        let mut meta: serde_json::Value = serde_json::from_slice(&fs::read(&first).unwrap()).unwrap();
+        meta["committed_unix"] = (now_secs() - 3 * 24 * 3600).into();
+        fs::write(&first, serde_json::to_vec(&meta).unwrap()).unwrap();
+        let (n, bytes) = server::files_expiring_with_retention(&data, 2).unwrap();
+        assert!(n == 1 && bytes > 0, "{n} {bytes}");
+        assert_eq!(server::files_expiring_with_retention(&data, 4).unwrap().0, 0);
+        // a config.json (5 nap) a felső határ: 30 nap sem tartja meg a 6 naposat
+        meta["committed_unix"] = (now_secs() - 6 * 24 * 3600).into();
+        fs::write(&first, serde_json::to_vec(&meta).unwrap()).unwrap();
+        assert_eq!(server::files_expiring_with_retention(&data, 30).unwrap().0, 1);
+    }
+
+    /// 3c, kliensoldal (valódi kulcstárral): szinkron, a kliens által betartott mezők, hamis és
+    /// régebbi házirend, szigorú alapérték, „nincs házirend” válasz, `org.json` 1 → 2 migráció.
+    #[test]
+    fn org_policy_client_sync_rules_forgery_and_migration_with_real_keystore() {
+        use crate::org::policy::{FsPolicy, PolicySettings, UnknownSender, UnlockMin};
+        use crate::server::org as sorg;
+        use crate::server::staff;
+        let _g = KEYSTORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !keystore_available() {
+            return;
+        }
+        let env = Env::new(|_| {});
+        let data = env.data.clone();
+        let root = tempfile::tempdir().unwrap();
+        let org_fp = sorg::init_org(&data, ORG_PW).unwrap();
+        let (_, code_a) = staff::add_staff(&data, "Kiss Anna", 3600).unwrap();
+        let (_, code_b) = staff::add_staff(&data, "Nagy Béla", 3600).unwrap();
+        let (anna, pa) = join(&env, root.path(), "anna", &code_a);
+        let (bela, pb) = join(&env, root.path(), "bela", &code_b);
+        for (dev, p) in [(&anna, &pa), (&bela, &pb)] {
+            let fp = submit_org_identity(dev, PW).unwrap();
+            sorg::approve_device(&data, ORG_PW, &p.mailbox_id, &fp).unwrap();
+        }
+        crate::ensure_signing_keys(&anna, PW).unwrap();
+        crate::pin::set_pin(&anna, PW, "135790").unwrap();
+
+        // Nincs házirend: a szinkron rendben, a beépített viselkedés marad.
+        let r = sync_org_directory(&anna).unwrap();
+        assert_eq!(r.policy, Ok(PolicySyncReport { supported: true, changed: false, version: 0 }));
+        let eff = effective_policy(&anna);
+        assert_eq!(eff, EffectivePolicy::default());
+        assert!(eff.refuses_unknown_sender(true) && eff.pin_allowed() && eff.send_blocked().is_none());
+        assert_eq!(eff.clamp_fs(ForwardSecrecy::Off), ForwardSecrecy::Off);
+
+        // org.json 1 → 2: a 2. fázisú (1-es) állapot betölthető, a következő mentés 2-es.
+        let st = load_org_state(&anna).unwrap().unwrap();
+        let mut v1 = serde_json::to_value(&st).unwrap();
+        v1["version"] = 1.into();
+        v1.as_object_mut().unwrap().remove("policy_version");
+        let v1 = serde_json::to_vec_pretty(&v1).unwrap();
+        write_file_atomic(&org_file(&anna), &v1).unwrap();
+        crate::sharing::write_seal(&anna.join(ORG_SEAL_FILE), ORG_SEAL_DOMAIN, &v1).unwrap();
+        let migrated = load_org_state(&anna).unwrap().unwrap();
+        assert_eq!((migrated.version, migrated.policy_version, migrated.policy.is_none()), (2, 0, true));
+        // ellentmondásos állapot (változat házirend nélkül): sérült
+        let mut bad = serde_json::to_value(&migrated).unwrap();
+        bad["policy_version"] = 5.into();
+        let bad = serde_json::to_vec_pretty(&bad).unwrap();
+        write_file_atomic(&org_file(&anna), &bad).unwrap();
+        crate::sharing::write_seal(&anna.join(ORG_SEAL_FILE), ORG_SEAL_DOMAIN, &bad).unwrap();
+        assert!(load_org_state(&anna).is_err());
+        // sérült helyi állapot vállalati módban: szigorú alapérték (fail closed, de nem kizáró)
+        assert!(effective_policy(&anna).strict);
+        save_org_state(&anna, &migrated).unwrap();
+
+        // Házirend: a kliens által betartott mezők.
+        let mut st = PolicySettings::initial();
+        st.unknown_sender = UnknownSender::Warn;
+        st.fs_policy = FsPolicy::Required;
+        st.unlock_min = UnlockMin::MasterPassword;
+        st.min_client_version = "99.0.0".into();
+        st.max_directory_age_days = 2;
+        st.autolock_minutes = 3;
+        st.secure_delete_original = true;
+        let p1 = sorg::publish_policy(&data, ORG_PW, st.clone()).unwrap();
+        let p1_bytes = fs::read(data.join("policy.json")).unwrap();
+        let r = sync_org_directory(&anna).unwrap();
+        assert_eq!(r.policy, Ok(PolicySyncReport { supported: true, changed: true, version: p1.version }));
+        let eff = effective_policy(&anna);
+        assert_eq!((eff.settings.as_ref(), eff.version, eff.strict, eff.fault.as_ref()), (Some(&st), p1.version, false, None));
+        assert!(!eff.refuses_unknown_sender(true));
+        assert_eq!(eff.clamp_fs(ForwardSecrecy::Off), ForwardSecrecy::Required);
+        assert_eq!(eff.clamp_fs(ForwardSecrecy::Preferred), ForwardSecrecy::Required);
+        assert_eq!((eff.autolock_secs(), eff.secure_delete_default()), (Some(180), Some(true)));
+        // PIN tiltva: feloldás és beállítás is (a meglévő PIN nem törlődik)
+        assert!(!eff.pin_allowed());
+        let e = crate::pin::unlock_with_pin(&anna, "135790").unwrap_err();
+        assert_eq!(e.downcast_ref::<crate::pin::PinError>(), Some(&crate::pin::PinError::DisabledByPolicy));
+        assert!(crate::pin::set_pin(&anna, PW, "246813").is_err());
+        assert!(crate::pin::pin_status(&anna).configured);
+        // régi kliens: nem küld (fogadni tud)
+        let tmp = tempfile::tempdir().unwrap();
+        let input = tmp.path().join("a.txt");
+        fs::write(&input, b"x").unwrap();
+        let contacts = load_contacts(&anna).unwrap();
+        let e = format!(
+            "{:#}",
+            send_via_server_opts(&input, &anna, PW, &contacts, false, "Anna", false, ForwardSecrecy::Off, &mut |_, _, _| {}, &nocancel())
+                .unwrap_err()
+        );
+        assert!(e.contains("99.0.0"), "{e}");
+        assert_eq!(Inbox::open(&anna).unwrap().list().unwrap().len(), 0, "receiving still works");
+        // elavulás: a házirend 2 napja (a könyvtáré is)
+        let state = load_org_state(&anna).unwrap().unwrap();
+        let now = now_secs();
+        assert!(!state.stale(now) && state.stale(now + 3 * 24 * 3600));
+        assert!(!state.effective_policy(now).stale && state.effective_policy(now + 3 * 24 * 3600).stale);
+
+        // Visszajátszás: a régebbi (vagy ugyanaz a) házirend nem fogadható el újként.
+        assert!(check_new_policy(&p1_bytes, &state, Some(p1.version), now).is_err());
+        let p2 = sorg::publish_directory(&data, ORG_PW).map(|_| sorg::policy_info(&data).unwrap().unwrap()).unwrap();
+        let p2_bytes = fs::read(data.join("policy.json")).unwrap();
+        assert!(check_new_policy(&p2_bytes, &state, Some(p2.version), now).is_ok());
+        assert!(check_new_policy(&p2_bytes, &state, Some(p2.version + 1), now).is_err(), "announced version must match");
+
+        // Rosszindulatú szerver válaszai a teljes kliensúton (elfogadás + mentés): régebbi (visszajátszott)
+        // házirend, eltérő bejelentett változat, hibás aláírás, ismeretlen (újabb) formátum. Mind
+        // elutasítva, a meglévő házirend marad, a hiba megjegyződik.
+        let mut st_a = load_org_state(&anna).unwrap().unwrap();
+        assert_eq!(st_a.policy_version, p1.version);
+        sync_org_directory(&anna).unwrap().policy.unwrap();
+        let mut st_a2 = load_org_state(&anna).unwrap().unwrap();
+        assert_eq!(st_a2.policy_version, p2.version);
+        assert!(accept_fetched_policy(&anna, &mut st_a2, &p1_bytes, Some(p1.version), now).is_err(), "replayed older policy");
+        let mut tampered: serde_json::Value = serde_json::from_slice(&p2_bytes).unwrap();
+        let body = tampered["body"].as_str().unwrap().replace("\"autolock_minutes\":3", "\"autolock_minutes\":200");
+        tampered["body"] = body.into();
+        let tampered = serde_json::to_vec(&tampered).unwrap();
+        st_a = load_org_state(&anna).unwrap().unwrap();
+        assert!(accept_fetched_policy(&anna, &mut st_a, &tampered, Some(p2.version), now).is_err(), "bad signature");
+        let st_now = load_org_state(&anna).unwrap().unwrap();
+        assert_eq!((st_now.policy_version, st_now.policy.as_ref().map(|p| &p.settings)), (p2.version, Some(&st)));
+        assert!(st_now.policy_fault.is_some());
+
+        // Hamis, újabbnak mondott házirend (a szerver saját kulccsal írta alá).
+        let evil = crate::org::unlock_org_key(&crate::org::create_org_key(ORG_PW).unwrap(), ORG_PW).unwrap();
+        let mut loose = PolicySettings::initial();
+        loose.unlock_min = UnlockMin::Pin;
+        loose.min_client_version = "0.0.0".into();
+        let forged = crate::org::policy::sign_policy(
+            &evil,
+            &crate::org::policy::new_policy_body(&org_fp, p2.version + 100, now_secs(), loose),
+        )
+        .unwrap();
+        fs::write(data.join("policy.json"), &forged).unwrap();
+        // Anna: a meglévő házirend marad (nem lazul), a hiba látszik.
+        let r = sync_org_directory(&anna).unwrap();
+        assert!(r.policy.as_ref().unwrap_err().contains("last valid"), "{:?}", r.policy);
+        let eff = effective_policy(&anna);
+        assert!(eff.fault.is_some() && !eff.strict && eff.settings.as_ref() == Some(&st) && !eff.pin_allowed());
+        // Béla: még nincs érvényes házirendje: szigorú alapérték.
+        let r = sync_org_directory(&bela).unwrap();
+        assert!(r.policy.as_ref().unwrap_err().contains("strict default"), "{:?}", r.policy);
+        let eb = effective_policy(&bela);
+        assert!(eb.strict && eb.settings == Some(PolicySettings::strict()));
+        assert!(eb.refuses_unknown_sender(true) && eb.clamp_fs(ForwardSecrecy::Off) == ForwardSecrecy::Preferred);
+        assert!(eb.pin_allowed() && eb.send_blocked().is_none());
+        // A szigorú alapérték semmiből nem zár ki, ami eddig működött: fogadás (vendégtokennel is),
+        // visszafejtés, mesterjelszós feloldás, PIN beállítása, küldés (előkulcs nélküli címzettnek is).
+        crate::ensure_signing_keys(&bela, PW).unwrap();
+        let anna_c = load_contacts(&bela).unwrap().into_iter().find(|c| c.label == "Kiss Anna").unwrap();
+        let bela_c = load_contacts(&anna).unwrap().into_iter().find(|c| c.label == "Nagy Béla").unwrap();
+        let src = tmp.path().join("to-bela.txt");
+        fs::write(&src, b"for Bela in strict mode").unwrap();
+        let enc = crate::sharing::encrypt_for_contacts(&src, &anna, PW, &[bela_c], false, "Anna", false).unwrap();
+        let (_, guest_token) = issue_upload_token(&bela).unwrap();
+        let guest = MailboxRef {
+            addr: pb.addr.clone(),
+            pins: pb.pins.clone(),
+            mailbox_id: pb.mailbox_id.clone(),
+            upload_token_b64: guest_token,
+            member: false,
+        };
+        upload_file_as(&guest, None, &enc, &mut |_, _| {}, &nocancel()).unwrap();
+        let mut inbox = Inbox::open(&bela).unwrap();
+        let list = inbox.list().unwrap();
+        assert_eq!(list.len(), 1, "receiving works in strict mode");
+        let got = tmp.path().join("got.2brecip");
+        inbox.download(&list[0], &got, &mut |_, _| {}, &nocancel()).unwrap();
+        drop(inbox);
+        let out = crate::sharing::decrypt_v6(&got, &bela, PW, SenderPolicy::ContactsOnly).unwrap();
+        assert_eq!(fs::read(&out.path).unwrap(), b"for Bela in strict mode");
+        crate::pin::set_pin(&bela, PW, "246813").unwrap();
+        crate::pin::unlock_with_pin(&bela, "246813").unwrap();
+        let rep = send_via_server_opts(&src, &bela, PW, &[anna_c], false, "Béla", false, ForwardSecrecy::Off, &mut |_, _, _| {}, &nocancel())
+            .unwrap();
+        assert!(rep.deliveries.len() == 1 && rep.deliveries[0].result.is_ok(), "{rep:?}");
+        assert!(!rep.deliveries[0].forward_secret, "Off is raised to Preferred; no one-time key: long-term key");
+        // A szerver „nincs házirend”-et mond: Annánál a meglévő, Bélánál a szigorú marad.
+        fs::remove_file(data.join("policy.json")).unwrap();
+        sync_org_directory(&anna).unwrap().policy.unwrap();
+        sync_org_directory(&bela).unwrap().policy.unwrap();
+        assert_eq!(effective_policy(&anna).settings.as_ref(), Some(&st));
+        assert!(effective_policy(&bela).strict);
+
+        // Érvényes, újabb házirend: mindkettőnél elfogadva, a hiba törlődik, a PIN újra megy.
+        let mut st3 = st.clone();
+        st3.unlock_min = UnlockMin::Pin;
+        st3.min_client_version = "0.0.0".into();
+        let p3 = sorg::publish_policy(&data, ORG_PW, st3.clone()).unwrap();
+        assert!(p3.version > p2.version, "versions only grow, even after policy.json was deleted");
+        for dev in [&anna, &bela] {
+            assert_eq!(sync_org_directory(dev).unwrap().policy.unwrap().version, p3.version);
+            let e = effective_policy(dev);
+            assert!(e.fault.is_none() && !e.strict && e.settings.as_ref() == Some(&st3));
+        }
+        crate::pin::unlock_with_pin(&anna, "135790").unwrap();
+        // A céges könyvtár elfelejtése a házirendet is viszi.
+        forget_org(&anna).unwrap();
+        assert_eq!(effective_policy(&anna), EffectivePolicy::default());
     }
 
     fn join(env: &Env, root: &Path, tag: &str, code: &str) -> (PathBuf, ServerProfile) {

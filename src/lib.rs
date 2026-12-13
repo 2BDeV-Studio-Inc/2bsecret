@@ -174,9 +174,31 @@ pub struct App {
 /// Ennyi tétlenség után a program törli a memóriából az összes beírt jelszót.
 #[cfg(feature = "gui")]
 const AUTO_LOCK_AFTER: std::time::Duration = std::time::Duration::from_secs(5 * 60);
-/// 3b: a PIN-nel feloldott identitás ennyi tétlenség után zárol (a 3c házirendje majd állítja).
+/// 3b: a PIN-nel feloldott identitás ennyi tétlenség után zárol (3c: a házirend `autolock_minutes`
+/// értéke felülírja).
 #[cfg(feature = "gui")]
 pub(crate) const PIN_SESSION_IDLE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// A tétlenségi idők (feloldott identitás, beírt jelszavak), a házirend `autolock_minutes` értékével
+/// (másodpercben), ha van. A beírt jelszavak ideje csak rövidülhet.
+#[cfg(feature = "gui")]
+fn minutes_text(d: std::time::Duration) -> String {
+    match d.as_secs() / 60 {
+        1 => "1 minute".to_string(),
+        n => format!("{n} minutes"),
+    }
+}
+
+#[cfg(feature = "gui")]
+fn idle_limits(policy_secs: Option<u64>) -> (std::time::Duration, std::time::Duration) {
+    match policy_secs {
+        Some(s) => {
+            let d = std::time::Duration::from_secs(s);
+            (d, d.min(AUTO_LOCK_AFTER))
+        }
+        None => (PIN_SESSION_IDLE, AUTO_LOCK_AFTER),
+    }
+}
 
 #[cfg(feature = "gui")]
 impl Drop for App {
@@ -220,17 +242,32 @@ impl App {
     }
 
     /// Automatikus zárolás tétlenség esetén: a beírt jelszavak 5 perc, a PIN-nel feloldott
-    /// identitás 15 perc után megy.
+    /// identitás 15 perc után megy. 3c: a házirend `autolock_minutes` értéke a feloldott identitás
+    /// idejét adja, és a beírt jelszavakét is, ha az rövidebb 5 percnél.
     fn idle_check(&mut self, ctx: &egui::Context, active: bool) {
         if active {
             self.last_activity = std::time::Instant::now();
             return;
         }
         let idle = self.last_activity.elapsed();
-        if self.ui_state.pin.session.is_some() && idle >= PIN_SESSION_IDLE {
-            self.lock(ctx, "Locked after 15 minutes of inactivity: the unlocked key was cleared from memory.");
-        } else if self.has_typed_secrets() && idle >= AUTO_LOCK_AFTER {
-            self.lock_inner(ctx, "Locked after 5 minutes of inactivity: passwords were cleared from memory.", true);
+        let (session_idle, typed_idle) = idle_limits(self.srv.policy.autolock_secs());
+        if self.ui_state.pin.session.is_some() && idle >= session_idle {
+            self.lock(
+                ctx,
+                &format!(
+                    "Locked after {} of inactivity: the unlocked key was cleared from memory.",
+                    minutes_text(session_idle)
+                ),
+            );
+        } else if self.has_typed_secrets() && idle >= typed_idle {
+            self.lock_inner(
+                ctx,
+                &format!(
+                    "Locked after {} of inactivity: passwords were cleared from memory.",
+                    minutes_text(typed_idle)
+                ),
+                true,
+            );
         }
     }
 

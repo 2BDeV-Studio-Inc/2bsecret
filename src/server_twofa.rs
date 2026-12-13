@@ -160,7 +160,8 @@ pub(super) fn needs_step_up(req: &Request) -> bool {
         | Request::SubmitIdentity {}
         | Request::DirSnapshot { .. }
         | Request::DirGet { .. }
-        | Request::OrgInfo {} => true,
+        | Request::OrgInfo {}
+        | Request::PolicyGet { .. } => true,
         // Tagsági feltöltés: a feladó a saját belépésével küld.
         Request::FetchPrekey { token_b64, .. }
         | Request::UploadBegin { token_b64, .. }
@@ -196,7 +197,8 @@ impl ServerState {
         let mut raw = [0u8; 32];
         OsRng.fill_bytes(&mut raw);
         let now = now_unix();
-        let expires = now + t::SESSION_SECS;
+        // 3c: a házirend `totp_every_hours` értéke (alapból 12 óra).
+        let expires = now + self.ticket_secs();
         let mut map = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
         map.retain(|_, tk| tk.expires_unix > now);
         if map.len() >= MAX_TICKETS {

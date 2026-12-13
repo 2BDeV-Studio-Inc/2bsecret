@@ -288,7 +288,7 @@ impl App {
                 self.status = "Unlocked: the master password is correct.".to_string();
                 // 3b: vállalati módban a napi feloldás PIN-nel az alapértelmezett.
                 let (pin, company) = self.pin_state();
-                if company && !pin.configured {
+                if company && !pin.configured && self.srv.policy.pin_allowed() {
                     self.status.push_str(" | Your company uses PIN unlock: set a PIN on the Settings tab for daily use.");
                 }
                 if self.srv_connected() && !self.srv_busy() {
@@ -405,7 +405,9 @@ impl App {
                 ui.separator();
                 // 3b: ha van PIN, az a napi feloldás; a mesterjelszó mellette marad.
                 let (pin, company) = if self.identity_exists() { self.pin_state() } else { Default::default() };
-                if pin.configured && !self.pw_verified() {
+                // 3c: `unlock_min = master_password` mellett a PIN-mező nem jelenik meg.
+                let company = company && self.srv.policy.pin_allowed();
+                if pin.configured && !self.pw_verified() && self.srv.policy.pin_allowed() {
                     ui.label("PIN:");
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut *self.ui_state.pin.input)
@@ -896,6 +898,21 @@ impl App {
             return;
         }
         let (pin, company) = self.pin_state();
+        if !self.srv.policy.pin_allowed() {
+            ui.colored_label(
+                WARN,
+                "Your company's policy allows only the master password for unlocking: PIN unlock is disabled. \
+                 An existing PIN is kept and works again if the policy changes.",
+            );
+            if pin.configured && ui.button("Turn off PIN").clicked() {
+                match crate::pin::remove_pin(&self.device_dir) {
+                    Ok(()) => self.status = "PIN turned off.".to_string(),
+                    Err(e) => self.status = format!("Could not turn off the PIN: {e:#}"),
+                }
+                self.ui_state.pin.status = None;
+            }
+            return;
+        }
         if company {
             ui.label("Your company uses PIN unlock for daily use. The master password keeps working, and you need it to set or change the PIN.");
         } else {

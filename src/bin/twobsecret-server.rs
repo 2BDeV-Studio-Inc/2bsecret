@@ -58,6 +58,19 @@ COMMANDS:
   org publish
         Re-sign the directory: after disable/enable/remove, to renew certificates in
         their last 30 days, and at least weekly (clients warn about an older one).
+        Also re-signs the organisation policy, if there is one.
+  org policy [show]
+        The signed organisation policy (phase 3c) and which side enforces each field.
+  org policy set KEY=VALUE... [--yes [--delete-expired]]
+        Change the policy (the first `set` starts from the current behaviour), show
+        the changes and sign a new version after confirmation. A shorter retention
+        deletes stored messages older than that: the count is shown, and with --yes
+        it also needs --delete-expired. Keys: min_client_version,
+        unknown_sender (refuse|warn), fs_policy (required|preferred), unlock_min
+        (pin|keystore_only|master_password), autolock_minutes (1-240), totp_every_hours
+        (1-72), max_file_mb (1-16384), retention_days (1-365), allow_guests (on|off),
+        max_directory_age_days (1-30), secure_delete_original (on|off).
+        The policy binds honest clients; it is not DLP.
 
   The org commands that need the admin password read it from --password-file FILE
   (first line) or $TWOBSECRET_ORG_PASSWORD_FILE, otherwise they ask for it.
@@ -305,6 +318,16 @@ fn org_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
                     }
                 }
             }
+            match org::policy_info(dir) {
+                Ok(None) => println!("Policy: none (clients use their built-in behaviour)."),
+                Ok(Some(p)) => println!(
+                    "Policy: version {}, signed {}{}  (details: `org policy`)",
+                    p.version,
+                    fmt_time(p.issued_unix),
+                    if p.stale { "  [STALE: run `org publish`]" } else { "" }
+                ),
+                Err(e) => println!("Policy: INVALID ({e:#}). The server keeps the last valid one; sign it again."),
+            }
         }
         "devices" => {
             let all = org::list_devices(dir)?;
@@ -360,6 +383,7 @@ fn org_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
                 [] => anyhow::bail!("No such device (give at least 8 characters of the id from `org devices`)"),
                 _ => anyhow::bail!("Ambiguous device id; give more characters"),
             };
+            print_signing_scope(dir);
             let pw = org_password(rest, "Organisation (admin) password: ")?;
             let info = org::revoke_device(dir, pw.as_bytes(), &dev.mailbox_id)?;
             println!(
@@ -394,6 +418,7 @@ fn org_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
                         s.name
                     )
                 })?;
+            print_signing_scope(dir);
             let pw = org_password(rest, "Organisation (admin) password: ")?;
             let info = org::approve_device(dir, pw.as_bytes(), &dev.mailbox_id, &want)?;
             println!(
@@ -404,12 +429,14 @@ fn org_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
                 info.entries
             );
         }
+        "policy" => policy_cmd(dir, &rest[1..])?,
         "publish" => {
+            print_signing_scope(dir);
             let pw = org_password(rest, "Organisation (admin) password: ")?;
             let info = org::publish_directory(dir, pw.as_bytes())?;
             println!("Directory re-signed: version {}, {} device(s), {} revoked certificate(s).", info.version, info.entries, info.revocations);
         }
-        _ => println!("Usage: org init | status | devices | certs | approve NAME --fingerprint FP | revoke DEVICE | publish  [--password-file FILE]"),
+        _ => println!("Usage: org init | status | devices | certs | approve NAME --fingerprint FP | revoke DEVICE | publish | policy [show|set KEY=VALUE...]  [--password-file FILE]"),
     }
     Ok(())
 }
@@ -421,4 +448,142 @@ fn directory_hint(dir: &std::path::Path) {
             println!("The organisation directory is now out of date: run `twobsecret-server org publish`.");
         }
     }
+}
+
+/// Mit ír alá a cégkulcs egy könyvtár-újraaláírásnál (3c: a házirendet is, ha van érvényes).
+fn print_signing_scope(dir: &std::path::Path) {
+    use twobsecret::server::org;
+    match org::policy_info(dir) {
+        Ok(Some(_)) => println!(
+            "This signs with the organisation key: the directory AND the company policy (re-signed unchanged, \
+             so that clients do not see it as out of date)."
+        ),
+        Ok(None) => println!("This signs with the organisation key: the directory."),
+        Err(_) => println!(
+            "This signs with the organisation key: the directory. The company policy is INVALID and is not \
+             re-signed; sign a new one with `org policy set`."
+        ),
+    }
+}
+
+/// Melyik oldal kényszeríti a házirend mezőjét (a dokumentációval egyezően).
+fn policy_enforced_by(key: &str) -> &'static str {
+    match key {
+        "allow_guests" | "max_file_mb" | "retention_days" | "totp_every_hours" => "server",
+        _ => "client (honest clients only)",
+    }
+}
+
+fn policy_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
+    use twobsecret::org::policy::PolicySettings;
+    use twobsecret::server::org;
+    let sub = rest.first().map(String::as_str).unwrap_or("show");
+    match sub {
+        "show" => match org::policy_info(dir)? {
+            None => println!("No organisation policy yet: clients use their built-in behaviour. Create one with `org policy set KEY=VALUE`."),
+            Some(p) => {
+                println!(
+                    "Policy version {}, signed {}{}",
+                    p.version,
+                    fmt_time(p.issued_unix),
+                    if p.stale { "  [STALE: clients warn; run `org publish`]" } else { "" }
+                );
+                for (k, v) in p.settings.describe() {
+                    println!("  {k:<24} {v:<16} enforced by the {}", policy_enforced_by(k));
+                }
+            }
+        },
+        "set" => {
+            if org::org_fingerprint(dir)?.is_none() {
+                anyhow::bail!("This server has no organisation key yet (run `org init` first)");
+            }
+            let current = org::policy_info(dir)?;
+            let mut next = current.as_ref().map(|p| p.settings.clone()).unwrap_or_else(PolicySettings::initial);
+            let mut any = false;
+            let mut skip_next = false;
+            for a in &rest[1..] {
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                if a == "--password-file" {
+                    skip_next = true;
+                    continue;
+                }
+                if a == "--yes" || a == "--delete-expired" {
+                    continue;
+                }
+                let (k, v) = a
+                    .split_once('=')
+                    .ok_or_else(|| anyhow::anyhow!("Expected KEY=VALUE, got {a}"))?;
+                next.set_field(k.trim(), v.trim())?;
+                any = true;
+            }
+            if !any {
+                anyhow::bail!("Nothing to set: give at least one KEY=VALUE");
+            }
+            next.validate()?;
+            let changes = next.changes_from(current.as_ref().map(|p| &p.settings));
+            if changes.is_empty() {
+                println!("No change; nothing was signed.");
+                return Ok(());
+            }
+            println!(
+                "{} (this affects every employee of the company):",
+                if current.is_none() { "New organisation policy" } else { "Policy changes" }
+            );
+            for c in &changes {
+                println!("  {c}");
+            }
+            if next.fs_policy == twobsecret::org::policy::FsPolicy::Required {
+                println!("Note: fs_policy=required: a colleague without published one-time keys cannot receive files.");
+            }
+            if next.min_client_version != "0.0.0" {
+                println!("Note: older apps than {} warn and can only receive files.", next.min_client_version);
+            }
+            if !next.allow_guests && current.as_ref().map(|p| p.settings.allow_guests).unwrap_or(true) {
+                println!(
+                    "Note: allow_guests=off stops every token upload at once, also from older apps (0.8.x): \
+                     guests, invites and contacts who send with an upload token can no longer deliver files."
+                );
+            }
+            // A rövidebb megőrzés a már kézbesített, régebbi üzeneteket is törli (a következő
+            // takarításnál, legfeljebb 5 percen belül): ez nem történhet csendben.
+            let (expiring, expiring_bytes) = twobsecret::server::files_expiring_with_retention(dir, next.retention_days)?;
+            if expiring > 0 {
+                println!(
+                    "WARNING: retention_days={} DELETES {expiring} stored message(s) ({expiring_bytes} bytes) that are \
+                     older than that, within 5 minutes of signing. This cannot be undone.",
+                    next.retention_days
+                );
+                if rest.iter().any(|a| a == "--yes") && !rest.iter().any(|a| a == "--delete-expired") {
+                    anyhow::bail!(
+                        "Refusing to delete {expiring} stored message(s) non-interactively: add --delete-expired \
+                         (or run without --yes and confirm)"
+                    );
+                }
+            }
+            let directory_too = org::directory_info(dir).ok().flatten().is_some();
+            println!(
+                "This signs with the organisation key: the company policy{}.",
+                if directory_too { " and the directory (so that its maximum age follows the policy)" } else { "" }
+            );
+            if !rest.iter().any(|a| a == "--yes") {
+                use std::io::Write;
+                print!("Sign this policy? [y/N] ");
+                std::io::stdout().flush()?;
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line)?;
+                if !matches!(line.trim(), "y" | "Y" | "yes") {
+                    println!("Cancelled; nothing was signed.");
+                    return Ok(());
+                }
+            }
+            let pw = org_password(rest, "Organisation (admin) password: ")?;
+            let info = org::publish_policy(dir, pw.as_bytes(), next)?;
+            println!("Policy signed: version {}. Clients pick it up at their next sync (every 15 minutes).", info.version);
+        }
+        _ => println!("Usage: org policy [show] | org policy set KEY=VALUE... [--yes] [--password-file FILE]"),
+    }
+    Ok(())
 }

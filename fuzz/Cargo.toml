@@ -60,3 +60,10 @@ path = "fuzz_targets/pin_formats.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "policy_formats"
+path = "fuzz_targets/policy_formats.rs"
+test = false
+doc = false
+bench = false

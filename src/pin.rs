@@ -439,6 +439,7 @@ fn missing_pepper() -> anyhow::Error {
 /// PIN beállítása (vagy cseréje). A mesterjelszó kell hozzá; az identitásnak aláíró kulcsai is
 /// legyenek (egyszeri feloldás után ez teljesül). Minden beállítás új borsot és új `wrap_id`-t kap.
 pub fn set_pin(dir: &Path, master_password: &[u8], pin: &str) -> Result<()> {
+    check_policy(dir)?;
     check_pin_rules(pin)?;
     let identity = load_identity(dir)?;
     let secret = unlock_identity_secret(&identity, master_password)?;
@@ -517,6 +518,16 @@ pub fn remove_pin(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 3c: a cég házirendje (`unlock_min`) engedi-e a PIN-t. A próbaszámláló nem változik (a PIN
+/// nem törlődik: ha a házirend később újra engedi, a meglévő PIN működik).
+fn check_policy(dir: &Path) -> Result<()> {
+    if crate::mailbox::effective_policy(dir).pin_allowed() {
+        Ok(())
+    } else {
+        Err(PinError::DisabledByPolicy.into())
+    }
+}
+
 /// A PIN-es feloldás hibái (a felület ezekből mutatja a hátralévő próbákat).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PinError {
@@ -525,6 +536,8 @@ pub enum PinError {
     Wrong { remaining: u32 },
     /// Elfogyott a próbák száma: a PIN-burok törölve, a mesterjelszó kell.
     LockedOut,
+    /// 3c: a cég házirendje (`unlock_min = master_password`) tiltja a PIN-t.
+    DisabledByPolicy,
 }
 
 impl std::fmt::Display for PinError {
@@ -536,6 +549,10 @@ impl std::fmt::Display for PinError {
                 f,
                 "Too many wrong PINs: PIN unlock was erased on this device. Unlock with the master password, then set a new PIN."
             ),
+            PinError::DisabledByPolicy => write!(
+                f,
+                "Your company's policy allows only the master password for unlocking; PIN unlock is disabled."
+            ),
         }
     }
 }
@@ -545,6 +562,7 @@ impl std::error::Error for PinError {}
 /// függvényeknek ad át ([`crate::Credential::Unlocked`]). Rejtett globális állapot nincs: a régi,
 /// jelszót váró függvények üres jelszóval továbbra is hibát adnak.
 pub fn unlock_with_pin(dir: &Path, pin: &str) -> Result<UnlockedIdentity> {
+    check_policy(dir)?;
     let f = load_pin_file(dir)?.ok_or(PinError::NotConfigured)?;
     let identity = load_identity(dir)?;
     if identity.fingerprint != f.fingerprint {

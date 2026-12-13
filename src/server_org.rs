@@ -15,6 +15,11 @@
 //! megújítás, névváltozás), és mely kerül a visszavonási listára (okkal). A letiltás a
 //! jelszó nélkül is azonnal hat a szerveren; a visszavonás a következő aláíráskor kerül a
 //! pillanatképbe („aláírásra vár”).
+//!
+//! 3c: `policy.json`, az aláírt házirend (`org::policy`). Az admin írja alá (`org policy set`,
+//! admin felület); a könyvtár minden újraaláírása a házirendet is újraaláírja (új változat, friss
+//! kiadási idő), így a kliensek elavulás-jelzése a házirend visszatartása ellen is véd. A futó
+//! szerver csak beolvassa, a saját gyökerével ellenőrzi ([`PolicyCache`]).
 
 use super::*;
 use crate::org::{
@@ -22,9 +27,15 @@ use crate::org::{
     TrustAnchor, VerifiedSnapshot, CERT_RENEW_BEFORE_SECS, DEFAULT_MAX_DIRECTORY_AGE_SECS,
     MAX_CLAIM_BYTES, MAX_DIRECTORY_BYTES, ROLE_MEMBER,
 };
+use crate::org::policy::{self as pol, PolicySettings, VerifiedPolicy};
 use std::collections::HashMap;
+use std::time::SystemTime;
 
 const ORG_KEY_FILE: &str = "org.key.json";
+const POLICY_FILE: &str = "policy.json";
+/// A valaha kiadott legnagyobb házirend-változat (decimális szám). Ha a `policy.json` eltűnik vagy
+/// sérül, a változatszám akkor sem eshet vissza (a kliensek visszagörgetésnek vennék).
+const POLICY_HWM_FILE: &str = "policy.version";
 const DIRECTORY_FILE: &str = "directory.json";
 const CLAIM_FILE: &str = "identity.json";
 
@@ -427,6 +438,15 @@ pub fn list_revocations(dir: &Path) -> Result<Vec<RevokedCert>> {
 // ───────────────────────── Aláírás ─────────────────────────
 
 fn publish_locked(dir: &Path, signer: &OrgSigner) -> Result<DirectoryInfo> {
+    let info = publish_directory_locked(dir, signer)?;
+    // A házirend is friss aláírást kap (elavulás-jelzés a visszatartás ellen). Érvénytelen
+    // `policy.json` mellett kimarad: a könyvtár (visszavonások!) kiadását nem akaszthatja meg;
+    // a hibát a `policy_info` mutatja.
+    resign_policy_locked(dir, signer, None)?;
+    Ok(info)
+}
+
+fn publish_directory_locked(dir: &Path, signer: &OrgSigner) -> Result<DirectoryInfo> {
     let now = now_unix();
     // Sérült korábbi pillanatkép: tiszta lappal kezdünk (a jóváhagyások a forrás); a
     // változatszám az időből jön, így nem esik vissza.
@@ -478,10 +498,15 @@ fn publish_locked(dir: &Path, signer: &OrgSigner) -> Result<DirectoryInfo> {
         .map(|v| v.body.version.saturating_add(1))
         .unwrap_or(1)
         .max(now);
-    let max_age = prev
-        .as_ref()
-        .map(|v| v.body.max_age_secs)
-        .unwrap_or(DEFAULT_MAX_DIRECTORY_AGE_SECS);
+    // A házirend `max_directory_age_days` értéke a pillanatképbe is bekerül, így a házirendet
+    // nem ismerő (0.8.5-ös) kliensek is ugyanakkor jeleznek elavultat.
+    let max_age = match load_policy(dir) {
+        Ok(Some(p)) => p.body.settings.max_directory_age_secs(),
+        _ => prev
+            .as_ref()
+            .map(|v| v.body.max_age_secs)
+            .unwrap_or(DEFAULT_MAX_DIRECTORY_AGE_SECS),
+    };
     let body = o::new_snapshot_body(signer, &org_id, version, now, max_age, certs, revocations);
     let bytes = o::sign_snapshot(signer, &body)?;
     write_file_atomic(&dir.join(DIRECTORY_FILE), &bytes)?;
@@ -527,4 +552,157 @@ pub fn revoke_device(dir: &Path, password: &[u8], mailbox_id: &str) -> Result<Di
     let _l = staff::DirLock::acquire(dir)?;
     staff::remove_approval_locked(dir, mailbox_id)?;
     publish_locked(dir, &signer)
+}
+
+// ───────────────────────── 3c: aláírt házirend ─────────────────────────
+
+/// Az aláírt házirend bájtjai (a szerver így adja ki).
+pub(super) fn policy_bytes(dir: &Path) -> Result<Option<Vec<u8>>> {
+    read_limited(&dir.join(POLICY_FILE), pol::MAX_POLICY_BYTES)
+}
+
+/// A szerver saját horgonya a házirendhez: a gyökérkulcs, és a kiadott könyvtár szervezete (ha
+/// nincs, a gyökér ujjlenyomata, ahogy az első aláírás is választja).
+fn policy_anchor(dir: &Path) -> Result<Option<TrustAnchor>> {
+    let Some(fp) = org_fingerprint(dir)? else { return Ok(None) };
+    let org_id = directory_bytes(dir)
+        .ok()
+        .flatten()
+        .and_then(|b| o::peek_snapshot(&b).ok())
+        .map(|b| b.org_id)
+        .unwrap_or_else(|| fp.clone());
+    Ok(Some(TrustAnchor { org_id: Some(org_id), roots: vec![fp] }))
+}
+
+/// A kiadott házirend, a saját gyökérrel ellenőrizve. Nincs: `None`; érvénytelen: hiba.
+pub fn load_policy(dir: &Path) -> Result<Option<VerifiedPolicy>> {
+    let Some(anchor) = policy_anchor(dir)? else { return Ok(None) };
+    let Some(bytes) = policy_bytes(dir)? else { return Ok(None) };
+    pol::verify_policy(&bytes, &anchor, now_unix())
+        .map(Some)
+        .context("The published organisation policy is invalid; sign it again")
+}
+
+/// A kiadott házirend állapota (admin nézet).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicyInfo {
+    pub version: u64,
+    pub issued_unix: u64,
+    pub settings: PolicySettings,
+    /// A kliensek elavultnak látják: újra kell aláírni (`org publish` is megteszi).
+    pub stale: bool,
+}
+
+impl PolicyInfo {
+    fn of(v: VerifiedPolicy) -> Self {
+        PolicyInfo { version: v.body.version, issued_unix: v.body.issued_unix, settings: v.body.settings, stale: v.stale }
+    }
+}
+
+/// A kiadott házirend. `None`: még nincs; hiba: a fájl érvénytelen.
+pub fn policy_info(dir: &Path) -> Result<Option<PolicyInfo>> {
+    Ok(load_policy(dir)?.map(PolicyInfo::of))
+}
+
+/// Új házirend-változat aláírása. `settings`: `None` = a meglévő újraaláírása (ha nincs, vagy
+/// érvénytelen, semmi nem történik). A változatszám szigorúan nő, a sérült fájlénál is.
+fn resign_policy_locked(dir: &Path, signer: &OrgSigner, settings: Option<PolicySettings>) -> Result<Option<PolicyInfo>> {
+    let current = load_policy(dir).ok().flatten();
+    let settings = match (settings, &current) {
+        (Some(s), _) => s,
+        (None, Some(c)) => c.body.settings.clone(),
+        (None, None) => return Ok(None),
+    };
+    let now = now_unix();
+    let prev_version = policy_bytes(dir)?.and_then(|b| pol::peek_policy_version(&b)).unwrap_or(0);
+    let hwm = fs::read_to_string(dir.join(POLICY_HWM_FILE))
+        .ok()
+        .and_then(|t| t.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let version = prev_version.max(hwm).saturating_add(1).max(now);
+    let anchor = policy_anchor(dir)?.ok_or_else(|| anyhow!("This server has no organisation key"))?;
+    let org_id = anchor.org_id.clone().unwrap_or_else(|| signer.fingerprint.clone());
+    let bytes = pol::sign_policy(signer, &pol::new_policy_body(&org_id, version, now, settings))?;
+    write_file_atomic(&dir.join(POLICY_HWM_FILE), version.to_string().as_bytes())?;
+    write_file_atomic(&dir.join(POLICY_FILE), &bytes)?;
+    let v = pol::verify_policy(&bytes, &anchor, now).context("Self-check of the new policy failed")?;
+    Ok(Some(PolicyInfo::of(v)))
+}
+
+/// Új házirend kiadása (admin jelszó kell). A könyvtárat is újraaláírja, ha már ki van adva, hogy
+/// a pillanatkép elavulási ideje is a házirendé legyen.
+pub fn publish_policy(dir: &Path, password: &[u8], settings: PolicySettings) -> Result<PolicyInfo> {
+    settings.validate()?;
+    let signer = unlock(dir, password)?;
+    let _l = staff::DirLock::acquire(dir)?;
+    let info = resign_policy_locked(dir, &signer, Some(settings))?
+        .ok_or_else(|| anyhow!("The policy could not be signed"))?;
+    if directory_bytes(dir)?.is_some() {
+        publish_directory_locked(dir, &signer)?;
+    }
+    Ok(info)
+}
+
+/// A futó szerver nézete a házirendről. Csak akkor olvas újra, ha a `policy.json` megváltozott.
+///
+/// Fail closed, de nem kizáró: érvénytelen, visszagörgetett (kisebb változatú) vagy eltűnt fájl
+/// mellett az utolsó érvényes házirend marad; ha még nem volt, a szigorú alapérték
+/// ([`PolicySettings::strict`]). Hiba miatt soha nem lazul.
+#[derive(Default)]
+pub struct PolicyCache {
+    inner: std::sync::Mutex<CacheInner>,
+}
+
+#[derive(Default)]
+struct CacheInner {
+    /// A legutóbb látott fájl (módosítási idő, méret); `None`: nem volt fájl.
+    stamp: Option<(SystemTime, u64)>,
+    loaded: bool,
+    last_good: Option<(u64, PolicySettings)>,
+    /// Volt már érvénytelen fájl, és azóta nem jött érvényes: a „nincs fájl” sem lazíthat.
+    faulted: bool,
+    current: Option<PolicySettings>,
+}
+
+impl PolicyCache {
+    /// Az érvényes házirend (`None`: nincs, a `config.json` és a beépített értékek érvényesek),
+    /// és ha most változott a helyzet, egy naplósor.
+    pub fn effective(&self, dir: &Path) -> (Option<PolicySettings>, Option<String>) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let stamp = fs::metadata(dir.join(POLICY_FILE)).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
+        if g.loaded && stamp == g.stamp {
+            return (g.current.clone(), None);
+        }
+        g.loaded = true;
+        g.stamp = stamp;
+        let fallback = |g: &CacheInner| g.last_good.as_ref().map(|(_, s)| s.clone()).unwrap_or_else(PolicySettings::strict);
+        let (current, msg) = match load_policy(dir) {
+            Ok(None) if g.last_good.is_none() && !g.faulted => (None, None),
+            Ok(None) => (Some(fallback(&g)), Some("policy.json disappeared; keeping the last valid (or strict) policy".to_string())),
+            Ok(Some(v)) => match &g.last_good {
+                Some((lv, _)) if v.body.version < *lv => (
+                    Some(fallback(&g)),
+                    Some(format!("policy.json version {} is older than {lv} (rollback); ignored", v.body.version)),
+                ),
+                _ => {
+                    let msg = format!("organisation policy version {} loaded", v.body.version);
+                    g.last_good = Some((v.body.version, v.body.settings.clone()));
+                    g.faulted = false;
+                    (Some(v.body.settings), Some(msg))
+                }
+            },
+            Err(e) => {
+                g.faulted = true;
+                (
+                Some(fallback(&g)),
+                Some(format!(
+                    "{e:#}; using the {} policy",
+                    if g.last_good.is_some() { "last valid" } else { "strict default" }
+                )),
+                )
+            }
+        };
+        g.current = current;
+        (g.current.clone(), msg)
+    }
 }

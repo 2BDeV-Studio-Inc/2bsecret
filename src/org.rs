@@ -20,6 +20,10 @@ use crate::proto::{hex_decode, hex_encode, is_hex_id};
 use crate::sharing::{verify_hybrid, HybridSigner, PublicBundle};
 use std::collections::HashSet;
 
+// 3c: aláírt házirend (`OrgPolicy v1`), külön dokumentum.
+#[path = "org_policy.rs"]
+pub mod policy;
+
 const ORG_KEY_FORMAT: &str = "2bsecret-org-key";
 const ORG_KEY_VERSION: u32 = 1;
 const SNAPSHOT_FORMAT: &str = "2bsecret-org-snapshot";

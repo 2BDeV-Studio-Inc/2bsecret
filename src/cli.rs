@@ -316,7 +316,9 @@ fn sender_policy(device_dir: &Path, allow_unknown: bool) -> Result<SenderPolicy>
     if !allow_unknown {
         return Ok(SenderPolicy::ContactsOnly);
     }
-    if crate::mailbox::is_enterprise(device_dir) {
+    // 3c: a cég házirendje (`unknown_sender = warn`) megengedheti; házirend nélkül vállalati módban tiltva.
+    let enterprise = crate::mailbox::is_enterprise(device_dir);
+    if crate::mailbox::effective_policy(device_dir).refuses_unknown_sender(enterprise) {
         return Err(anyhow!(
             "Ez az eszköz vállalati módban van: ismeretlen feladó fájlja nem nyitható meg, a --allow-unknown \
              itt nem használható. Frissítsd a cégkönyvtárat (Server fül), vagy kérdezd az adminisztrátort."
@@ -356,7 +358,7 @@ fn cmd_decrypt(a: &Args) -> Result<()> {
             }
             Err(e) => {
                 if let Some(u) = e.downcast_ref::<UnknownSenderError>() {
-                    if crate::mailbox::is_enterprise(&dd) {
+                    if crate::mailbox::effective_policy(&dd).refuses_unknown_sender(crate::mailbox::is_enterprise(&dd)) {
                         return Err(anyhow!(
                             "Ismeretlen feladó: \"{}\" [{}]. Vállalati módban csak a cégkönyvtár kollégáitól és a saját névjegyeidtől nyitható meg fájl; frissítsd a cégkönyvtárat, vagy kérdezd az adminisztrátort.",
                             u.claimed_name,

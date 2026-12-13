@@ -275,6 +275,8 @@ pub struct ServerState {
     tickets: Mutex<HashMap<[u8; 32], twofa::Ticket>>,
     /// A TOTP-titkok kulcsa (a szerver TLS-kulcsából); `None`, ha nem olvasható.
     totp_key: Option<crate::totp::RecordKey>,
+    /// 3c: az aláírt házirend (fájlváltozáskor újraolvasva és ellenőrizve).
+    policy: org::PolicyCache,
 }
 
 struct Session {
@@ -368,6 +370,40 @@ impl ServerState {
         }
     }
 
+    // ── 3c: a házirend szerveroldali része ──
+
+    /// Az érvényes házirend (`None`: nincs; ilyenkor a `config.json` és a beépített értékek).
+    /// A házirend változását (és hibáját) mindig naplózza: ez az adminnak szól, nem személyes adat.
+    fn policy(&self) -> Option<crate::org::policy::PolicySettings> {
+        let (p, msg) = self.policy.effective(&self.dir);
+        if let Some(m) = msg {
+            eprintln!("[2bsecret-server] {m}");
+        }
+        p
+    }
+
+    /// Tokenes (vendég) feltöltés engedélyezett-e (`allow_guests`).
+    pub(crate) fn guests_allowed(&self) -> bool {
+        self.policy().map(|p| p.allow_guests).unwrap_or(true)
+    }
+
+    /// Egy fájl legnagyobb mérete: a `config.json` és a házirend közül a kisebb.
+    pub(crate) fn max_file_bytes(&self) -> u64 {
+        let cfg = self.settings.max_file_bytes;
+        self.policy().map(|p| cfg.min(p.max_file_mb.saturating_mul(1024 * 1024))).unwrap_or(cfg)
+    }
+
+    /// A kézbesített fájlok megőrzési ideje: a `config.json` és a házirend közül a kisebb.
+    pub(crate) fn retention_secs(&self) -> u64 {
+        let cfg = self.settings.retention_secs;
+        self.policy().map(|p| cfg.min(p.retention_days as u64 * DAY_SECS)).unwrap_or(cfg)
+    }
+
+    /// A TOTP-munkamenet-jegy élettartama (`totp_every_hours`; alapból 12 óra).
+    pub(crate) fn ticket_secs(&self) -> u64 {
+        self.policy().map(|p| p.totp_every_hours as u64 * 3600).unwrap_or(crate::totp::SESSION_SECS)
+    }
+
     // ── sebességkorlát a hibás belépésekre (csak memóriában, IP-t nem naplózunk) ──
 
     /// Egy új kapcsolat foglalása az IP-nek; hamis, ha az IP elérte a korlátot.
@@ -426,6 +462,7 @@ impl ServerState {
 
     /// Lejárt fájlok, félbehagyott feltöltések és beléptető tokenek törlése.
     pub fn sweep(&self) {
+        let retention = self.retention_secs();
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let now = now_unix();
         if let Ok(rd) = fs::read_dir(self.dir.join("mailboxes")) {
@@ -443,7 +480,7 @@ impl ServerState {
                                 m.created_unix
                             });
                             age > if m.committed {
-                                self.settings.retention_secs
+                                retention
                             } else {
                                 self.settings.pending_retention_secs
                             }
@@ -496,6 +533,20 @@ impl ServerState {
 
 type Reply = (Response, Vec<u8>);
 
+/// Vendég-művelet (3c, `allow_guests`): tokennel (nem tagsági üres tokennel) végzett feltöltés vagy
+/// előkulcs-kérés, és új vendégtoken kiadása.
+fn is_guest_op(req: &Request) -> bool {
+    match req {
+        Request::FetchPrekey { token_b64, .. }
+        | Request::UploadBegin { token_b64, .. }
+        | Request::UploadPart { token_b64, .. }
+        | Request::UploadStatus { token_b64, .. }
+        | Request::UploadCommit { token_b64, .. } => token_b64 != MEMBER_TOKEN,
+        Request::AddToken { .. } => true,
+        _ => false,
+    }
+}
+
 fn reply(r: Response) -> Result<Reply> {
     Ok((r, Vec::new()))
 }
@@ -519,6 +570,11 @@ impl ServerState {
         // 3a: ha a TOTP kötelező, a dolgozói adatműveletekhez TOTP-munkamenet kell.
         if twofa::needs_step_up(&req) && self.step_up_missing(sess) {
             return reply(Response::err(E_TOTP_REQUIRED));
+        }
+        // 3c: `allow_guests = false` mellett tokenes (vendég) feltöltés és új vendégtoken nincs.
+        // A tagsági feltöltést (üres token) nem érinti. Nem számít hibás próbának.
+        if is_guest_op(&req) && !self.guests_allowed() {
+            return reply(Response::err(E_POLICY));
         }
         match req {
             Request::Ping {} => {
@@ -605,6 +661,27 @@ impl ServerState {
             Request::TotpEnrollFinish { code } => self.op_totp_check(sess, &code, true),
             Request::TotpVerify { code } => self.op_totp_check(sess, &code, false),
             Request::AuthTicket { ticket_b64 } => self.op_auth_ticket(sess, &ticket_b64),
+            Request::PolicyGet { since } => {
+                let mid = require_owner(sess)?;
+                self.op_policy_get(&mid, since)
+            }
+        }
+    }
+
+    fn op_policy_get(&self, mid: &str, since: u64) -> Result<Reply> {
+        // A házirend a cég aktív dolgozóinak szól, mint a könyvtár.
+        if staff::active_member(&self.dir, mid).is_none() {
+            return reply(Response::err(E_UNAUTHORIZED));
+        }
+        let Some(bytes) = org::policy_bytes(&self.dir)? else {
+            return reply(Response::err(E_NOT_FOUND));
+        };
+        let version = crate::org::policy::peek_policy_version(&bytes);
+        let mut r = Response::ok();
+        r.policy_version = version;
+        match version {
+            Some(v) if v <= since => reply(r),
+            _ => Ok((r, bytes)),
         }
     }
 
@@ -964,7 +1041,7 @@ impl ServerState {
         let Some((mut mb, idx, hex)) = self.uploader(sess, mid, token_b64) else {
             return reply(Response::err(E_UNAUTHORIZED));
         };
-        if total_len == 0 || total_len > self.settings.max_file_bytes {
+        if total_len == 0 || total_len > self.max_file_bytes() {
             return reply(Response::err(E_TOO_LARGE));
         }
         let now = now_unix();
@@ -1439,6 +1516,7 @@ pub fn start(data_dir: &Path, listen_override: Option<&str>) -> Result<RunningSe
         legacy_ping: AtomicBool::new(false),
         tickets: Mutex::new(HashMap::new()),
         totp_key,
+        policy: org::PolicyCache::default(),
     });
     let stop = Arc::new(AtomicBool::new(false));
     let (st, sp) = (state.clone(), stop.clone());
@@ -1551,10 +1629,10 @@ pub fn create_enroll_code(data_dir: &Path, ttl_secs: u64) -> Result<String> {
     staff::create_enroll_code_locked(data_dir, ttl_secs, None)
 }
 
-/// Rövid állapotjelentés (nincs személyes adat: csak darabszámok).
-pub fn status(data_dir: &Path) -> Result<String> {
+/// Egy nem futó szerver állapota (adminisztratív lekérdezésekhez).
+fn offline_state(data_dir: &Path) -> Result<ServerState> {
     let settings = load_settings(data_dir)?;
-    let state = ServerState {
+    Ok(ServerState {
         dir: data_dir.to_path_buf(),
         settings,
         lock: Mutex::new(()),
@@ -1564,7 +1642,37 @@ pub fn status(data_dir: &Path) -> Result<String> {
         legacy_ping: AtomicBool::new(false),
         tickets: Mutex::new(HashMap::new()),
         totp_key: None,
-    };
+        policy: org::PolicyCache::default(),
+    })
+}
+
+/// Hány kézbesített fájl (és mennyi bájt) törlődne a következő takarításnál, ha a megőrzési
+/// idő `retention_days` napra rövidülne (3c: a házirend aláírása előtt az admin ezt látja). A
+/// `config.json`-nál hosszabb megőrzés nem érvényes, ezért az a felső határ.
+pub fn files_expiring_with_retention(data_dir: &Path, retention_days: u32) -> Result<(usize, u64)> {
+    let state = offline_state(data_dir)?;
+    let limit = state.settings.retention_secs.min(retention_days as u64 * DAY_SECS);
+    let now = now_unix();
+    let (mut files, mut bytes) = (0usize, 0u64);
+    if let Ok(rd) = fs::read_dir(data_dir.join("mailboxes")) {
+        for mb in rd.flatten() {
+            let Some(mid) = mb.file_name().to_str().filter(|m| is_hex_id(m)).map(str::to_string) else { continue };
+            for fid in state.file_ids(&mid) {
+                if let Some(m) = state.load_file_meta(&mid, &fid) {
+                    if m.committed && now.saturating_sub(m.committed_unix) > limit {
+                        files += 1;
+                        bytes += m.total_len;
+                    }
+                }
+            }
+        }
+    }
+    Ok((files, bytes))
+}
+
+/// Rövid állapotjelentés (nincs személyes adat: csak darabszámok).
+pub fn status(data_dir: &Path) -> Result<String> {
+    let state = offline_state(data_dir)?;
     let mut mailboxes = 0usize;
     let mut files = 0usize;
     let mut bytes = 0u64;

@@ -1,6 +1,6 @@
 //! A szerver-adminisztrációs felület (vállalati mód): dolgozók felvétele, egyszer használatos
 //! kód kiadása, letiltás, törlés (1. fázis), valamint a cégkulcs, az eszközök jóváhagyása és a
-//! cégkönyvtár aláírása (2. fázis). A `twobsecret-admin` program használja.
+//! cégkönyvtár aláírása (2. fázis), és az aláírt házirend (3c). A `twobsecret-admin` program használja.
 //!
 //! A felület a szerver adatkönyvtárával dolgozik (ugyanazon a gépen, vagy egy oda mutató
 //! mappán). Aki az adatkönyvtárhoz írási joggal fér hozzá, az a rendszergazda: ennek védelme
@@ -10,7 +10,8 @@
 use crate::server::{self, org, staff, twofa};
 use eframe::egui;
 use crate::org::RevokedCert;
-use org::{DeviceState, DeviceView, DirectoryInfo};
+use crate::org::policy::{FsPolicy, PolicySettings, UnknownSender, UnlockMin};
+use org::{DeviceState, DeviceView, DirectoryInfo, PolicyInfo};
 use staff::StaffView;
 use zeroize::Zeroizing;
 use std::path::PathBuf;
@@ -52,6 +53,16 @@ pub struct AdminApp {
     /// Dolgozónként a kétlépcsős belépés állapota.
     twofa: std::collections::HashMap<String, twofa::TwoFaState>,
     confirm_reset_2fa: Option<(String, String)>,
+    // ── 3c: aláírt házirend ──
+    policy_info: Result<Option<PolicyInfo>, String>,
+    /// Szerkesztés alatt álló házirend (`None`: nem szerkesztünk).
+    policy_draft: Option<PolicySettings>,
+    /// Aláírás előtti összefoglaló (a változások listája).
+    confirm_policy: Option<Vec<String>>,
+    /// A rövidebb megőrzés miatt törlődő üzenetek (darab, bájt) az összefoglalóhoz.
+    policy_expiring: (usize, u64),
+    /// Az admin kifejezetten tudomásul vette a törlést (enélkül nem írható alá).
+    policy_delete_ack: bool,
 }
 
 fn now_unix() -> u64 {
@@ -95,6 +106,11 @@ impl AdminApp {
             totp_required: false,
             twofa: std::collections::HashMap::new(),
             confirm_reset_2fa: None,
+            policy_info: Ok(None),
+            policy_draft: None,
+            confirm_policy: None,
+            policy_expiring: (0, 0),
+            policy_delete_ack: false,
         };
         a.refresh();
         a
@@ -116,6 +132,7 @@ impl AdminApp {
         self.dir_info = org::directory_info(&self.dir).map_err(|e| format!("{e:#}"));
         self.revocations = org::list_revocations(&self.dir).unwrap_or_default();
         self.totp_required = twofa::is_required(&self.dir);
+        self.policy_info = org::policy_info(&self.dir).map_err(|e| format!("{e:#}"));
         self.twofa = self.staff.iter().map(|s| (s.id.clone(), twofa::state_of(&self.dir, &s.id))).collect();
         if self.org_pw_used.map(|t| t.elapsed() > ORG_PW_IDLE).unwrap_or(false) {
             self.forget_org_password();
@@ -189,6 +206,224 @@ impl AdminApp {
             Err(e) => self.err(e),
         }
         self.refresh();
+    }
+
+    /// A szerkesztett házirend változásai a kiadotthoz képest (aláírás előtti összefoglaló).
+    fn policy_changes(&self) -> Option<Vec<String>> {
+        let draft = self.policy_draft.as_ref()?;
+        let current = self.policy_info.as_ref().ok().cloned().flatten();
+        Some(draft.changes_from(current.as_ref().map(|p| &p.settings)))
+    }
+
+    /// Az aláírás előtti összefoglaló elkészítése (változások, törlődő üzenetek).
+    fn review_policy(&mut self) {
+        self.confirm_policy = self.policy_changes();
+        self.policy_delete_ack = false;
+        self.policy_expiring = self
+            .policy_draft
+            .as_ref()
+            .and_then(|d| server::files_expiring_with_retention(&self.dir, d.retention_days).ok())
+            .unwrap_or((0, 0));
+    }
+
+    fn sign_policy(&mut self) {
+        let Some(draft) = self.policy_draft.clone() else { return };
+        if self.policy_expiring.0 > 0 && !self.policy_delete_ack {
+            self.err(anyhow::anyhow!("Confirm the deletion of the stored messages first"));
+            return;
+        }
+        match org::publish_policy(&self.dir, self.org_pw.as_bytes(), draft) {
+            Ok(info) => {
+                self.org_pw_used = Some(Instant::now());
+                self.policy_draft = None;
+                self.confirm_policy = None;
+                self.ok(format!(
+                    "Policy version {} signed. Employees' apps pick it up at their next sync (every 15 minutes).",
+                    info.version
+                ));
+            }
+            Err(e) => self.err(e),
+        }
+        self.refresh();
+    }
+
+    /// 3c: a házirend része (a cégkönyvtár alatt). Minden állapotban kirajzolható.
+    fn policy_ui(&mut self, ui: &mut egui::Ui) {
+        let red = egui::Color32::from_rgb(200, 60, 60);
+        let amber = egui::Color32::from_rgb(190, 130, 20);
+        ui.strong("Company policy");
+        ui.small(
+            "Signed with the organisation key. Rules marked \"server\" are enforced by this server for every \
+             app; the others bind honest apps only (this is not data-loss prevention).",
+        );
+        let current = match &self.policy_info {
+            Err(e) => {
+                ui.colored_label(
+                    red,
+                    format!("policy.json is INVALID: {e}. The server keeps the last valid policy (or strict defaults); sign a new one."),
+                );
+                None
+            }
+            Ok(None) => {
+                ui.label("No policy: apps use their built-in behaviour.");
+                None
+            }
+            Ok(Some(p)) => {
+                let age_days = now_unix().saturating_sub(p.issued_unix) / 86_400;
+                if p.stale {
+                    ui.colored_label(red, format!("Policy version {} is {age_days} day(s) old: apps warn. Re-sign the directory.", p.version));
+                } else {
+                    ui.label(format!("Policy version {}, signed {age_days} day(s) ago.", p.version));
+                }
+                Some(p.settings.clone())
+            }
+        };
+        if self.policy_draft.is_none() {
+            if let Some(st) = &current {
+                egui::Grid::new("policy_view").striped(true).show(ui, |ui| {
+                    for (k, v) in st.describe() {
+                        ui.label(k);
+                        ui.monospace(v);
+                        ui.end_row();
+                    }
+                });
+            }
+            let label = if current.is_some() { "Edit policy…" } else { "Create policy…" };
+            if ui.button(label).clicked() {
+                self.policy_draft = Some(current.unwrap_or_else(PolicySettings::initial));
+            }
+            return;
+        }
+        let Some(d) = self.policy_draft.as_mut() else { return };
+        egui::Grid::new("policy_edit").striped(true).num_columns(3).show(ui, |ui| {
+            ui.label("Minimum app version");
+            ui.add(egui::TextEdit::singleline(&mut d.min_client_version).desired_width(80.0));
+            ui.small("older apps warn and can only receive (0.0.0 = none) · app");
+            ui.end_row();
+            ui.label("Unknown sender");
+            egui::ComboBox::from_id_source("pol_unknown")
+                .selected_text(format!("{:?}", d.unknown_sender))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut d.unknown_sender, UnknownSender::Refuse, "Refuse");
+                    ui.selectable_value(&mut d.unknown_sender, UnknownSender::Warn, "Warn");
+                });
+            ui.small("app");
+            ui.end_row();
+            ui.label("Forward secrecy");
+            egui::ComboBox::from_id_source("pol_fs")
+                .selected_text(format!("{:?}", d.fs_policy))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut d.fs_policy, FsPolicy::Required, "Required");
+                    ui.selectable_value(&mut d.fs_policy, FsPolicy::Preferred, "Preferred");
+                });
+            ui.small("app");
+            ui.end_row();
+            ui.label("Unlock");
+            egui::ComboBox::from_id_source("pol_unlock")
+                .selected_text(format!("{:?}", d.unlock_min))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut d.unlock_min, UnlockMin::Pin, "Pin (PIN or master password)");
+                    ui.selectable_value(&mut d.unlock_min, UnlockMin::KeystoreOnly, "KeystoreOnly (not offered by apps yet)");
+                    ui.selectable_value(&mut d.unlock_min, UnlockMin::MasterPassword, "MasterPassword (no PIN)");
+                });
+            ui.small("app");
+            ui.end_row();
+            ui.label("Auto-lock (minutes)");
+            ui.add(egui::DragValue::new(&mut d.autolock_minutes).clamp_range(1..=240));
+            ui.small("app");
+            ui.end_row();
+            ui.label("2FA session (hours)");
+            ui.add(egui::DragValue::new(&mut d.totp_every_hours).clamp_range(1..=72));
+            ui.small("server");
+            ui.end_row();
+            ui.label("Max file size (MiB)");
+            ui.add(egui::DragValue::new(&mut d.max_file_mb).clamp_range(1..=16_384));
+            ui.small("server (never above config.json)");
+            ui.end_row();
+            ui.label("Retention (days)");
+            ui.add(egui::DragValue::new(&mut d.retention_days).clamp_range(1..=365));
+            ui.small("server (never above config.json)");
+            ui.end_row();
+            ui.label("Guest uploads");
+            ui.checkbox(&mut d.allow_guests, "allowed (upload tokens / invites)");
+            ui.small("server");
+            ui.end_row();
+            ui.label("Max directory age (days)");
+            ui.add(egui::DragValue::new(&mut d.max_directory_age_days).clamp_range(1..=30));
+            ui.small("app (re-sign the directory more often than this)");
+            ui.end_row();
+            ui.label("Secure delete of originals");
+            ui.checkbox(&mut d.secure_delete_original, "on by default");
+            ui.small("app");
+            ui.end_row();
+        });
+        if let Err(e) = d.validate() {
+            ui.colored_label(red, format!("{e:#}"));
+        }
+        let valid = d.validate().is_ok();
+        ui.horizontal(|ui| {
+            if ui.add_enabled(valid, egui::Button::new("Review changes…")).clicked() {
+                self.review_policy();
+            }
+            if ui.button("Cancel").clicked() {
+                self.policy_draft = None;
+                self.confirm_policy = None;
+            }
+        });
+        if let Some(changes) = self.confirm_policy.clone() {
+            ui.group(|ui| {
+                if changes.is_empty() {
+                    ui.label("No change: nothing to sign.");
+                    return;
+                }
+                ui.strong("This changes the rules for every employee:");
+                for c in &changes {
+                    ui.monospace(format!("• {c}"));
+                }
+                if let Some(d) = &self.policy_draft {
+                    if d.fs_policy == FsPolicy::Required {
+                        ui.colored_label(amber, "Forward secrecy Required: colleagues without published one-time keys cannot receive files.");
+                    }
+                    let guests_were_on = current.as_ref().map(|p| p.allow_guests).unwrap_or(true);
+                    if !d.allow_guests && guests_were_on {
+                        ui.colored_label(
+                            amber,
+                            "Guest uploads off: every token upload stops at once, also from older apps (0.8.x). Guests, \
+                             invites and contacts who send with an upload token can no longer deliver files.",
+                        );
+                    }
+                    if d.min_client_version != "0.0.0" {
+                        ui.colored_label(amber, format!("Apps older than {} can only receive files.", d.min_client_version));
+                    }
+                }
+                let (n, bytes) = self.policy_expiring;
+                if n > 0 {
+                    ui.colored_label(
+                        red,
+                        format!(
+                            "The shorter retention DELETES {n} stored message(s) ({bytes} bytes) older than {} day(s), \
+                             within 5 minutes of signing. This cannot be undone.",
+                            self.policy_draft.as_ref().map(|d| d.retention_days).unwrap_or(0)
+                        ),
+                    );
+                    ui.checkbox(&mut self.policy_delete_ack, format!("Yes, delete these {n} message(s)"));
+                }
+                let directory_too = matches!(self.dir_info, Ok(Some(_)));
+                ui.small(if directory_too {
+                    "Signing uses the organisation key for the company policy AND the directory (so that its maximum age follows the policy)."
+                } else {
+                    "Signing uses the organisation key for the company policy."
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Admin password:");
+                    ui.add(egui::TextEdit::singleline(&mut *self.org_pw).password(true).desired_width(180.0));
+                    let can = !self.org_pw.is_empty() && (n == 0 || self.policy_delete_ack);
+                    if ui.add_enabled(can, egui::Button::new("Sign policy")).clicked() {
+                        self.sign_policy();
+                    }
+                });
+            });
+        }
     }
 
     /// A cégkönyvtár része (a dolgozólista alatt).
@@ -284,6 +519,11 @@ impl AdminApp {
             if !self.org_pw.is_empty() && ui.small_button("Forget password").clicked() {
                 self.forget_org_password();
             }
+        });
+        ui.small(match &self.policy_info {
+            Ok(Some(_)) => "Re-signing, approving and revoking sign the directory AND the company policy (unchanged, so that apps do not see it as out of date).",
+            Ok(None) => "Re-signing, approving and revoking sign the directory.",
+            Err(_) => "Re-signing, approving and revoking sign the directory; the company policy is invalid and is not re-signed.",
         });
         ui.small("The password is kept only in memory, and cleared after 5 minutes of inactivity.");
 
@@ -559,6 +799,10 @@ impl AdminApp {
             }
             ui.separator();
             self.org_ui(ui);
+            if matches!(self.org_fp, Ok(Some(_))) {
+                ui.separator();
+                self.policy_ui(ui);
+            }
         });
 
         // Jóváhagyás: a teljes ujjlenyomatot a dolgozóval kell összevetni.
@@ -847,6 +1091,34 @@ mod tests {
         assert!(matches!(app.dir_info, Ok(Some(ref i)) if i.entries == 0 && i.up_to_date()));
         app.new_name = "Kiss Anna".into();
         app.add();
+        frame(&mut app);
+        // 3c: házirend a felületről: szerkesztés, összefoglaló, aláírás; érvénytelen fájl kirajzolása.
+        frame(&mut app);
+        app.policy_draft = Some(PolicySettings::initial());
+        frame(&mut app);
+        app.policy_draft.as_mut().unwrap().allow_guests = false;
+        app.policy_draft.as_mut().unwrap().max_directory_age_days = 99;
+        frame(&mut app);
+        app.policy_draft.as_mut().unwrap().max_directory_age_days = 2;
+        app.review_policy();
+        assert_eq!(app.policy_expiring, (0, 0));
+        assert_eq!(app.confirm_policy.as_ref().unwrap().len(), 11, "first policy lists every field");
+        frame(&mut app);
+        app.sign_policy();
+        assert!(matches!(app.policy_info, Ok(Some(ref p)) if !p.settings.allow_guests), "{:?}", app.status);
+        assert!(app.policy_draft.is_none());
+        // a könyvtár is újra lett aláírva, a házirend elavulási idejével
+        assert!(matches!(app.dir_info, Ok(Some(ref i)) if i.max_age_secs == 2 * 86_400));
+        frame(&mut app);
+        app.policy_draft = app.policy_info.as_ref().unwrap().as_ref().map(|p| p.settings.clone());
+        app.review_policy();
+        assert!(app.confirm_policy.as_ref().unwrap().is_empty());
+        frame(&mut app);
+        app.policy_draft = None;
+        app.confirm_policy = None;
+        std::fs::write(data.join("policy.json"), b"{broken").unwrap();
+        app.refresh();
+        assert!(app.policy_info.is_err());
         frame(&mut app);
         app.forget_org_password();
         assert!(app.org_pw.is_empty());

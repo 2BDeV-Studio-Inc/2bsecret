@@ -96,6 +96,10 @@ pub(crate) struct ServerUi {
     totp_code: String,
     /// Folyamatban lévő beállítás: base32 titok és `otpauth://` hivatkozás (csak memóriában).
     totp_setup: Option<(Zeroizing<String>, Zeroizing<String>)>,
+    /// 3c: az érvényes házirend (az állapot újratöltésekor számolva).
+    pub(crate) policy: crate::mailbox::EffectivePolicy,
+    /// Melyik házirend-változat alapértékeit vettük már át (változat, szigorú-e).
+    policy_applied: Option<(u64, bool)>,
 }
 
 impl ServerUi {
@@ -138,6 +142,8 @@ impl Default for ServerUi {
             totp_checked: false,
             totp_needed: false,
             totp_code: String::new(),
+            policy: Default::default(),
+            policy_applied: None,
             totp_setup: None,
         }
     }
@@ -216,11 +222,26 @@ impl App {
             }
         }
         self.srv.own_fp = own_identity_fingerprint(&self.device_dir).ok();
+        self.apply_policy();
         self.srv.org_people = if self.srv.org_state.is_some() {
             load_org_people(&self.device_dir).unwrap_or_default()
         } else {
             OrgPeople::default()
         };
+    }
+
+    /// 3c: az érvényes házirend újraszámolása. Új házirend-változatnál az alapértékek átvétele
+    /// (az eredeti biztonságos törlése); az FS-választás mindig a házirendhez szigorodik.
+    pub(crate) fn apply_policy(&mut self) {
+        self.srv.policy = crate::mailbox::effective_policy(&self.device_dir);
+        let key = (self.srv.policy.version, self.srv.policy.strict);
+        if self.srv.policy.settings.is_some() && self.srv.policy_applied != Some(key) {
+            if let Some(d) = self.srv.policy.secure_delete_default() {
+                self.securely_delete_original = d;
+            }
+            self.srv.policy_applied = Some(key);
+        }
+        self.srv.forward_secrecy = self.srv.policy.clamp_fs(self.srv.forward_secrecy);
     }
 
     /// Vállalati mód: kolléga keresése név szerint. Egy személy kijelölése az összes eszközét
@@ -624,6 +645,11 @@ impl App {
                 if !r.own_cert {
                     self.status.push_str(" Your device is not approved yet.");
                 }
+                match &r.policy {
+                    Ok(p) if p.changed => self.status.push_str(&format!(" Company policy updated (version {}).", p.version)),
+                    Ok(_) => {}
+                    Err(e) => self.status.push_str(&format!(" COMPANY POLICY PROBLEM: {e}")),
+                }
                 self.refresh_server_state();
                 self.refresh_sharing_state();
             }
@@ -843,11 +869,24 @@ impl App {
                     ForwardSecrecy::Off => "Off (long-term key)",
                 })
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.srv.forward_secrecy, ForwardSecrecy::Required, "Required (recommended)");
-                    ui.selectable_value(&mut self.srv.forward_secrecy, ForwardSecrecy::Preferred, "Preferred (falls back to long-term key)");
-                    ui.selectable_value(&mut self.srv.forward_secrecy, ForwardSecrecy::Off, "Off (long-term key)");
+                    // 3c: a házirend által nem engedett (lazább) választás nem jelenik meg.
+                    for (fs, label) in [
+                        (ForwardSecrecy::Required, "Required (recommended)"),
+                        (ForwardSecrecy::Preferred, "Preferred (falls back to long-term key)"),
+                        (ForwardSecrecy::Off, "Off (long-term key)"),
+                    ] {
+                        if self.srv.policy.clamp_fs(fs) == fs {
+                            ui.selectable_value(&mut self.srv.forward_secrecy, fs, label);
+                        }
+                    }
                 });
+            if self.srv.policy.settings.is_some() && self.srv.policy.clamp_fs(ForwardSecrecy::Off) != ForwardSecrecy::Off {
+                ui.weak("(limited by your company's policy)");
+            }
         });
+        if let Some(why) = self.srv.policy.send_blocked() {
+            ui.colored_label(BAD, why);
+        }
         match self.srv.forward_secrecy {
             ForwardSecrecy::Required => {
                 ui.label("Each recipient's file uses a one-time key that they delete after opening it. You get no copy for yourself, and a recipient who has no one-time key available yet is skipped.");
@@ -1157,7 +1196,71 @@ impl App {
                         ui.weak("Not updated yet. After the administrator approved you, press Update.");
                     }
                 }
+                self.policy_ui(ui);
             });
+    }
+
+    /// 3c: az érvényes házirend megjelenítése (mindig kirajzolható, minden állapotban).
+    pub(crate) fn policy_ui(&mut self, ui: &mut egui::Ui) {
+        let p = self.srv.policy.clone();
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new(match (&p.settings, p.strict) {
+            (None, _) => "Company policy: none".to_string(),
+            (Some(_), true) => "Company policy: STRICT DEFAULTS (problem)".to_string(),
+            (Some(_), false) => format!("Company policy: version {}", p.version),
+        })
+        .id_source("company_policy")
+        .default_open(p.fault.is_some() || p.stale)
+        .show(ui, |ui| {
+            if let Some(f) = &p.fault {
+                ui.colored_label(
+                    BAD,
+                    if p.strict {
+                        format!("The company policy could not be accepted: {f}. Strict defaults are in force until a valid one arrives.")
+                    } else {
+                        format!("A newer company policy was refused: {f}. The last valid policy stays in force.")
+                    },
+                );
+            }
+            if p.stale {
+                ui.colored_label(
+                    WARN,
+                    format!(
+                        "The company policy is out of date (signed {}): the server may be withholding a newer one. \
+                         Ask the administrator to re-sign the directory.",
+                        ago(p.issued_unix)
+                    ),
+                );
+            }
+            match &p.settings {
+                None => {
+                    ui.weak("Your company has not published a policy: the app's built-in behaviour applies.");
+                }
+                Some(st) => {
+                    if !p.strict {
+                        ui.weak(format!("Signed by your organisation key {}.", ago(p.issued_unix)));
+                    }
+                    egui::Grid::new("policy_grid").striped(true).show(ui, |ui| {
+                        for (k, v) in st.describe() {
+                            ui.label(k);
+                            ui.monospace(v);
+                            ui.weak(match k {
+                                "allow_guests" | "max_file_mb" | "retention_days" | "totp_every_hours" => "server",
+                                _ => "this app",
+                            });
+                            ui.end_row();
+                        }
+                    });
+                    if st.unlock_min == crate::org::policy::UnlockMin::KeystoreOnly {
+                        ui.weak("keystore_only: this app version does not offer keystore-only unlock; PIN rules apply.");
+                    }
+                    ui.weak(
+                        "The policy binds this app as an honest client; it is not data-loss prevention (DLP). \
+                         Rules marked \"server\" are enforced by the server for every app version.",
+                    );
+                }
+            }
+        });
     }
 
     /// Folyamatjelző a háttérfeladathoz.
@@ -1314,6 +1417,48 @@ mod tests {
             mak_protected_b64: String::new(),
             enrolled_unix: 0,
             org_fp: None,
+        }
+    }
+
+    /// 3c: a házirend-panel minden állapotban kirajzolható (nincs, érvényes, elavult, elutasított
+    /// újabb, szigorú alapérték), és az FS-választó a házirendhez szigorodik. Kulcstár nem kell.
+    #[test]
+    fn policy_panel_renders_in_every_state_and_clamps_fs() {
+        use crate::mailbox::EffectivePolicy;
+        use crate::org::policy::{FsPolicy, PolicySettings, UnlockMin};
+        let mut app = App::default();
+        let draw = |app: &mut App| {
+            let ctx = egui::Context::default();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.policy_ui(ui);
+                    app.server_send_ui(ui);
+                });
+            });
+        };
+        draw(&mut app);
+        let mut st = PolicySettings::initial();
+        st.fs_policy = FsPolicy::Required;
+        st.unlock_min = UnlockMin::KeystoreOnly;
+        st.min_client_version = "99.0.0".into();
+        let states = [
+            EffectivePolicy { settings: Some(st.clone()), version: 7, issued_unix: 1, ..Default::default() },
+            EffectivePolicy { settings: Some(st.clone()), version: 7, issued_unix: 1, stale: true, ..Default::default() },
+            EffectivePolicy { settings: Some(st.clone()), version: 7, fault: Some("bad signature".into()), ..Default::default() },
+            EffectivePolicy {
+                settings: Some(PolicySettings::strict()),
+                fault: Some("bad signature".into()),
+                strict: true,
+                ..Default::default()
+            },
+        ];
+        for p in states {
+            app.srv.policy = p;
+            app.srv.forward_secrecy = app.srv.policy.clamp_fs(ForwardSecrecy::Off);
+            // a házirend Required; a szigorú alapérték Preferred (nem zár ki az előkulcs nélküli címzettől)
+            let want = if app.srv.policy.strict { ForwardSecrecy::Preferred } else { ForwardSecrecy::Required };
+            assert_eq!(app.srv.forward_secrecy, want);
+            draw(&mut app);
         }
     }
 
