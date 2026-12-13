@@ -112,7 +112,15 @@ Plan: `docs/PHASE3-PLAN.md`. Stop points: report after each part; permission mat
   cert role from `staff.json` (`role: admin|member` pending change), `org.pub.json`, `org key export|remove-from-server|passwd`,
   `--org-key FILE` (`OrgKeySource`), `admin remote on|off|status`, `check_admin_password_strength` (16 chars, 80 bits,
   no repeats). No log: anonymous counts in `admin-counters.json`. Local panel: role button, key-file field, remote status.
-  Next: 3d-2 (mutating ops, step-up/new-code TOTP, rate limit), then 3d-3 (remote panel).
+  3d-2 DONE 2026-12-13: mutating `Admin*` ops (StaffAdd/Code/Approve = S: code entered ≤5 min ago, ticket carries
+  `fresh_until`; SetDisabled/Remove/SetRole/2faReset/PublishDirectory/PublishPolicy = Ú: `totp_code` in the request,
+  consumed), plus J read op `AdminPublishInputs`. Every mutation has `request_id` (idempotency, in memory 10 min, ok
+  replies only, `admin_request_reused`). Not on self (`admin_self`), never the last active admin (`admin_last`), remove
+  only when disabled; disable+remove rate 5/h/admin, 10/24h total (`admin_rate_limited`, in memory). Signing happens
+  on the admin's machine via the shared planner `server::org::build_publication`; the server's `accept_remote` checks
+  signature/root, version > current (policy > high water), ≤1 h old, and `check_against_state` (kept certs byte-equal,
+  new serials higher, certs match staff.json, no dropped revocations) → `admin_document_rejected` / `admin_stale`.
+  Fuzz target `admin_formats`. Next: 3d-3 (remote panel).
 Planned: groups (new v8 format, v6 caps at 64 recipients), CSV import; phase 4 hash-chained
 metadata log, optional company recovery (Shamir), hardware keys/passkeys, root rotation tooling, packaging, threat model, SBOM.
 Recovery key for the company is OPTIONAL and must be visible in the UI when on (it breaks zero-trust).

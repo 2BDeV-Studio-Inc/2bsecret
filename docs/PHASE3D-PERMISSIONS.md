@@ -6,6 +6,8 @@
 * **3d-1:** közös kapu, olvasó műveletek, távoli mód kapcsolója, `org key export` / `org key remove-from-server`,
   erős admin jelszó, `staff role` (helyben), szerepkör a tanúsítványban.
 * **3d-2:** módosító műveletek, friss TOTP (step-up és új kód), sebességkorlát a letiltásra és a törlésre.
+  **KÉSZ 2026-12-13.** Eltérés: új, J szintű olvasó művelet `AdminPublishInputs` (a panel ebből tervez és ír alá;
+  titok nincs benne). Leírás: `docs/BUSINESS-MODE.md`, „3d-2”.
 * **3d-3:** távoli módú admin felület (`twobsecret-admin --server …`).
 
 ## Alapelvek

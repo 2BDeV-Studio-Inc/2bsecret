@@ -463,3 +463,80 @@ távoli módú panel sincs (3d-3): a hálózati admin most csak olvasni tud.
   egy közben visszaállított 2FA a nyitott kapcsolatot és a jegyet is érvényteleníti.
 * **Napló nincs:** az `admin-counters.json` csak műveletenkénti darabszámot tárol (`ok`, `denied`, `rate_limited`) és a
   számlálás kezdőnapját; név, azonosító, postaláda, IP-cím, időpont nincs benne. Az `admin remote status` kiírja.
+
+---
+
+# 3. fázis, 3d-2: módosító távoli műveletek
+
+A mátrix (`docs/PHASE3D-PERMISSIONS.md`) szerint. A hálózati admin most már módosíthat, de **aláírni továbbra is csak a
+cégkulccsal, az admin gépén** lehet: a szerver kész, aláírt dokumentumot kap, és ugyanúgy ellenőrzi, mint egy kliens,
+plusz a saját állapotával. A távoli módú panel a 3d-3-ban jön; addig ezeket a műveleteket a protokoll és a tesztek
+használják.
+
+## Műveletek és TOTP-szintek
+
+| Művelet | Szint | Megjegyzés |
+|---|---|---|
+| `AdminPublishInputs` | J | az aláíráshoz kellő adatok (kiadott könyvtár és házirend, eszközök igénylései; titok nincs benne) |
+| `AdminStaffAdd { name, hours }` | S | válasz: a kód (csak itt látszik); ismétlődő név: `admin_exists` |
+| `AdminStaffCode { staff_id, hours }` | S | a dolgozó korábbi, fel nem használt kódjai érvénytelenek; letiltott célnak nincs kód (`admin_target_disabled`), legfeljebb 5 eszköz |
+| `AdminApprove { mailbox_id, fingerprint }` | S | csak rögzíti; ha az eszköz azóta más identitást küldött: `admin_stale` |
+| `AdminStaffSetDisabled { …, disabled }` | Ú | a letiltás sebességkorlátos, a visszaengedés nem |
+| `AdminStaffRemove` | Ú | csak letiltott dolgozót (`admin_not_disabled`); sebességkorlátos |
+| `AdminStaffSetRole { role }` | Ú | a lefokozás azonnal hat, az előléptetés a következő aláírt közzététellel |
+| `Admin2faReset` | Ú | a cél jegyei és (kötelező TOTP mellett) nyitott kapcsolatai is megszűnnek |
+| `AdminPublishDirectory` (test: aláírt könyvtár + újraaláírt házirend) | Ú | lent |
+| `AdminPublishPolicy { delete_expired }` (test: aláírt házirend + újraaláírt könyvtár) | Ú | lent |
+
+* **J**: érvényes TOTP-munkamenet. **S**: a kódot 5 percen belül adta meg (a jegy is viszi ezt az időpontot, egy új
+  kapcsolaton nem frissül); régebbi: `totp_required`. **Ú**: a kérés maga visz egy új kódot (`totp_code`), a szerver
+  elhasználja; ugyanaz a kód másodszor `totp_code_used`, rossz kód hibás próba (5 után zárolás). Egy sikeres Ú kód a
+  kapcsolatot 5 percre frissé teszi.
+* **Önmagán** egy admin távolról nem tilthatja le, nem törölheti, nem fokozhatja le magát, és a saját 2FA-ját sem
+  állíthatja vissza (`admin_self`; helyben igen). Az **utolsó aktív admint** nem lehet letiltani, törölni, lefokozni
+  (`admin_last`). Mivel a hívó maga is aktív admin, ez távolról csak párhuzamos helyi módosításnál fordulhat elő; a
+  feltétel a zár (`admin.lock`) alatt mélységi védelemként fut.
+* **Sebességkorlát** (a 120 / 10 perces kvótán felül): letiltás és törlés együtt adminonként 5 / óra, a szerveren
+  összesen 10 / 24 óra (`admin_rate_limited`). Csak a sikeres művelet számít; a helyi panelt nem érinti. Memóriában
+  van: a szerver újraindítása nullázza (egy ellopott admin eszköz nem tudja újraindítani a szervert).
+* **Idempotencia:** minden módosító kérés visz egy `request_id`-t (32 hex, a panel választja). Ha ugyanaz az admin
+  ugyanazt a kérést ugyanazzal az azonosítóval újraküldi (pl. megszakadt kapcsolat után, akár másik kapcsolaton),
+  10 percig a kész választ kapja, a művelet nem fut le még egyszer, és a kódot sem kéri újra. Ugyanaz az azonosító
+  más tartalommal vagy még futó kéréssel: `admin_request_reused`. Csak a sikeres válasz tárolódik (memóriában; az
+  `AdminStaffAdd` válasza a kódot is tartalmazza, ez a lejáratig a szerver memóriájában marad).
+* **Számláló:** a műveletek új nevekkel kerülnek az `admin-counters.json`-ba (`staff_add`, `staff_code`, `approve`,
+  `staff_disable`, `staff_enable`, `staff_remove`, `staff_role`, `totp_reset`, `publish_inputs`, `publish_directory`,
+  `publish_policy`), ugyanazzal a három mezővel. Az idempotens ismétlés nem számít újra.
+
+## Aláírt dokumentumok fogadása
+
+A panel az `AdminPublishInputs` válaszából **ugyanazzal a tervezővel** készíti a könyvtárat, mint a helyi panel és a
+parancssor (`server::org::build_publication`: a tervezés tiszta függvény lett, a helyi aláírás is ezen megy át).
+Távolról a panel szigorú: ha a kiadott könyvtár nem a saját cégkulcsával ellenőrizhető, nem kezd tiszta lappal, hanem
+hibát ad (különben egy rosszindulatú szerver a visszavonások eldobására vehetné rá).
+
+A szerver elutasítja (`admin_document_rejected`, a fájlok nem változnak), ha:
+
+* az aláírás nem a cégkulcsé, a szervezet más, a könyvtárban nem pontosan ez az egy gyökér szerepel;
+* a változat nem nagyobb a mostaninál (könyvtár) vagy a valaha kiadottnál (házirend, `policy.version`): visszagörgetés
+  és visszajátszás ellen;
+* a dokumentum egy óránál régebben készült, vagy lejárt tanúsítványt tartalmaz;
+* a könyvtár lejárati ideje nem a házirendé;
+* egy megtartott tanúsítvány nem bájtra azonos a mostanival, vagy egy új sorszáma nem nagyobb minden eddiginél;
+* a visszavonási lista rövidül (csak lejárt elem eshet ki), ismeretlen sorszámot von vissza, vagy egy most érvényes
+  tanúsítvány kimarad anélkül, hogy visszavonnák;
+* `AdminPublishDirectory`: a házirend nincs újraaláírva (ha van érvényes), vagy a beállításai eltérnek a mostanitól
+  (beállítást csak az `AdminPublishPolicy` változtathat).
+
+`admin_stale`, ha egy tanúsítvány nem egyezik a szerver állapotával: nem aktív dolgozó, nem jóváhagyott eszköz, más
+ujjlenyomat, más név vagy szerep, mint a `staff.json`-ban. A panel ilyenkor frissít és újra aláír.
+
+`AdminPublishPolicy`: ha van kiadott könyvtár, annak újraaláírt változata is kell (a lejárati idő kövesse a házirendet).
+Ha a megőrzés miatt tárolt üzenet törlődne, `delete_expired = true` nélkül `admin_confirm_required`.
+
+## Ami nem változott
+
+* A helyi panel és a parancssor (`--dir`) továbbra is „root”: TOTP és sebességkorlát nélkül.
+* A TOTP kötelezővé tétele, a saját 2FA visszaállítása, `org init`, `org key …`, `admin remote on|off`, `delete-mailbox`,
+  vendégkód, szerverbeállítások: csak helyben.
+* Napló továbbra sincs (4. fázis); csak a névtelen számláló.
