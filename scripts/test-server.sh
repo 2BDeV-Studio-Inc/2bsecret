@@ -21,13 +21,19 @@
 #   --bin FÁJL       kész twobsecret-server bináris, nincs build (pl. Termuxon, vagy a teljes build)
 #   --keep           kilépéskor NEM törli az adatmappát (kiírja, hol van)
 #   --check          mindent felállít, ellenőriz, majd rögtön leáll és takarít (gyors önteszt)
+#   --client         (--check-kel együtt) kliensteszt: a kiírt Anna-kódot a valódi klienskód váltja be
+#                    (tests/test_server_client.rs): beváltás, 2FA-beállítás (ha --2fa), identitás,
+#                    jóváhagyás a szerver parancssorával, cégkönyvtár-szinkron. A teljes (GUI-s)
+#                    buildet fordítja, és egy ideiglenes, elszigetelt gnome-keyringet használ
+#                    (dbus-run-session), a kernel-kulcstárat (keyutils) pedig nem használja; a saját
+#                    kulcstáradhoz nem nyúl, ezt a teszt maga ellenőrzi. Termuxon nem fut.
 #   -h, --help       ez a súgó
 set -euo pipefail
 
 SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
 ROOT="$(cd "$(dirname "$SELF")/.." && pwd)"
 
-TWOFA=0; PORT=7443; PUBLIC_HOST=""; HOURS=72; BIN=""; KEEP=0; CHECK=0
+TWOFA=0; PORT=7443; PUBLIC_HOST=""; HOURS=72; BIN=""; KEEP=0; CHECK=0; CLIENT=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --2fa) TWOFA=1; shift ;;
@@ -37,7 +43,8 @@ while [ $# -gt 0 ]; do
     --bin) BIN="${2:?--bin FÁJL}"; shift 2 ;;
     --keep) KEEP=1; shift ;;
     --check) CHECK=1; shift ;;
-    -h|--help) sed -n '2,24p' "$SELF"; exit 0 ;;
+    --client) CLIENT=1; shift ;;
+    -h|--help) sed -n '2,30p' "$SELF"; exit 0 ;;
     *) echo "Ismeretlen kapcsoló: $1 (súgó: bash scripts/test-server.sh --help)" >&2; exit 2 ;;
   esac
 done
@@ -50,6 +57,13 @@ die()  { printf '\033[31mHIBA: %s\033[0m\n' "$*" >&2; exit 1; }
 case "$PORT" in ''|*[!0-9]*) die "A port szám legyen: $PORT" ;; esac
 [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || die "A port 1 és 65535 között legyen: $PORT"
 case "$HOURS" in ''|*[!0-9]*|0) die "A --hours pozitív egész legyen: $HOURS" ;; esac
+if [ "$CLIENT" = 1 ]; then
+  # A kliensteszt beváltja Anna kódját; utána a kód már nem használható, ezért csak --check-kel.
+  [ "$CHECK" = 1 ] || die "A --client csak a --check-kel együtt használható (a teszt felhasználja Anna kódját)."
+  for c in cargo dbus-run-session dbus-send gnome-keyring-daemon; do
+    command -v "$c" >/dev/null || die "A --client-hez kell: $c (Debian/Ubuntu: apt install dbus gnome-keyring)"
+  done
+fi
 
 # ── Takarítás: minden kilépési úton (Ctrl+C, hiba, normál vég) ──
 TMP=""; SRV_PID=""
@@ -197,6 +211,34 @@ Napló: $LOG
 EOF
 if [ "$PUBLIC_HOST" != "127.0.0.1" ]; then
   echo "Ha más gép nem éri el: nyisd meg a $PORT/tcp portot a tűzfalon (pl. ufw allow $PORT/tcp), majd zárd vissza."
+fi
+
+if [ "$CLIENT" = 1 ]; then
+  say "4. Kliensteszt: Anna kódjának beváltása valódi klienskóddal"
+  ( cd "$ROOT" && cargo test --release --locked --test test_server_client --no-run ) \
+    || die "A kliensteszt nem fordul."
+  # Elszigetelt kulcstár: saját adat- és futásidejű mappa, így a gnome-keyring nem a felhasználó
+  # login-kulcstárát és nem a futó démonját használja. Üres jelszóval jön létre, a mappával együtt törlődik.
+  KR="$TMP/keyring"
+  mkdir -p "$KR/data" "$KR/run" && chmod 700 "$KR/run"
+  TWOBSECRET_TESTSRV_CODE="$CODE_ANNA" TWOBSECRET_TESTSRV_BIN="$SRV" TWOBSECRET_TESTSRV_DIR="$DATA" \
+  TWOBSECRET_TESTSRV_ORG_FP="$ORG_FP" TWOBSECRET_ORG_PASSWORD_FILE="$PWFILE" \
+  XDG_DATA_HOME="$KR/data" XDG_RUNTIME_DIR="$KR/run" \
+    dbus-run-session -- bash -c '
+      set -euo pipefail
+      # Előtérben, saját PID-del: a teszt végén biztosan leáll (különben a démon túlélné a munkamenetet).
+      echo "" | gnome-keyring-daemon --foreground --unlock --components=secrets \
+          --control-directory="$XDG_RUNTIME_DIR/keyring" >/dev/null 2>&1 &
+      kpid=$!
+      trap "kill $kpid 2>/dev/null || true; wait $kpid 2>/dev/null || true" EXIT
+      for _ in $(seq 1 50); do
+        dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus \
+          org.freedesktop.DBus.NameHasOwner string:org.freedesktop.secrets 2>/dev/null | grep -q "boolean true" && break
+        sleep 0.1
+      done
+      cd "$1" && cargo test --release --locked --test test_server_client -- --ignored --nocapture
+    ' _ "$ROOT" || die "A kliensteszt nem sikerült (a szerver naplója: $LOG)"
+  ok "Kliensteszt: beváltás, jóváhagyás, szinkron rendben"
 fi
 
 if [ "$CHECK" = 1 ]; then
