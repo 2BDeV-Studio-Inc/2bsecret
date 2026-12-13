@@ -2631,17 +2631,78 @@ mod phase0_tests {
     const GOOD_PASSWORD: &[u8] = b"correct horse battery staple 42";
     const OTHER_PASSWORD: &[u8] = b"another-long passphrase, 7 words!";
 
+    /// Ennyit vár a szonda a kulcstárra. Zárolt keyring esetén a Secret Service
+    /// feloldási ablakot nyit, és a hívás addig nem tér vissza (fej nélkül soha).
+    const KEYSTORE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// Egyszer már lejárt a szonda ideje: a további tesztek nem várnak újra
+    /// (és nem indítanak újabb, szintén beragadó szálakat), hanem rögtön kihagyják magukat.
+    static KEYSTORE_PROBE_TIMED_OUT: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    /// `probe` futtatása külön szálon, legfeljebb `timeout` ideig.
+    /// `None` = lejárt az idő; a szál ilyenkor beragadva a háttérben marad
+    /// (a tesztfolyamat végén megszűnik), mert egy blokkoló hívást nem lehet megszakítani.
+    pub(crate) fn probe_with_timeout<T: Send + 'static>(
+        probe: impl FnOnce() -> T + Send + 'static,
+        timeout: std::time::Duration,
+    ) -> Option<T> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("keystore-probe".into())
+            .spawn(move || {
+                let _ = tx.send(probe());
+            })
+            .expect("spawn keystore probe thread");
+        rx.recv_timeout(timeout).ok()
+    }
+
     pub(crate) fn keystore_available() -> bool {
-        match protect_private_key(b"availability probe") {
-            Ok(_) => true,
-            Err(e) => {
-                // A libtest a tesztszálat a teszt nevéről nevezi el; a testbuilds.yml
-                // összegzése ebből a sorból listázza a kihagyott teszteket.
-                let name = std::thread::current().name().unwrap_or("?").to_string();
+        use std::sync::atomic::Ordering;
+        // A libtest a tesztszálat a teszt nevéről nevezi el; a testbuilds.yml
+        // összegzése ebből a sorból listázza a kihagyott teszteket.
+        let name = std::thread::current().name().unwrap_or("?").to_string();
+        if KEYSTORE_PROBE_TIMED_OUT.load(Ordering::SeqCst) {
+            eprintln!("SKIPPED {name} (OS key store unavailable): earlier probe timed out (locked keyring?)");
+            return false;
+        }
+        let res = probe_with_timeout(
+            || protect_private_key(b"availability probe").map(|_| ()),
+            KEYSTORE_PROBE_TIMEOUT,
+        );
+        match res {
+            Some(Ok(())) => true,
+            Some(Err(e)) => {
                 eprintln!("SKIPPED {name} (OS key store unavailable): {e:#}");
                 false
             }
+            None => {
+                KEYSTORE_PROBE_TIMED_OUT.store(true, Ordering::SeqCst);
+                eprintln!(
+                    "SKIPPED {name} (OS key store unavailable): no answer in {}s (locked keyring?)",
+                    KEYSTORE_PROBE_TIMEOUT.as_secs()
+                );
+                false
+            }
         }
+    }
+
+    #[test]
+    fn keystore_probe_times_out_on_a_backend_that_never_answers() {
+        // Hamis, soha nem válaszoló „kulcstár”: a globális keyring-buildert szándékosan
+        // nem cseréljük le, mert az a párhuzamosan futó többi tesztre is hatna.
+        let (_keep_open, never) = std::sync::mpsc::channel::<()>();
+        let start = std::time::Instant::now();
+        let res = probe_with_timeout(
+            move || never.recv().map(|_| true).unwrap_or(true),
+            std::time::Duration::from_millis(200),
+        );
+        assert!(res.is_none(), "a never-answering probe must time out");
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+
+        // Válaszoló szonda: az eredmény változatlanul visszajön (feloldott eset).
+        let ok = probe_with_timeout(|| 42u32, std::time::Duration::from_secs(5));
+        assert_eq!(ok, Some(42));
     }
 
     fn own_recipient(device_dir: &Path) -> RecipientPublic {
