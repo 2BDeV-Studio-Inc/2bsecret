@@ -199,6 +199,9 @@ felület aláírás előtt összefoglalja a változást.
 
 ## 3d. Távoli adminisztráció (`Admin*` műveletek)
 
+**Jogosultsági mátrix (JÓVÁHAGYVA 2026-12-13):** `docs/PHASE3D-PERMISSIONS.md`. Ahol az alábbi vázlattól eltér
+(cégkulcs csak az admin gépén, kétszintű TOTP, napló helyett számláló, sebességkorlát, három rész), az az irányadó.
+
 **Alapelv:** a **cégkulcs soha nem megy a szerverre**. A panel távoli módban is helyben oldja fel, helyben ír alá,
 és csak a kész aláírt dokumentumot küldi fel. A szerver ellenőrzi az aláírást a saját nyilvános cégkulcsával, és
 megnézi, hogy a változatszám nagyobb-e.
