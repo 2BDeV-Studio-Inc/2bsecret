@@ -156,6 +156,10 @@ igényel.
 
 ## 3c. Aláírt házirend (`OrgPolicy v1`)
 
+**Állapot: KÉSZ 2026-12-13** (nem commitolva a jelentéskor). Eltérések a tervtől: a könyvtár minden újraaláírása a házirendet
+is újraaláírja (a visszatartás elleni elavulás-jelzéshez); a `policy.version` fájl a változatszám visszaesését akadályozza;
+a `keystore_only` a kliensben egyelőre úgy viselkedik, mint a `pin`. Részletek: `docs/BUSINESS-MODE.md` 3c.
+
 **Adatmodell:** egy külön aláírt dokumentum, a szerveren `policy.json`:
 `{ format, v, org_id, version, issued_unix, settings: { min_client_version, unknown_sender: Refuse|Warn,
 fs_policy: Required|Preferred, unlock_min: Pin|KeystoreOnly|MasterPassword, autolock_minutes,

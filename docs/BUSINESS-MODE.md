@@ -282,9 +282,135 @@ Kód: `src/pin.rs`; felület: `src/ui.rs` (fejléc, Settings → *PIN unlock*). 
 * **Munkamenet:** a PIN-es feloldás egy kifejezett `UnlockedIdentity` objektumot ad (a titok `Zeroizing`-ban, az
   ujjlenyomathoz kötve); rejtett globális állapot nincs. A felület tartja a kezében, és `Credential::Unlocked`-ként adja
   át a `*_with` függvényeknek (visszafejtés, küldés, meghívó, előkulcsok, céges beküldés). A régi, jelszót váró
-  nyilvános függvények változatlanok: üres jelszóval továbbra is hibát adnak (teszt). 15 perc tétlenség után (a 3c
-  házirendje majd állítja) és kilépéskor a kulcs törlődik a memóriából; a beírt jelszavak a régi, 5 perces szabály
+  nyilvános függvények változatlanok: üres jelszóval továbbra is hibát adnak (teszt). 15 perc tétlenség után (3c: a
+  házirend `autolock_minutes` értéke) és kilépéskor a kulcs törlődik a memóriából; a beírt jelszavak a régi, 5 perces szabály
   szerint mennek. A **mesterjelszó cseréje, az identitás mentése és a visszavonási tanúsítvány** a mesterjelszót kéri.
 * **Biztonsági modell:** `SECURITY.md` (bors nélkül a PIN értelmetlen; a kulcstárhoz hozzáférő helyi támadó ellen a
   számláló nem véd; Windowson nincs kulcstár-tükör).
+
+# 3. fázis, 3c: aláírt házirend (`OrgPolicy v1`)
+
+Kód: `src/org_policy.rs` (`crate::org::policy`: formátum, ellenőrzés), `src/server_org.rs` (kiadás, `PolicyCache`),
+`src/server.rs` (`PolicyGet`, kényszerítés), `src/mailbox.rs` (`sync_org_policy`, `EffectivePolicy`, `org.json` v2),
+felület: `src/server_ui.rs` (*Company policy*), `src/staff_ui.rs` (admin), parancssor: `twobsecret-server org policy`.
+Fuzz cél: `fuzz/fuzz_targets/policy_formats.rs`.
+
+**A házirend becsületes klienseket köt, nem DLP.** Egy módosított vagy régi kliens a kliensoldali mezőket figyelmen
+kívül hagyhatja; a szerveroldali mezőket a szerver minden kliensnél kényszeríti.
+
+## Kiadás
+
+* Parancssor: `twobsecret-server org policy set allow_guests=off max_directory_age_days=3`. Az első `set` a mostani
+  (házirend nélküli) viselkedésből indul. Aláírás előtt kiírja a változásokat (az elsőnél minden mezőt), és
+  megerősítést kér (`--yes` nélkül). Az admin jelszó a szokásos módon jön (bekérés, `--password-file`,
+  `$TWOBSECRET_ORG_PASSWORD_FILE`), soha nem a parancssorból. `org policy` (vagy `org policy show`) megmutatja,
+  melyik mezőt ki kényszeríti; az `org status` is jelzi a házirendet.
+* Admin felület: *Company policy* → *Edit policy…* → *Review changes…* (összefoglaló és figyelmeztetések, például
+  `fs_policy = required`, vendégek tiltása, `min_client_version`) → admin jelszó → *Sign policy*.
+* A házirend **külön aláírt dokumentum** (`policy.json`), nem a v1 pillanatkép bővítése: a 0.8.5-ös kliensek a
+  pillanatképet változatlanul olvassák. Saját tartományelválasztó (`2BSecret-OrgPolicy-v1`), saját, szigorúan növekvő
+  változatszám. A `policy.version` fájl a valaha kiadott legnagyobb változatot őrzi, így a változatszám a
+  `policy.json` törlése vagy sérülése után sem eshet vissza.
+* **A könyvtár minden újraaláírása (`org publish`, jóváhagyás, visszavonás) a házirendet is újraaláírja** (új
+  változat, friss kiadási idő, ugyanazok a mezők). Így a házirend ugyanúgy elavul, mint a könyvtár, és a kliensek
+  figyelmeztetnek, ha a szerver egy újabbat visszatart. A `max_directory_age_days` a pillanatkép `max_age_secs`
+  mezőjébe is bekerül, így a házirendet nem ismerő (0.8.5-ös) kliensek is ugyanakkor jeleznek. Érvénytelen
+  `policy.json` mellett a könyvtár kiadása nem akad meg (a visszavonások fontosabbak); a házirend ilyenkor nem
+  íródik újra, az admin felület és az `org status` hibát mutat.
+
+## Mezők és kényszerítés
+
+Minden mező kötelező, tartományellenőrzéssel; ismeretlen mező: elutasítás.
+
+| Mező | Érték | Ki kényszeríti | Hatás |
+|---|---|---|---|
+| `allow_guests` | on/off | **szerver** | off: tokenes (vendég) feltöltés, előkulcs-kérés tokennel és új vendégtoken (`AddToken`) `policy_denied` hibával elutasítva, minden kliensverziónál: **a régi (0.8.x) kliensek tokenes feltöltése is azonnal megáll** (a megerősítésnél a parancssor és az admin felület is kiírja). A tagsági (dolgozók közötti) feltöltést nem érinti. Nem számít hibás próbának. |
+| `max_file_mb` | 1–16384 | **szerver** | Egy feltöltés legnagyobb mérete. A `config.json` `max_file_bytes` értékénél nem lehet nagyobb (a kisebbik érvényes). |
+| `retention_days` | 1–365 | **szerver** | A kézbesített fájlok megőrzése. A `config.json` `retention_secs` értékénél nem lehet hosszabb (a rövidebbik érvényes). Rövidítéskor a régebbi üzenetek törlődnek (lásd lent). |
+| `totp_every_hours` | 1–72 | **szerver** | A TOTP-munkamenet-jegy élettartama (alapból 12 óra). A `require_totp` kapcsoló továbbra is a `config.json`-ban van. |
+| `min_client_version` | `x.y.z` (`0.0.0` = nincs) | kliens | Régebbi kliens figyelmeztet, és csak fogad (küldés elutasítva). |
+| `unknown_sender` | refuse/warn | kliens | refuse: az ismeretlen feladó fájlja nem nyílik meg (felület és `decrypt --allow-unknown`). warn: figyelmeztetés után a dolgozó dönt. Házirend nélkül vállalati módban: refuse (2. fázis). |
+| `fs_policy` | required/preferred | kliens | required: csak előkulccsal küld; preferred: az „Off” nem választható. A választó a lazább lehetőségeket nem mutatja, a küldő függvény is szigorít. |
+| `unlock_min` | pin/keystore_only/master_password | kliens | master_password: a PIN-es feloldás és a PIN beállítása tiltva (a meglévő PIN megmarad, és újra működik, ha a házirend engedi). `keystore_only`: a kliens ezt a módot még nem kínálja, úgy viselkedik, mint a `pin`. |
+| `autolock_minutes` | 1–240 | kliens | A feloldott identitás tétlenségi ideje; a beírt jelszavaké is, ha 5 percnél rövidebb. |
+| `max_directory_age_days` | 1–30 | kliens | A könyvtár és a házirend ennyi nap után elavult (figyelmeztetés, nem elutasítás). A fix 7 napot váltja. |
+| `secure_delete_original` | on/off | kliens | Az „eredeti biztonságos törlése” jelölő alapértéke (új házirend-változatnál átveszi; a dolgozó módosíthatja). |
+
+## Fail closed, de nem kizáró
+
+* **Kliens:** csak a rögzített gyökérrel ellenőrzött, szigorúan újabb (és a szerver által bejelentett változatú)
+  házirendet fogadja el. Bármilyen hibánál (rossz aláírás, idegen gyökér, régebbi változat, tartományon kívüli vagy
+  ismeretlen mező) a meglévő házirend marad, és a hiba megjegyződik (`policy_fault`, a felületen piros). Ha még nem
+  volt érvényes házirend, a **szigorú alapérték** lép életbe (`PolicySettings::strict`, lent), amíg érvényes nem érkezik. Ha a szerver „nincs
+  házirend”-et mond, a meglévő marad (korábbi hiba után a szigorú): a hiba miatt soha nem lazul. Sérült `org.json` vállalati
+  módban szintén szigorú alapértéket ad. A fogadás és a mesterjelszós feloldás mindig működik.
+* **Szerver:** a futó szerver a `policy.json`-t csak a saját gyökerével ellenőrizve veszi át (fájlváltozáskor
+  újraolvasva). Érvénytelen, visszagörgetett (kisebb változatú) vagy eltűnt fájlnál az utolsó érvényes marad; ha még
+  nem volt, a szigorú alapérték. A szerver a házirendet nem írja alá, és nem tud újat hamisítani.
+* **Szigorú alapérték, mezőnként.** Két szabály: semmi nem lazább a házirend nélküli vállalati viselkedésnél, és
+  **semmiből nem zár ki, ami már működik** (fogadás a vendégektől is, visszafejtés, küldés, mesterjelszós és PIN-es
+  feloldás; adat nem törlődik). Tesztek: `org_policy_client_…` (Béla szigorú módban fogad, visszafejt, mesterjelszóval
+  és PIN-nel felold, küld) és `org_policy_get_server_…` (érvénytelen házirenddel induló szerver a vendég- és a
+  tagsági feltöltést is fogadja).
+
+  | Mező | Szigorú érték | Miért |
+  |---|---|---|
+  | `min_client_version` | `0.0.0` | nem tiltja a küldést |
+  | `unknown_sender` | refuse | a házirend nélküli vállalati mód is ezt teszi (2. fázis) |
+  | `fs_policy` | preferred | az „Off” nem választható; az előkulcs nélküli címzettnek is elmegy (a `required` kizárná) |
+  | `unlock_min` | pin | a PIN és a mesterjelszó is megy |
+  | `autolock_minutes` | 5 | szigorúbb a beépített 15 percnél, de csak újrafeloldást kér |
+  | `totp_every_hours` | 12 | a beépített érték |
+  | `max_file_mb` | 16384 | vagyis a `config.json` értéke |
+  | `retention_days` | 365 | vagyis a `config.json` értéke: a hiba miatt semmi nem törlődik |
+  | `allow_guests` | on | a vendégektől érkező fájlok fogadása nem állhat meg |
+  | `max_directory_age_days` | 7 | a beépített érték |
+  | `secure_delete_original` | off | a hiba miatt nem töröl fájlt |
+
+## Bővíthetőség (formátumváltozat)
+
+* Minden mező kötelező, a törzset a kliens és a szerver szigorúan olvassa: **ismeretlen mező esetén az egész
+  házirendet elutasítja** (nem hagyja figyelmen kívül), és az utolsó érvényes marad. Egy új mező tehát nem kerülhet
+  csendben egy `v = 1` dokumentumba.
+* A formátumot a `v` mező váltja. Az ellenőrzés sorrendje: aláírás (a pontos törzsbájtok fölött) → fejléc
+  (`format`, `v`; csak ez a két mező, más mezőket itt nem néz) → törzs (szigorúan). Ismeretlen `v` esetén a hiba
+  `UnsupportedPolicyVersion`: a kliens az utolsó érvényes házirendet tartja meg (ha nincs, a szigorú alapértéket),
+  a felület frissítést javasol. A szerver ugyanígy az utolsó érvényeset tartja. Aláírás nélkül a fejlécet sem
+  nézzük (egy hamis „v2” csak aláírási hiba).
+* Egy jövőbeli `v = 2` bevezetésekor a régi kliensek a v1-et tartják meg. Ha a cég a régi klienseknek is szabályt
+  akar adni, a szerver mellette v1-et is kiadhat (új művelet vagy új képesség, a mostani `PolicyGet` változatlan).
+
+## Megőrzés rövidítése (`retention_days`)
+
+* A rövidebb megőrzés **a már kézbesített, régebbi üzeneteket is törli**, a következő takarításnál (legfeljebb 5
+  percen belül az aláírás után). Ez nem történhet csendben: a parancssor és az admin felület aláírás előtt kiírja,
+  hány üzenet (és mennyi bájt) érintett (`server::files_expiring_with_retention`). A parancssorban `--yes` mellett
+  ilyenkor `--delete-expired` is kell, különben elutasítja; az admin felületen külön jelölőnégyzet kell
+  („Yes, delete these N message(s)”), anélkül az aláírás gomb nem aktív.
+
+## Mit ír alá a cégkulcs
+
+* `org policy set` / *Sign policy*: a házirendet, és ha a könyvtár már ki van adva, a könyvtárat is (hogy a
+  pillanatkép elavulási ideje a házirendé legyen).
+* `org publish`, `org approve`, `org revoke` / *Re-sign directory*, jóváhagyás, visszavonás: a könyvtárat **és** a
+  házirendet (változatlan tartalommal, új változatszámmal, hogy a kliensek ne lássák elavultnak). Mindkét felület
+  kimondja ezt az aláírás előtt. Érvénytelen házirendnél csak a könyvtár íródik alá, és ezt is kiírják.
+* Minden aláíráshoz a cégkulcs jelszava kell; a futó szerver soha nem ír alá.
+
+## Kliens
+
+* Az automatikus szinkron (15 percenként) és az *Update company directory* a könyvtár után a házirendet is lekéri
+  (`PolicyGet { since }`, képesség: `policy-v1`). A Server fül *Company policy* része mutatja az érvényes
+  házirendet, melyik mezőt ki kényszeríti, az elavulást és a hibát.
+* `org.json` `version 2` (új mezők: `policy_version`, `policy`, `policy_fault`), a pecsét alatt. Az 1-es állapotot a
+  program betöltéskor átveszi; a következő mentés 2-esként írja. **Egyirányú:** egy 0.8.5-ös kliens a 2-es
+  állapotot sérültnek látja (*Forget company directory* és új szinkron kell, ha valaki visszaáll).
+* A *Forget company directory* a házirendet is elfelejti.
+
+## Régebbi kliensek és szerverek
+
+* 0.8.x kliensek: a pillanatkép formátuma nem változott, a `PolicyGet`-et nem hívják, a `Response` új mezője
+  (`policy_version`) csak ennek a műveletnek a válaszában van. A szerveroldali mezők rájuk is vonatkoznak
+  (`allow_guests = off` mellett a tokenes feltöltésük `policy_denied`, általános hibaként látszik).
+* Régebbi szerver (`policy-v1` nélkül): a kliens nem küld `PolicyGet`-et; a meglévő házirend (ha volt) marad.
 

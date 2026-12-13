@@ -81,11 +81,26 @@ Plan: `docs/PHASE3-PLAN.md`. Stop points: report after each part; permission mat
   max wins, incremented before the attempt; 10 fails → PIN wrap + pepper erased, master password still works.
   No global state: `unlock_with_pin` returns an explicit `UnlockedIdentity` (Zeroizing); the GUI holds it and passes
   `Credential::Unlocked` to the `*_with` functions. The old password functions wrap `*_with(Credential::Password)` and
-  still fail on an empty password (tested). Auto-lock: typed passwords 5 min, unlocked identity 15 min idle (3c policy later).
+  still fail on an empty password (tested). Auto-lock: typed passwords 5 min, unlocked identity 15 min idle (3c: policy `autolock_minutes`).
   Change password / backup / revocation still need the real master password (`unlock_identity_secret`).
   Default in company mode, optional in personal mode.
-Planned: phase 3 TOTP login, local PIN unlock, signed policies (incl. `max_directory_age`, unknown-sender policy),
-groups (new v8 format, v6 caps at 64 recipients), authenticated remote admin, CSV import; phase 4 hash-chained
+- 3c POLICY DONE 2026-12-13: `src/org_policy.rs` (`crate::org::policy`), separate signed `policy.json` (NOT in the v1
+  snapshot), domain `2BSecret-OrgPolicy-v1`, strictly increasing version (+ `policy.version` high-water mark), op
+  `PolicyGet { since }`, cap `policy-v1`, error `policy_denied`, `Response.policy_version`. Every directory re-sign also
+  re-signs the policy (staleness = defence against withholding); policy `max_directory_age_days` goes into the snapshot
+  `max_age_secs` too. Server enforces `allow_guests` (token uploads/FetchPrekey/AddToken), `max_file_mb` and
+  `retention_days` (min with config.json), `totp_every_hours` (ticket TTL) via `server::org::PolicyCache` (re-reads on
+  file change; invalid/rollback/missing → last valid, else `PolicySettings::strict()`, which must exclude nothing that
+  works: guests on, fs preferred, retention/size = config.json, autolock 5). Unknown fields reject the whole doc; header
+  (`format`,`v`) is read after the signature, unknown `v` → `UnsupportedPolicyVersion`, last valid kept. Shorter
+  `retention_days` deletes old messages: CLI/admin show the count first (`server::files_expiring_with_retention`), CLI
+  `--yes` needs `--delete-expired`, admin needs a checkbox. Both say what gets signed (directory re-sign = policy too). Client: `org.json` v2
+  (`policy_version`, `policy`, `policy_fault`; v1 migrates one-way), `sync_org_policy` runs after each directory sync,
+  `mailbox::effective_policy` / `EffectivePolicy` (fault → keep last valid, else strict; never loosens). Client-enforced:
+  unknown_sender, fs_policy (clamp), unlock_min (master_password disables PIN; keystore_only behaves as pin, mode not
+  offered yet), autolock_minutes, secure_delete_original default, max_directory_age_days, min_client_version (no send).
+  CLI `twobsecret-server org policy [show|set K=V… --yes]`; admin panel *Company policy*. Honest clients, not DLP.
+Planned: groups (new v8 format, v6 caps at 64 recipients), authenticated remote admin, CSV import; phase 4 hash-chained
 metadata log, optional company recovery (Shamir), hardware keys/passkeys, root rotation tooling, packaging, threat model, SBOM.
 Recovery key for the company is OPTIONAL and must be visible in the UI when on (it breaks zero-trust).
 

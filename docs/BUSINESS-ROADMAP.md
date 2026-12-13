@@ -130,7 +130,7 @@ tesztekkel), 2.3, 2.6, 2.5, 2.7, 2.8, 2.9, majd a dokumentáció.
 ## 3. fázis: belépés, házirendek, csoportok, távoli adminisztráció
 
 ### 3.1 Eszközkulcs védelme jelszó nélkül (őszinte modell)
-**[KÉSZ: 3b PIN, 2026-12-12]** Eltérés: 10 hibás PIN után a PIN-burok törlődik és a mesterjelszó visz tovább (újra-beléptetés nem kell, mert a mesterjelszós burkolás megmarad). Késleltetés nincs, az Argon2id (kb. 0,5 mp) a lassítás. A „csak OS-kulcstár” szint és az `unlock_min` a 3c-vel jön. Lásd `docs/BUSINESS-MODE.md` 3b, `SECURITY.md`.
+**[KÉSZ: 3b PIN, 2026-12-12]** Eltérés: 10 hibás PIN után a PIN-burok törlődik és a mesterjelszó visz tovább (újra-beléptetés nem kell, mert a mesterjelszós burkolás megmarad). Késleltetés nincs, az Argon2id (kb. 0,5 mp) a lassítás. Az `unlock_min` a 3c-vel kész (a `master_password` tiltja a PIN-t); a „csak OS-kulcstár” mód még nincs. Lásd `docs/BUSINESS-MODE.md` 3b, `SECURITY.md`.
 A TOTP a **szerver felé** azonosít, a privát kulcsot nem védi. Ezért a helyi feloldás külön döntés:
 - **PIN (alapértelmezett):** rövid PIN, Argon2id (a meglévő paraméterekkel) + az OS kulcstár mint "bors"; próbálkozás-korlát és késleltetés,
   N hibás kísérlet után az eszköz zárolt, újra kell beléptetni.
@@ -139,7 +139,7 @@ A TOTP a **szerver felé** azonosít, a privát kulcsot nem védi. Ezért a hely
 A házirend (`unlock_min`) határozza meg a megengedett legalacsonyabb szintet. A beállítást a `SECURITY.md` nevezze meg és indokolja.
 
 ### 3.2 Második tényező: TOTP (RFC 6238)
-**[KÉSZ: 3a, 2026-12-12]** Lásd `docs/PHASE3-PLAN.md` 3a és `docs/BUSINESS-MODE.md`. A titok a szerver TLS-kulcsából levezetett kulccsal titkosított; a munkamenet 12 óra, csak memóriában. A `totp_every_hours` házirend a 3c-vel jön.
+**[KÉSZ: 3a, 2026-12-12]** Lásd `docs/PHASE3-PLAN.md` 3a és `docs/BUSINESS-MODE.md`. A titok a szerver TLS-kulcsából levezetett kulccsal titkosított; a munkamenet 12 óra, csak memóriában. A `totp_every_hours` a 3c házirendjéből jön (alapból 12 óra).
 - A szerver dolgozónként titkot állít elő a beléptetéskor; a kliens megjeleníti (base32 szöveg és `otpauth://` hivatkozás; QR nincs a tervben),
   a dolgozó beírja az első kódot a megerősítéshez.
 - SHA-1 (hitelesítő alkalmazások kompatibilitása miatt) vagy SHA-256 (ha az alkalmazás támogatja), 30 mp, 6 számjegy, ±1 lépés tűrés,
@@ -150,6 +150,10 @@ A házirend (`unlock_min`) határozza meg a megengedett legalacsonyabb szintet. 
 - Visszaállítás: az admin felület "Reset 2FA" gombja új titkot ad (naplózva).
 
 ### 3.3 Házirend (`OrgPolicy v1`)
+**[KÉSZ: 3c, 2026-12-13]** Eltérés: a házirend **nem a pillanatképben** utazik, hanem külön aláírt dokumentumként
+(`policy.json`, `PolicyGet`, képesség `policy-v1`), mert a v1 pillanatkép bővítése a 2. fázisú klienseket kizárná. A könyvtár
+újraaláírása a házirendet is újraaláírja (elavulás-jelzés a visszatartás ellen). Az `unlock_min = keystore_only` a formátumban
+megvan, de a kliens a „csak OS-kulcstár” módot még nem kínálja. Lásd `docs/BUSINESS-MODE.md` 3c, `SECURITY.md`.
 A gyökér által aláírt, a címtár-pillanatképben terjesztett beállítások: `min_client_version`, `unknown_sender` (Refuse|Warn),
 `fs_policy` (Required|Preferred), `unlock_min`, `autolock_minutes`, `totp_every_hours`, `max_file_mb`, `retention_days`,
 `allow_guests`, `max_directory_age_days`, `secure_delete_original`. A kliens a rá vonatkozókat betartja és megjeleníti;
