@@ -42,6 +42,15 @@ jobs:
             echo "desktop dependency in the server-only build" >&2
             exit 1
           fi
+      - name: Server-only lib tests (no GUI, no key store)
+        # A lib-tesztek a csak szerveres feature-készlettel is fordulnak és futnak. Itt nincs `keystore`,
+        # ezért a kulcstárat igénylő tesztek `SKIPPED <teszt>` sorral kihagyják magukat; a lista a végén látszik.
+        run: |
+          set -o pipefail
+          cargo test --release --locked --lib --no-default-features --features server -- --nocapture 2>&1 \
+            | tee server-lib-tests.txt
+          echo "Skipped (no key store in this build):"
+          grep -oE 'SKIPPED [^ ]+' server-lib-tests.txt | sort -u | sed 's/^SKIPPED /- /' || true
       - name: Test (with a real Secret Service keyring)
         # A tesztek a rendszer kulcstárát használják (privát kulcs védelme), ezért
         # egy ideiglenes D-Bus munkamenetben, feloldott gnome-keyringgel futnak.

@@ -2965,6 +2965,8 @@ mod phase0_tests {
 
     // ── automatikus zárolás ──
 
+    // Az `App` és az egui csak a `gui` feature-rel létezik.
+    #[cfg(feature = "gui")]
     #[test]
     fn lock_clears_every_password_field() {
         let dir = tempfile::tempdir().unwrap();
