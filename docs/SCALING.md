@@ -55,12 +55,14 @@ Jelmagyarázat a „Több példánynál” oszlophoz:
 | `lock` (mutex) | minden metaadat-módosítás sorosítása | **csak egy példány**; több példánynál közös zár vagy adatbázis-tranzakció kell |
 | `throttle` (IP → hibák) | sikertelen hitelesítések fékezése | példányonkénti; több példánynál a fék gyengül (példányszám × korlát), közös számláló kell |
 | `per_ip`, `active` | egyidejű kapcsolatok korlátja | példányonkénti; elfogadható (a terheléselosztó is korlátozhat) |
-| `tickets` (TOTP-jegyek) | 12 órás TOTP-munkamenet újracsatlakozáshoz | példányonkénti; másik példányon a jegy ismeretlen → új kód kell (biztonságos irányba hibázik), sticky munkamenet vagy közös, titkosított tár kell a kényelemhez |
+| `tickets` (TOTP-jegyek) | 12 órás TOTP-munkamenet újracsatlakozáshoz; 3d-2-től a jegy a kód frissességét is viszi (`fresh_until`, 5 perc, az S szintű admin műveletekhez) | példányonkénti; másik példányon a jegy ismeretlen → új kód kell (biztonságos irányba hibázik), sticky munkamenet vagy közös, titkosított tár kell a kényelemhez |
 | `policy` (`PolicyCache`) | ellenőrzött házirend, fájlbélyeg szerint frissítve | példányonkénti gyorsítótár, közös fájlból; helyes |
 | `admin.certs` (tanúsítvány-gyorsítótár) | ellenőrzött könyvtár-tanúsítványok a 3d kapuhoz | példányonkénti gyorsítótár, fájlbélyeggel; helyes |
 | `admin.quota` (dolgozó → ablak, darab) | 120 admin kérés / 10 perc | példányonkénti; több példánynál a kvóta szorzódik, közös számláló kell |
 | `admin.counters` (mutex) | a számlálófájl írásainak sorosítása | csak egy példányon sorosít |
-| kapcsolatonkénti `Session` | bejelentkezés, TOTP-munkamenet (`step_up`, `step_up_staff`), kihívás, TLS-exporter | a kapcsolathoz kötött (egy TLS-kapcsolat egy példányon fut), helyes |
+| `admin.idem` (3d-2) | idempotencia: (admin, `request_id`) → a kérés lenyomata és a kész válasz, 10 percig, legfeljebb 1024 bejegyzés; a csatlakozási kódot tartalmazó választ is tartja (memóriában, lejáratig) | **csak egy példány**: másik példányon egy újraküldött kérés újra lefutna (pl. második kód). Több példánynál közös tár kell (titkosítva, a kódok miatt), vagy ragadós munkamenet adminonként |
+| `admin.destructive` (3d-2) | sebességkorlát: letiltás + törlés időpontjai adminonként (5 / óra) és összesen (10 / 24 óra); újraindításkor nullázódik | **csak egy példány**: több példánynál a korlát a példányszámmal szorzódik; közös számláló kell (5.2) |
+| kapcsolatonkénti `Session` | bejelentkezés, TOTP-munkamenet (`step_up`, `step_up_staff`, 3d-2: `fresh_until`), kihívás, TLS-exporter | a kapcsolathoz kötött (egy TLS-kapcsolat egy példányon fut), helyes |
 
 ## Mi kellene több példányhoz (5. fázis, vázlat)
 
@@ -68,8 +70,8 @@ Jelmagyarázat a „Több példánynál” oszlophoz:
    átnevezést és megbízható zárat ad. Az egy-mutexes modellt tranzakciók váltják fel; az egyszer használatos
    dolgok (előkulcs, beléptető kód, TOTP-kód) feltételes törléssel/frissítéssel („csak ha még megvan”).
 2. **Fájltároló:** a titkosított üzenetek objektumtárba is mehetnek (a szerver úgyis csak titkosított blobot lát).
-3. **Közös számlálók:** `throttle`, `admin.quota` és a TOTP-hibaszámláló egy helyen, különben a korlátok a
-   példányszámmal szorzódnak.
+3. **Közös számlálók:** `throttle`, `admin.quota`, `admin.destructive` és a TOTP-hibaszámláló egy helyen,
+   különben a korlátok a példányszámmal szorzódnak. Az idempotencia-tár (`admin.idem`) is közös kell legyen.
 4. **TOTP-jegyek:** vagy sticky munkamenet, vagy közös tár (csak hash, mint most a memóriában).
 5. **TLS-kulcs:** minden példány ugyanazt a tanúsítványt és kulcsot használja (SPKI-pinelés), és ugyanabból
    származik a TOTP-titkok kulcsa; a kulcsváltás a 4. fázis root/TLS-rotációjával együtt tervezendő.

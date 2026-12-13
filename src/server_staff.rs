@@ -216,18 +216,46 @@ pub fn list_staff(dir: &Path) -> Result<Vec<StaffView>> {
 pub fn add_staff(dir: &Path, name: &str, ttl_secs: u64) -> Result<(StaffView, String)> {
     let name = clean_name(name)?;
     let _l = DirLock::acquire(dir)?;
+    let (id, code) = match add_staff_locked(dir, &name, ttl_secs)? {
+        Ok(v) => v,
+        Err(AddRefused::Full) => return Err(anyhow!("Too many employees (limit {MAX_STAFF})")),
+        Err(AddRefused::Exists) => return Err(anyhow!("An employee with this name already exists")),
+    };
+    drop(_l);
+    let view = list_staff(dir)?
+        .into_iter()
+        .find(|s| s.id == id)
+        .ok_or_else(|| anyhow!("Internal error: the new employee is missing"))?;
+    Ok((view, code))
+}
+
+/// Miért nem vehető fel a dolgozó.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AddRefused {
+    /// Elérte a `MAX_STAFF` korlátot.
+    Full,
+    /// Ilyen nevű dolgozó már van (kis- és nagybetű nem számít).
+    Exists,
+}
+
+/// Felvétel a zár alatt (a név már tisztított). Vissza: (azonosító, kód).
+pub(super) fn add_staff_locked(
+    dir: &Path,
+    name: &str,
+    ttl_secs: u64,
+) -> Result<std::result::Result<(String, String), AddRefused>> {
     let mut sf = load_staff(dir);
     if sf.staff.len() >= MAX_STAFF {
-        return Err(anyhow!("Too many employees (limit {MAX_STAFF})"));
+        return Ok(Err(AddRefused::Full));
     }
     if sf.staff.iter().any(|s| s.name.to_lowercase() == name.to_lowercase()) {
-        return Err(anyhow!("An employee with this name already exists"));
+        return Ok(Err(AddRefused::Exists));
     }
     let id = random_hex_id();
     let code = create_enroll_code_locked(dir, ttl_secs, Some(&id))?;
     sf.staff.push(StaffRec {
         id: id.clone(),
-        name,
+        name: name.to_string(),
         created_unix: now_unix(),
         disabled: false,
         mailboxes: Vec::new(),
@@ -235,12 +263,7 @@ pub fn add_staff(dir: &Path, name: &str, ttl_secs: u64) -> Result<(StaffView, St
         role: member_role(),
     });
     save_staff(dir, &sf)?;
-    drop(_l);
-    let view = list_staff(dir)?
-        .into_iter()
-        .find(|s| s.id == id)
-        .ok_or_else(|| anyhow!("Internal error: the new employee is missing"))?;
-    Ok((view, code))
+    Ok(Ok((id, code)))
 }
 
 /// Új kód egy meglévő dolgozónak (új eszköz vagy elveszett eszköz pótlása).
@@ -266,6 +289,10 @@ pub fn issue_code(dir: &Path, staff_id: &str, ttl_secs: u64) -> Result<String> {
 /// (belépés, listázás, feltöltés is elutasított); az adatok a lejáratig megmaradnak.
 pub fn set_disabled(dir: &Path, staff_id: &str, disabled: bool) -> Result<()> {
     let _l = DirLock::acquire(dir)?;
+    set_disabled_locked(dir, staff_id, disabled)
+}
+
+fn set_disabled_locked(dir: &Path, staff_id: &str, disabled: bool) -> Result<()> {
     let mut sf = load_staff(dir);
     let s = sf
         .staff
@@ -301,6 +328,10 @@ pub fn set_disabled(dir: &Path, staff_id: &str, disabled: bool) -> Result<()> {
 /// távoli kapu a `staff.json`-t ÉS a tanúsítványt is nézi.
 pub fn set_role(dir: &Path, staff_id: &str, admin: bool) -> Result<()> {
     let _l = DirLock::acquire(dir)?;
+    set_role_locked(dir, staff_id, admin)
+}
+
+fn set_role_locked(dir: &Path, staff_id: &str, admin: bool) -> Result<()> {
     let mut sf = load_staff(dir);
     let s = sf
         .staff
@@ -319,6 +350,10 @@ pub(super) fn is_admin(dir: &Path, staff_id: &str) -> bool {
 /// Dolgozó végleges törlése: a kódjai és a postaládái is törlődnek.
 pub fn remove_staff(dir: &Path, staff_id: &str) -> Result<()> {
     let _l = DirLock::acquire(dir)?;
+    remove_staff_locked(dir, staff_id)
+}
+
+fn remove_staff_locked(dir: &Path, staff_id: &str) -> Result<()> {
     let mut sf = load_staff(dir);
     let pos = sf
         .staff
@@ -339,6 +374,108 @@ pub fn remove_staff(dir: &Path, staff_id: &str) -> Result<()> {
         let _ = fs::remove_file(dir.join("totp").join(format!("{staff_id}.json")));
     }
     save_staff(dir, &sf)
+}
+
+// ───────────────────────── 3d-2: távoli módosítások ─────────────────────────
+
+/// Egy dolgozón végzett távoli (admin) módosítás.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RemoteChange {
+    SetDisabled(bool),
+    Remove,
+    SetRole(bool),
+    TwoFaReset,
+}
+
+/// 3d-2: távoli módosítás a mátrix feltételeivel, egyetlen zár alatt (a helyi panellel párhuzamosan
+/// is). A hívó (`actor`) még mindig aktív admin kell legyen; önmagán nem; az utolsó aktív admint nem
+/// tilthatja le, nem törölheti, nem fokozhatja le; törölni csak letiltott dolgozót lehet.
+/// Vissza: `Ok(Err(kód))` elutasításnál (semmi nem változott).
+pub(super) fn remote_change(
+    dir: &Path,
+    actor: &str,
+    target: &str,
+    change: RemoteChange,
+) -> Result<std::result::Result<(), &'static str>> {
+    if !is_hex_id(target) {
+        return Ok(Err(E_BAD_REQUEST));
+    }
+    let _l = DirLock::acquire(dir)?;
+    let sf = load_staff(dir);
+    let active_admin = |s: &StaffRec| !s.disabled && s.role == ROLE_ADMIN;
+    if !sf.staff.iter().any(|s| s.id == actor && active_admin(s)) {
+        return Ok(Err(E_UNAUTHORIZED));
+    }
+    let Some(t) = sf.staff.iter().find(|s| s.id == target) else {
+        return Ok(Err(E_NOT_FOUND));
+    };
+    if target == actor {
+        return Ok(Err(E_ADMIN_SELF));
+    }
+    // Mélységi védelem: mivel a hívó maga is aktív admin és önmagán nem módosíthat, a cél ide érve
+    // nem lehet az utolsó; ha mégis (pl. párhuzamos helyi módosítás), elutasítjuk.
+    if removes_last_admin(&sf.staff, target, change) {
+        return Ok(Err(E_ADMIN_LAST));
+    }
+    match change {
+        RemoteChange::SetDisabled(d) => set_disabled_locked(dir, target, d)?,
+        RemoteChange::Remove => {
+            if !t.disabled {
+                return Ok(Err(E_ADMIN_NOT_DISABLED));
+            }
+            remove_staff_locked(dir, target)?
+        }
+        RemoteChange::SetRole(a) => set_role_locked(dir, target, a)?,
+        RemoteChange::TwoFaReset => {
+            super::twofa::reset_locked(dir, target)?;
+        }
+    }
+    Ok(Ok(()))
+}
+
+/// Az utolsó aktív admint venné-e el a módosítás (letiltás, törlés, lefokozás).
+fn removes_last_admin(staff: &[StaffRec], target: &str, change: RemoteChange) -> bool {
+    let active_admin = |s: &StaffRec| !s.disabled && s.role == ROLE_ADMIN;
+    let takes = matches!(change, RemoteChange::SetDisabled(true) | RemoteChange::Remove | RemoteChange::SetRole(false));
+    takes
+        && staff.iter().any(|s| s.id == target && active_admin(s))
+        && !staff.iter().any(|s| s.id != target && active_admin(s))
+}
+
+/// 3d-2: új kód távolról. Az aktív dolgozó korábbi, fel nem használt kódjai érvénytelenek lesznek
+/// (egyszerre egy él). Vissza: (név, kód, lejárat).
+pub(super) fn remote_issue_code(
+    dir: &Path,
+    staff_id: &str,
+    ttl_secs: u64,
+) -> Result<std::result::Result<(String, String, u64), &'static str>> {
+    if !is_hex_id(staff_id) {
+        return Ok(Err(E_BAD_REQUEST));
+    }
+    let _l = DirLock::acquire(dir)?;
+    let sf = load_staff(dir);
+    let Some(s) = sf.staff.iter().find(|s| s.id == staff_id) else {
+        return Ok(Err(E_NOT_FOUND));
+    };
+    if s.disabled {
+        return Ok(Err(E_ADMIN_TARGET_DISABLED));
+    }
+    if s.mailboxes.iter().filter(|m| mailbox_exists(dir, m)).count() >= MAX_DEVICES {
+        return Ok(Err(E_QUOTA));
+    }
+    let mut ef = load_enroll(dir);
+    let before = ef.tokens.len();
+    ef.tokens.retain(|t| t.staff_id.as_deref() != Some(staff_id));
+    if ef.tokens.len() != before {
+        save_enroll(dir, &ef)?;
+    }
+    let code = create_enroll_code_locked(dir, ttl_secs, Some(staff_id))?;
+    Ok(Ok((s.name.clone(), code, code_expires(ttl_secs))))
+}
+
+/// Egy `ttl_secs` élettartamú kód lejárata (ugyanaz a korlát, mint a kiadásnál).
+pub(super) fn code_expires(ttl_secs: u64) -> u64 {
+    now_unix() + ttl_secs.clamp(60, 30 * DAY_SECS)
 }
 
 /// Dolgozó keresése azonosító (vagy annak egyértelmű előtagja) vagy pontos név alapján.
@@ -375,7 +512,7 @@ pub(super) fn create_enroll_code_locked(dir: &Path, ttl_secs: u64, staff_id: Opt
     let settings = load_settings(dir)?;
     let pins = server_pins(dir)?;
     let token = new_token();
-    let expires = now_unix() + ttl_secs.clamp(60, 30 * DAY_SECS);
+    let expires = code_expires(ttl_secs);
     let mut ef = load_enroll(dir);
     ef.tokens.retain(|t| t.expires_unix > now_unix());
     let limit = if staff_id.is_some() { MAX_OPEN_STAFF_CODES } else { 32 };
@@ -535,6 +672,47 @@ mod tests {
         assert!(clean_name(&"x".repeat(65)).is_err());
         assert!(clean_name("a\nb").is_err());
         assert!(clean_name("Élő Ödön").is_ok());
+    }
+
+    #[test]
+    fn remote_change_guards_self_last_admin_and_actor() {
+        let rec = |id: &str, role: &str, disabled: bool| StaffRec {
+            id: id.repeat(32),
+            name: id.to_uppercase(),
+            created_unix: 1,
+            disabled,
+            mailboxes: Vec::new(),
+            approved: Vec::new(),
+            role: role.to_string(),
+        };
+        let (a, b, c) = ("a".repeat(32), "b".repeat(32), "c".repeat(32));
+        // egyetlen aktív admin: letiltás, törlés, lefokozás elvenné; előléptetés, 2FA, visszaengedés nem
+        let one = vec![rec("a", ROLE_ADMIN, false), rec("b", ROLE_MEMBER, false), rec("c", ROLE_ADMIN, true)];
+        for ch in [RemoteChange::SetDisabled(true), RemoteChange::Remove, RemoteChange::SetRole(false)] {
+            assert!(removes_last_admin(&one, &a, ch), "{ch:?}");
+            assert!(!removes_last_admin(&one, &b, ch), "a member is never the last admin: {ch:?}");
+            assert!(!removes_last_admin(&one, &c, ch), "a disabled admin is not active: {ch:?}");
+        }
+        for ch in [RemoteChange::SetDisabled(false), RemoteChange::SetRole(true), RemoteChange::TwoFaReset] {
+            assert!(!removes_last_admin(&one, &a, ch), "{ch:?}");
+        }
+        // két aktív admin: egyik sem az utolsó
+        let two = vec![rec("a", ROLE_ADMIN, false), rec("b", ROLE_ADMIN, false)];
+        assert!(!removes_last_admin(&two, &a, RemoteChange::Remove));
+
+        // a teljes út a fájlokkal: önmagán nem, nem-admin hívó nem, ismeretlen cél nem
+        let d = tmp("remote");
+        save_staff(&d, &StaffFile { staff: two.clone() }).unwrap();
+        assert_eq!(remote_change(&d, &a, &a, RemoteChange::SetDisabled(true)).unwrap(), Err(E_ADMIN_SELF));
+        assert_eq!(remote_change(&d, &c, &a, RemoteChange::SetDisabled(true)).unwrap(), Err(E_UNAUTHORIZED));
+        assert_eq!(remote_change(&d, &a, &c, RemoteChange::SetDisabled(true)).unwrap(), Err(E_NOT_FOUND));
+        assert_eq!(remote_change(&d, &a, "x", RemoteChange::Remove).unwrap(), Err(E_BAD_REQUEST));
+        assert_eq!(remote_change(&d, &a, &b, RemoteChange::Remove).unwrap(), Err(E_ADMIN_NOT_DISABLED));
+        assert_eq!(remote_change(&d, &a, &b, RemoteChange::SetRole(false)).unwrap(), Ok(()));
+        // b most member: a lefokozott b már nem hívhat
+        assert_eq!(remote_change(&d, &b, &a, RemoteChange::SetRole(false)).unwrap(), Err(E_UNAUTHORIZED));
+        assert!(load_staff(&d).staff.iter().any(|s| s.id == a && s.role == ROLE_ADMIN));
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

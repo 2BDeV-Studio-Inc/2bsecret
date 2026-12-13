@@ -113,6 +113,14 @@ pub fn reset(dir: &Path, staff_id: &str) -> Result<bool> {
         return Err(anyhow!("invalid staff id"));
     }
     let _l = staff::DirLock::acquire(dir)?;
+    reset_locked(dir, staff_id)
+}
+
+/// Mint a [`reset`], a hívó tartja a `DirLock`-ot (3d-2: távoli visszaállítás).
+pub(super) fn reset_locked(dir: &Path, staff_id: &str) -> Result<bool> {
+    if !is_hex_id(staff_id) {
+        return Err(anyhow!("invalid staff id"));
+    }
     match fs::remove_file(record_path(dir, staff_id)) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -135,7 +143,12 @@ pub(super) struct Ticket {
     staff_id: String,
     generation: String,
     expires_unix: u64,
+    /// 3d-2: a kód megadása + 5 perc (az S szintű admin műveletekhez; a jegy nem frissíti).
+    fresh_until: u64,
 }
+
+/// 3d-2: ennyi ideig „friss” egy megadott TOTP-kód (S szintű admin műveletek).
+pub const FRESH_CODE_SECS: u64 = 300;
 
 fn ticket_hash(raw: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
@@ -177,10 +190,73 @@ impl ServerState {
     /// munkamenet kell. Nem dolgozói (személyes módú) postaládákat nem érint.
     pub(super) fn step_up_missing(&self, sess: &Session) -> bool {
         let Some(mid) = sess.authed.as_deref() else { return false };
-        if sess.step_up || !is_required(&self.dir) {
+        if !is_required(&self.dir) {
             return false;
         }
-        staff::active_member(&self.dir, mid).is_some()
+        let Some((staff_id, _)) = staff::active_member(&self.dir, mid) else { return false };
+        // 3d-2: a munkamenet a titok generációjához kötött: egy közben visszaállított 2FA a már
+        // nyitott kapcsolatot is lezárja (nem csak a jegyeket).
+        !(sess.step_up && self.totp_session_valid(sess, &staff_id))
+    }
+
+    /// 3d-2: egy magas kockázatú (Ú) admin művelet új kódja. A munkamenet titkával (generáció)
+    /// ellenőrzi és elhasználja: ugyanaz a kód másodszor `totp_code_used`. Rossz kód: hibás próba
+    /// (5 után zárolás). Siker: a munkamenet 5 percig friss (S). Naplót nem ír.
+    pub(super) fn consume_admin_code(
+        &self,
+        sess: &mut Session,
+        staff_id: &str,
+        code: &str,
+    ) -> std::result::Result<(), &'static str> {
+        if code.trim().is_empty() {
+            return Err(E_TOTP_REQUIRED);
+        }
+        let Some((sid, generation)) = sess.step_up_staff.clone() else { return Err(E_UNAUTHORIZED) };
+        if sid != staff_id {
+            return Err(E_UNAUTHORIZED);
+        }
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _l = staff::DirLock::acquire(&self.dir).map_err(|_| E_INTERNAL)?;
+        let now = now_unix();
+        let mut rec = match load_record(&self.dir, staff_id) {
+            Ok(Some(r)) if r.confirmed && r.generation == generation => r,
+            _ => return Err(E_UNAUTHORIZED),
+        };
+        if rec.locked(now) {
+            return Err(E_RATE);
+        }
+        let key = self.totp_key.as_ref().ok_or(E_INTERNAL)?;
+        let secret = rec.secret(key, staff_id).map_err(|_| E_TOTP_RESET)?;
+        match t::check_code(&secret, code, now, rec.last_step) {
+            t::CodeCheck::Accepted(step) => {
+                rec.record_success(step);
+                save_record(&self.dir, staff_id, &rec).map_err(|_| E_INTERNAL)?;
+                sess.fresh_until = now + FRESH_CODE_SECS;
+                Ok(())
+            }
+            t::CodeCheck::AlreadyUsed => Err(E_TOTP_USED),
+            t::CodeCheck::Wrong => {
+                rec.record_failure(now);
+                let _ = save_record(&self.dir, staff_id, &rec);
+                self.fail(sess.peer);
+                Err(E_UNAUTHORIZED)
+            }
+        }
+    }
+
+    /// Csak teszt: a jegyek „friss” ideje `secs` másodperccel korábbra kerül (az S szint lejárata
+    /// 5 perc várakozás nélkül).
+    #[cfg(test)]
+    pub(crate) fn age_ticket_freshness(&self, secs: u64) {
+        for tk in self.tickets.lock().unwrap_or_else(|e| e.into_inner()).values_mut() {
+            tk.fresh_until = tk.fresh_until.saturating_sub(secs);
+        }
+    }
+
+    /// 3d-2: a dolgozó munkamenet-jegyei törlődnek (2FA-visszaállítás után; a generáció-ellenőrzés
+    /// amúgy is elutasítaná őket, ez a memóriát is takarítja).
+    pub(super) fn drop_tickets_of(&self, staff_id: &str) {
+        self.tickets.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, tk| tk.staff_id != staff_id);
     }
 
     /// 3d: van-e ezen a kapcsolaton érvényes TOTP-munkamenet ennek a dolgozónak, a mostani
@@ -222,10 +298,12 @@ impl ServerState {
                 staff_id: staff_id.to_string(),
                 generation: generation.to_string(),
                 expires_unix: expires,
+                fresh_until: now + FRESH_CODE_SECS,
             },
         );
         sess.step_up = true;
         sess.step_up_staff = Some((staff_id.to_string(), generation.to_string()));
+        sess.fresh_until = now + FRESH_CODE_SECS;
         TotpInfo {
             required: Some(is_required(&self.dir)),
             enrolled: Some(true),
@@ -336,22 +414,24 @@ impl ServerState {
             let raw = decode_token_b64url(ticket_b64).ok()?;
             let h = ticket_hash(&raw);
             let now = now_unix();
-            let (staff_id, generation) = {
+            let (staff_id, generation, fresh_until) = {
                 let map = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
                 let tk = map.get(&h)?;
                 if tk.mid != mid || tk.expires_unix <= now {
                     return None;
                 }
-                (tk.staff_id.clone(), tk.generation.clone())
+                (tk.staff_id.clone(), tk.generation.clone(), tk.fresh_until)
             };
             // A dolgozó még aktív, ugyanaz, és a titka azóta nem lett visszaállítva.
             let (sid, _) = staff::active_member(&self.dir, &mid)?;
             let rec = load_record(&self.dir, &staff_id).ok()??;
-            (sid == staff_id && rec.confirmed && rec.generation == generation).then_some((staff_id, generation))
+            (sid == staff_id && rec.confirmed && rec.generation == generation)
+                .then_some(((staff_id, generation), fresh_until))
         })();
-        if let Some(who) = ok {
+        if let Some((who, fresh_until)) = ok {
             sess.step_up = true;
             sess.step_up_staff = Some(who);
+            sess.fresh_until = fresh_until;
             reply(Response::ok())
         } else {
             self.fail(sess.peer);

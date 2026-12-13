@@ -292,6 +292,9 @@ struct Session {
     /// 3d: kinek a TOTP-titkával (és melyik generációjával) jött létre a munkamenet; a távoli admin
     /// kapu ezt veti össze a mostani rekorddal (közben visszaállított 2FA = nincs munkamenet).
     step_up_staff: Option<(String, String)>,
+    /// 3d-2: eddig számít „frissnek” a TOTP-kód (megadás + 5 perc), az S szintű admin műveletekhez.
+    /// Jeggyel átvitt munkamenetnél az eredeti kód ideje számít.
+    fresh_until: u64,
     challenge: Option<(String, [u8; 32])>,
     exporter: [u8; 32],
 }
@@ -570,7 +573,11 @@ impl ServerState {
         // Csak a UploadPart hordoz testet; minden más kérésnél protokollhiba.
         if !matches!(
             req,
-            Request::UploadPart { .. } | Request::PutPrekeys {} | Request::SubmitIdentity {}
+            Request::UploadPart { .. }
+                | Request::PutPrekeys {}
+                | Request::SubmitIdentity {}
+                | Request::AdminPublishDirectory { .. }
+                | Request::AdminPublishPolicy { .. }
         ) && body_len != 0
         {
             return Err(anyhow!("unexpected body"));
@@ -676,7 +683,17 @@ impl ServerState {
             Request::AdminStaffList {}
             | Request::AdminDevices {}
             | Request::AdminPolicyGet {}
-            | Request::AdminRetentionPreview { .. } => self.op_admin(sess, req),
+            | Request::AdminRetentionPreview { .. }
+            | Request::AdminPublishInputs {}
+            | Request::AdminStaffAdd { .. }
+            | Request::AdminStaffCode { .. }
+            | Request::AdminApprove { .. }
+            | Request::AdminStaffSetDisabled { .. }
+            | Request::AdminStaffRemove { .. }
+            | Request::AdminStaffSetRole { .. }
+            | Request::Admin2faReset { .. }
+            | Request::AdminPublishDirectory { .. }
+            | Request::AdminPublishPolicy { .. } => self.op_admin(sess, req, body_len, input),
         }
     }
 
@@ -1411,6 +1428,7 @@ fn serve_connection(state: Arc<ServerState>, tls_cfg: Arc<rustls::ServerConfig>,
         authed: None,
         step_up: false,
         step_up_staff: None,
+        fresh_until: 0,
         challenge: None,
         exporter,
     };

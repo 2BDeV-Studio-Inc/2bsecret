@@ -102,6 +102,33 @@ pub enum Request {
     AdminPolicyGet {},
     /// Hány kézbesített üzenet törlődne ilyen megőrzési idő mellett (`AdminRetentionBody`).
     AdminRetentionPreview { retention_days: u32 },
+    // ── 3d-2: módosító műveletek. Mindegyik visz egy `request_id`-t (32 hex, a panel választja): ugyanaz
+    // az azonosító ugyanazzal a kéréssel újraküldve a már kész választ kapja (idempotencia, 10 percig),
+    // mással `admin_request_reused`. TOTP-szint: **S** = 5 percen belül megadott kód a munkamenetben,
+    // **Ú** = a kérés maga visz egy új, még fel nem használt kódot (`totp_code`).
+    /// A cég aláírásához kellő adatok (`AdminPublishInputs`): a kiadott könyvtár és házirend, az
+    /// eszközök igénylései. Olvasó művelet (J); a panel ebből helyben tervez és ír alá.
+    AdminPublishInputs {},
+    /// Új dolgozó és az első kódja (`AdminCodeBody`). S.
+    AdminStaffAdd { request_id: String, name: String, hours: u32 },
+    /// Új kód egy dolgozónak; a régi, fel nem használt kódja érvénytelen (`AdminCodeBody`). S.
+    AdminStaffCode { request_id: String, staff_id: String, hours: u32 },
+    /// Egy eszköz jóváhagyásának rögzítése (a tanúsítvány a következő aláírt közzététellel jön). S.
+    AdminApprove { request_id: String, mailbox_id: String, fingerprint: String },
+    /// Letiltás / visszaengedés. Ú; önmagát és az utolsó admint nem; a letiltás sebességkorlátos.
+    AdminStaffSetDisabled { request_id: String, staff_id: String, disabled: bool, totp_code: String },
+    /// Végleges törlés (előtte le kell tiltani). Ú; önmagát és az utolsó admint nem; sebességkorlátos.
+    AdminStaffRemove { request_id: String, staff_id: String, totp_code: String },
+    /// Szerepkör (`member` / `admin`). Ú; önmagát nem; az utolsó admint nem fokozza le.
+    AdminStaffSetRole { request_id: String, staff_id: String, role: String, totp_code: String },
+    /// A dolgozó TOTP-titkának törlése (elveszett telefon); a munkamenetei megszűnnek. Ú; önmagáét nem.
+    Admin2faReset { request_id: String, staff_id: String, totp_code: String },
+    /// Az admin gépén aláírt könyvtár (és a vele újraaláírt házirend) közzététele. A test:
+    /// `AdminSignedDocs` JSON. Ú. A szerver ugyanúgy ellenőrzi, mint a kliens, és a saját állapotával.
+    AdminPublishDirectory { request_id: String, totp_code: String },
+    /// Az admin gépén aláírt új házirend (és a vele újraaláírt könyvtár) közzététele. A test:
+    /// `AdminSignedDocs` JSON. Ú. Ha üzenet törlődne miatta, `delete_expired = true` kell.
+    AdminPublishPolicy { request_id: String, delete_expired: bool, totp_code: String },
 }
 
 /// Tagsági feltöltés jelzése: üres token a feltöltői kérésekben. Ilyenkor a szerver a
@@ -237,6 +264,26 @@ pub const E_POLICY: &str = "policy_denied";
 pub const E_ADMIN_DISABLED: &str = "admin_disabled";
 /// 3d: a letiltás / törlés sebességkorlátja (a kvótán felül).
 pub const E_ADMIN_RATE: &str = "admin_rate_limited";
+/// 3d-2: a művelet az admin saját magára nem megy távolról (helyben igen).
+pub const E_ADMIN_SELF: &str = "admin_self";
+/// 3d-2: az utolsó aktív admint nem lehet távolról letiltani, törölni vagy lefokozni.
+pub const E_ADMIN_LAST: &str = "admin_last";
+/// 3d-2: törölni csak letiltott dolgozót lehet.
+pub const E_ADMIN_NOT_DISABLED: &str = "admin_not_disabled";
+/// 3d-2: a házirend miatt tárolt üzenetek törlődnének: `delete_expired = true` kell.
+pub const E_ADMIN_CONFIRM: &str = "admin_confirm_required";
+/// 3d-2: a feltöltött aláírt dokumentum nem fogadható el (aláírás, változat, tartalom). A szerver
+/// fájljai nem változnak.
+pub const E_ADMIN_DOC: &str = "admin_document_rejected";
+/// 3d-2: ez a `request_id` már egy másik (vagy még futó) kéréshez tartozik.
+pub const E_ADMIN_REUSED: &str = "admin_request_reused";
+/// 3d-2: a cél dolgozó le van tiltva (kódot nem kaphat; előbb vissza kell engedni).
+pub const E_ADMIN_TARGET_DISABLED: &str = "admin_target_disabled";
+/// 3d-2: ilyen nevű dolgozó már van.
+pub const E_ADMIN_EXISTS: &str = "admin_exists";
+/// 3d-2: a szerver állapota a panel utolsó frissítése óta megváltozott (pl. az eszköz más
+/// identitást küldött, mint amit az admin látott); frissíteni és újra ellenőrizni kell.
+pub const E_ADMIN_STALE: &str = "admin_stale";
 
 // ───────────────────────── 3d: távoli admin, válasz-testek ─────────────────────────
 
@@ -323,6 +370,69 @@ pub struct AdminPolicyBody {
 pub struct AdminRetentionBody {
     pub files: u64,
     pub bytes: u64,
+}
+
+/// 3d-2: az `AdminPublishInputs` válaszának (`AdminPublishInputs`) és a feltöltött dokumentumoknak a
+/// felső korlátja. A könyvtár legfeljebb 16 MiB, base64-ben 4/3-szoros, az igénylések hasonlóan.
+pub const MAX_ADMIN_INPUTS_BODY: u64 = 64 * 1024 * 1024;
+/// 3d-2: az `AdminSignedDocs` test felső korlátja.
+pub const MAX_ADMIN_DOCS_BODY: u64 = 24 * 1024 * 1024;
+
+/// 3d-2: egy eszköz a cég aláírásához (a helyi és a távoli panel ugyanebből tervez).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AdminInputDevice {
+    pub staff_id: String,
+    pub name: String,
+    /// A `staff.json` szerepköre (`member` / `admin`).
+    pub role: String,
+    pub mailbox_id: String,
+    /// A dolgozó vagy a postaláda le van tiltva.
+    pub disabled: bool,
+    /// A jóváhagyott identitás ujjlenyomata.
+    pub approved_fp: Option<String>,
+    /// A beküldött igénylés (`org::IdentityClaim` JSON), base64url; a panel maga ellenőrzi.
+    pub claim_b64: Option<String>,
+}
+
+/// 3d-2: minden, ami egy aláíráshoz kell. Semmi titok nincs benne (nyilvános kulcsok, nevek).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct AdminPublishInputs {
+    /// A kiadott, aláírt könyvtár (base64url), ha van.
+    pub directory_b64: Option<String>,
+    /// A kiadott, aláírt házirend (base64url), ha van.
+    pub policy_b64: Option<String>,
+    /// A valaha kiadott legnagyobb házirend-változat.
+    pub policy_high_water: u64,
+    pub devices: Vec<AdminInputDevice>,
+}
+
+/// 3d-2: az admin gépén aláírt dokumentumok (`AdminPublishDirectory` / `AdminPublishPolicy` teste).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct AdminSignedDocs {
+    pub directory_b64: Option<String>,
+    pub policy_b64: Option<String>,
+}
+
+/// 3d-2: a közzététel eredménye.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AdminPublishedBody {
+    pub directory_version: Option<u64>,
+    pub policy_version: Option<u64>,
+}
+
+/// 3d-2: egy kiadott csatlakozási kód (`AdminStaffAdd`, `AdminStaffCode`). A kód csak ebben a
+/// válaszban látszik, a szerver nem tárolja olvashatóan.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AdminCodeBody {
+    pub staff_id: String,
+    pub name: String,
+    pub code: String,
+    pub expires_unix: u64,
 }
 
 // ───────────────────────── Keretezés ─────────────────────────
@@ -412,6 +522,18 @@ pub fn new_token() -> [u8; 32] {
 
 pub fn encode_b64url(bytes: &[u8]) -> String {
     B64URL.encode(bytes)
+}
+
+/// 3d-2: base64url-dekódolás hosszkorláttal (a korlát a dekódolt bájtokra; a szöveget előbb méri).
+pub fn decode_b64url(s: &str, max: u64) -> Result<Vec<u8>> {
+    if s.len() as u64 > max.saturating_mul(4) / 3 + 4 {
+        return Err(anyhow!("Encoded data too large"));
+    }
+    let v = B64URL.decode(s).map_err(|_| anyhow!("Invalid encoding"))?;
+    if v.len() as u64 > max {
+        return Err(anyhow!("Encoded data too large"));
+    }
+    Ok(v)
 }
 
 pub fn decode_token_b64url(s: &str) -> Result<[u8; 32]> {

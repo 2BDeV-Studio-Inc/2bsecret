@@ -302,6 +302,98 @@ pub(super) fn staff_certs(dir: &Path, staff_id: &str) -> Result<Vec<SignedCert>>
 }
 
 // ───────────────────────── Tervezés: mi kerül a pillanatképbe ─────────────────────────
+//
+// 3d-2: a tervezés tiszta függvény az `AdminPublishInputs`-ból. A helyi panel a fájlokból állítja
+// elő ([`publish_inputs`]), a távoli panel a szervertől kapja (`AdminPublishInputs`), a szerver pedig
+// ugyanebből ellenőrzi a feltöltött, aláírt könyvtárat ([`accept_remote`]). Így a három út nem térhet el.
+
+/// Egy eszköz a tervezéshez (a bemenetből, ellenőrzött igényléssel).
+struct DevIn {
+    staff_id: String,
+    name: String,
+    role: &'static str,
+    mailbox_id: String,
+    disabled: bool,
+    approved_fp: Option<String>,
+    /// Az ellenőrzött igénylés és ujjlenyomata (ha érvénytelen vagy más postaládáé: `None`).
+    claim: Option<(IdentityClaim, String)>,
+}
+
+/// A bemenet dekódolva.
+struct Decoded {
+    directory: Option<Vec<u8>>,
+    policy: Option<Vec<u8>>,
+    policy_high_water: u64,
+    devices: Vec<DevIn>,
+}
+
+/// A tervezés bemenete a szerver fájljaiból (helyben, és az `AdminPublishInputs` válasza).
+pub fn publish_inputs(dir: &Path) -> Result<AdminPublishInputs> {
+    let devices = staff::staff_devices(dir)
+        .into_iter()
+        .map(|d| AdminInputDevice {
+            claim_b64: read_limited(&claim_path(dir, &d.mailbox_id), MAX_CLAIM_BYTES)
+                .ok()
+                .flatten()
+                .map(|b| encode_b64url(&b)),
+            role: if d.admin { ROLE_ADMIN } else { ROLE_MEMBER }.to_string(),
+            staff_id: d.staff_id,
+            name: d.name,
+            mailbox_id: d.mailbox_id,
+            disabled: d.staff_disabled,
+            approved_fp: d.approved.map(|(fp, _)| fp),
+        })
+        .collect();
+    Ok(AdminPublishInputs {
+        directory_b64: directory_bytes(dir)?.map(|b| encode_b64url(&b)),
+        policy_b64: policy_bytes(dir)?.map(|b| encode_b64url(&b)),
+        policy_high_water: policy_high_water(dir),
+        devices,
+    })
+}
+
+fn decode_inputs(i: &AdminPublishInputs) -> Result<Decoded> {
+    if i.devices.len() > staff::MAX_STAFF * staff::MAX_DEVICES {
+        return Err(anyhow!("Too many devices in the signing input"));
+    }
+    let mut devices = Vec::with_capacity(i.devices.len());
+    for d in &i.devices {
+        if !is_hex_id(&d.staff_id) || !is_hex_id(&d.mailbox_id) || staff::clean_name(&d.name).ok().as_deref() != Some(&d.name) {
+            return Err(anyhow!("The signing input lists an invalid device"));
+        }
+        let role = match d.role.as_str() {
+            ROLE_ADMIN => ROLE_ADMIN,
+            ROLE_MEMBER => ROLE_MEMBER,
+            _ => return Err(anyhow!("The signing input lists an invalid role")),
+        };
+        if d.approved_fp.as_deref().is_some_and(|fp| !o::is_fingerprint(fp)) {
+            return Err(anyhow!("The signing input lists an invalid fingerprint"));
+        }
+        // Mint a `load_claim`: hibás, idegen vagy aláírásában rossz igénylés = nincs igénylés.
+        let claim = d
+            .claim_b64
+            .as_deref()
+            .and_then(|b| decode_b64url(b, MAX_CLAIM_BYTES).ok())
+            .and_then(|b| IdentityClaim::parse(&b).ok())
+            .filter(|c| c.mailbox_id == d.mailbox_id)
+            .and_then(|c| c.verify().ok().map(|fp| (c, fp)));
+        devices.push(DevIn {
+            staff_id: d.staff_id.clone(),
+            name: d.name.clone(),
+            role,
+            mailbox_id: d.mailbox_id.clone(),
+            disabled: d.disabled,
+            approved_fp: d.approved_fp.clone(),
+            claim,
+        });
+    }
+    Ok(Decoded {
+        directory: i.directory_b64.as_deref().map(|b| decode_b64url(b, MAX_DIRECTORY_BYTES)).transpose()?,
+        policy: i.policy_b64.as_deref().map(|b| decode_b64url(b, pol::MAX_POLICY_BYTES)).transpose()?,
+        policy_high_water: i.policy_high_water,
+        devices,
+    })
+}
 
 /// Egy jóváhagyott, aktív eszköz, aminek tanúsítvány jár.
 struct Desired {
@@ -314,20 +406,20 @@ struct Desired {
     claim: IdentityClaim,
 }
 
-fn desired(dir: &Path) -> Vec<Desired> {
-    staff::staff_devices(dir)
-        .into_iter()
-        .filter(|d| !d.staff_disabled)
+fn desired(devices: &[DevIn]) -> Vec<Desired> {
+    devices
+        .iter()
+        .filter(|d| !d.disabled)
         .filter_map(|d| {
-            let (afp, _) = d.approved.clone()?;
-            let (claim, fp) = load_claim(dir, &d.mailbox_id)?;
-            (fp == afp).then_some(Desired {
-                role: if d.admin { ROLE_ADMIN } else { ROLE_MEMBER },
-                staff_id: d.staff_id,
-                name: d.name,
-                mailbox_id: d.mailbox_id,
-                fingerprint: fp,
-                claim,
+            let afp = d.approved_fp.as_ref()?;
+            let (claim, fp) = d.claim.as_ref()?;
+            (fp == afp).then(|| Desired {
+                role: d.role,
+                staff_id: d.staff_id.clone(),
+                name: d.name.clone(),
+                mailbox_id: d.mailbox_id.clone(),
+                fingerprint: fp.clone(),
+                claim: claim.clone(),
             })
         })
         .collect()
@@ -349,15 +441,15 @@ struct Plan {
     changes: Vec<PendingChange>,
 }
 
-fn revoke_reason(devices: &[staff::StaffDevice], dir: &Path, c: &OrgCert) -> &'static str {
+fn revoke_reason(devices: &[DevIn], c: &OrgCert) -> &'static str {
     match devices.iter().find(|d| d.mailbox_id == c.device_id) {
         None => "removed",
-        Some(d) if d.staff_disabled => "disabled",
-        Some(d) => match &d.approved {
+        Some(d) if d.disabled => "disabled",
+        Some(d) => match &d.approved_fp {
             None => "revoked",
-            Some((afp, _)) if *afp != c.fingerprint => "key-changed",
-            Some((afp, _)) => match load_claim(dir, &d.mailbox_id) {
-                Some((_, fp)) if fp == *afp => "revoked",
+            Some(afp) if *afp != c.fingerprint => "key-changed",
+            Some(afp) => match &d.claim {
+                Some((_, fp)) if fp == afp => "revoked",
                 _ => "key-changed",
             },
         },
@@ -378,12 +470,11 @@ fn prev_signed(prev: &VerifiedSnapshot) -> HashMap<String, (OrgCert, SignedCert)
     m
 }
 
-fn plan(dir: &Path, prev: Option<&VerifiedSnapshot>, now: u64) -> Plan {
-    let devices = staff::staff_devices(dir);
+fn plan(devices: &[DevIn], prev: Option<&VerifiedSnapshot>, now: u64) -> Plan {
     let mut prev_by_device = prev.map(prev_signed).unwrap_or_default();
     let mut p = Plan { keep: Vec::new(), issue: Vec::new(), revoke: Vec::new(), changes: Vec::new() };
     let short = |mid: &str| mid[..8.min(mid.len())].to_string();
-    for d in desired(dir) {
+    for d in desired(devices) {
         match prev_by_device.remove(&d.mailbox_id) {
             Some((c, sc)) => {
                 let same_key = c.fingerprint == d.fingerprint;
@@ -416,7 +507,7 @@ fn plan(dir: &Path, prev: Option<&VerifiedSnapshot>, now: u64) -> Plan {
     let mut rest: Vec<_> = prev_by_device.into_values().collect();
     rest.sort_by_key(|(c, _)| c.serial);
     for (c, _) in rest {
-        let reason = revoke_reason(&devices, dir, &c);
+        let reason = revoke_reason(devices, &c);
         p.changes.push(PendingChange {
             name: c.display_name.clone(),
             device: short(&c.device_id),
@@ -425,6 +516,12 @@ fn plan(dir: &Path, prev: Option<&VerifiedSnapshot>, now: u64) -> Plan {
         p.revoke.push((c, reason));
     }
     p
+}
+
+/// A tervezés a szerver fájljaiból (admin nézet).
+fn plan_files(dir: &Path, prev: Option<&VerifiedSnapshot>, now: u64) -> Plan {
+    let devices = publish_inputs(dir).and_then(|i| decode_inputs(&i)).map(|d| d.devices).unwrap_or_default();
+    plan(&devices, prev, now)
 }
 
 fn own_anchor(signer_fp: &str) -> TrustAnchor {
@@ -563,7 +660,7 @@ fn info_of(dir: &Path, v: &VerifiedSnapshot, now: u64) -> DirectoryInfo {
         max_age_secs: v.body.max_age_secs,
         entries: v.certs.len(),
         revocations: v.body.revocations.len(),
-        pending: plan(dir, Some(v), now).changes,
+        pending: plan_files(dir, Some(v), now).changes,
         earliest_cert_expiry: v.certs.iter().map(|c| c.not_after).min(),
     }
 }
@@ -588,25 +685,109 @@ pub fn list_revocations(dir: &Path) -> Result<Vec<RevokedCert>> {
 
 // ───────────────────────── Aláírás ─────────────────────────
 
-fn publish_locked(dir: &Path, signer: &OrgSigner) -> Result<DirectoryInfo> {
-    let info = publish_directory_locked(dir, signer)?;
-    // A házirend is friss aláírást kap (elavulás-jelzés a visszatartás ellen). Érvénytelen
-    // `policy.json` mellett kimarad: a könyvtár (visszavonások!) kiadását nem akaszthatja meg;
-    // a hibát a `policy_info` mutatja.
-    resign_policy_locked(dir, signer, None)?;
-    Ok(info)
+/// 3d-2: kell-e könyvtárat aláírni.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectoryMode {
+    /// Mindig (közzététel, jóváhagyás, visszavonás).
+    Always,
+    /// Csak ha már van kiadott könyvtár (új házirend: a lejárati idő kövesse).
+    IfPublished,
 }
 
-fn publish_directory_locked(dir: &Path, signer: &OrgSigner) -> Result<DirectoryInfo> {
-    let now = now_unix();
-    // Sérült korábbi pillanatkép: tiszta lappal kezdünk (a jóváhagyások a forrás); a
-    // változatszám az időből jön, így nem esik vissza.
-    let prev = load_published(dir, now).ok().flatten();
-    let org_id = prev
-        .as_ref()
-        .map(|p| p.body.org_id.clone())
-        .unwrap_or_else(|| signer.fingerprint.clone());
-    let p = plan(dir, prev.as_ref(), now);
+/// 3d-2: egy aláírt közzététel: az új könyvtár és/vagy házirend, még kiírás előtt.
+#[derive(Clone, Debug)]
+pub struct Publication {
+    pub directory: Option<Vec<u8>>,
+    pub directory_version: Option<u64>,
+    pub policy: Option<Vec<u8>>,
+    pub policy_version: Option<u64>,
+    /// Mi változott a könyvtárban (a megerősítő ablakhoz).
+    pub changes: Vec<PendingChange>,
+}
+
+impl Publication {
+    pub fn signed_docs(&self) -> AdminSignedDocs {
+        AdminSignedDocs {
+            directory_b64: self.directory.as_ref().map(|b| encode_b64url(b)),
+            policy_b64: self.policy.as_ref().map(|b| encode_b64url(b)),
+        }
+    }
+}
+
+/// A házirend horgonya egy bemenethez: a gyökér, és a kiadott könyvtár szervezete (ha nincs, a
+/// gyökér ujjlenyomata, ahogy az első aláírás is választja).
+fn policy_anchor_for(fp: &str, directory: Option<&[u8]>) -> TrustAnchor {
+    let org_id = directory
+        .and_then(|b| o::peek_snapshot(b).ok())
+        .map(|b| b.org_id)
+        .unwrap_or_else(|| fp.to_string());
+    TrustAnchor { org_id: Some(org_id), roots: vec![fp.to_string()] }
+}
+
+/// 3d-2: a közzététel összeállítása és aláírása (tiszta függvény: semmit nem ír ki).
+///
+/// * `new_policy`: új házirend; `None` esetén a meglévő érvényes házirendet írja alá újra (ha van),
+///   hogy a kliensek elavulás-jelzése a visszatartás ellen is védjen.
+/// * `strict_prev`: a kiadott könyvtárnak érvényesnek kell lennie (távoli panel: a szerver nem
+///   adhat sérült fájlt, hogy a panel tiszta lappal, visszavonások nélkül kezdjen). Helyben `false`:
+///   sérült fájl helyett tiszta lap, ahogy eddig.
+pub fn build_publication(
+    signer: &OrgSigner,
+    inputs: &AdminPublishInputs,
+    now: u64,
+    mode: DirectoryMode,
+    new_policy: Option<PolicySettings>,
+    strict_prev: bool,
+) -> Result<Publication> {
+    let d = decode_inputs(inputs)?;
+    let fp = signer.fingerprint.clone();
+    let prev = match &d.directory {
+        None => None,
+        Some(b) => match o::verify_snapshot(b, &own_anchor(&fp), now) {
+            Ok(v) => Some(v),
+            Err(e) if strict_prev => {
+                return Err(e.context("The published organisation directory does not verify with this organisation key"))
+            }
+            Err(_) => None,
+        },
+    };
+    let want_directory = mode == DirectoryMode::Always || d.directory.is_some();
+    // A szervezet: a kiadott (érvényes) könyvtáré, különben a gyökér ujjlenyomata. Az új házirend és
+    // az új könyvtár ugyanezt kapja.
+    let org_id = prev.as_ref().map(|p| p.body.org_id.clone()).unwrap_or_else(|| fp.clone());
+    // Házirend: új, vagy a meglévő érvényes újraaláírva (érvénytelen mellett kimarad: a könyvtár,
+    // vagyis a visszavonások kiadását nem akaszthatja meg).
+    if let Some(s) = &new_policy {
+        s.validate()?;
+    }
+    let current_anchor = policy_anchor_for(&fp, d.directory.as_deref());
+    let settings = new_policy.or_else(|| {
+        d.policy
+            .as_deref()
+            .and_then(|b| pol::verify_policy(b, &current_anchor, now).ok())
+            .map(|v| v.body.settings)
+    });
+    let (policy, policy_version) = match &settings {
+        Some(s) => {
+            let prev_version = d.policy.as_deref().and_then(pol::peek_policy_version).unwrap_or(0);
+            let version = prev_version.max(d.policy_high_water).saturating_add(1).max(now);
+            let anchor = TrustAnchor { org_id: Some(org_id.clone()), roots: vec![fp.clone()] };
+            let bytes = pol::sign_policy(signer, &pol::new_policy_body(&org_id, version, now, s.clone()))?;
+            pol::verify_policy(&bytes, &anchor, now).context("Self-check of the new policy failed")?;
+            (Some(bytes), Some(version))
+        }
+        None => (None, None),
+    };
+    if !want_directory {
+        return Ok(Publication { directory: None, directory_version: None, policy, policy_version, changes: Vec::new() });
+    }
+    // A házirend `max_directory_age_days` értéke a pillanatképbe is bekerül, így a házirendet
+    // nem ismerő (0.8.5-ös) kliensek is ugyanakkor jeleznek elavultat.
+    let max_age = match &settings {
+        Some(s) => s.max_directory_age_secs(),
+        None => prev.as_ref().map(|v| v.body.max_age_secs).unwrap_or(DEFAULT_MAX_DIRECTORY_AGE_SECS),
+    };
+    let p = plan(&d.devices, prev.as_ref(), now);
     let mut next_serial = prev
         .as_ref()
         .map(|v| {
@@ -623,9 +804,9 @@ fn publish_directory_locked(dir: &Path, signer: &OrgSigner) -> Result<DirectoryI
         .saturating_add(1)
         .max(now.saturating_mul(1000));
     let mut certs = p.keep;
-    for d in p.issue {
-        let c = o::new_cert(&org_id, &d.staff_id, &d.name, &d.mailbox_id, next_serial, now, d.role, d.claim.bundle)?;
-        debug_assert_eq!(c.fingerprint, d.fingerprint);
+    for x in p.issue {
+        let c = o::new_cert(&org_id, &x.staff_id, &x.name, &x.mailbox_id, next_serial, now, x.role, x.claim.bundle)?;
+        debug_assert_eq!(c.fingerprint, x.fingerprint);
         next_serial += 1;
         certs.push(o::sign_cert(signer, &c)?);
     }
@@ -649,20 +830,32 @@ fn publish_directory_locked(dir: &Path, signer: &OrgSigner) -> Result<DirectoryI
         .map(|v| v.body.version.saturating_add(1))
         .unwrap_or(1)
         .max(now);
-    // A házirend `max_directory_age_days` értéke a pillanatképbe is bekerül, így a házirendet
-    // nem ismerő (0.8.5-ös) kliensek is ugyanakkor jeleznek elavultat.
-    let max_age = match load_policy(dir) {
-        Ok(Some(p)) => p.body.settings.max_directory_age_secs(),
-        _ => prev
-            .as_ref()
-            .map(|v| v.body.max_age_secs)
-            .unwrap_or(DEFAULT_MAX_DIRECTORY_AGE_SECS),
-    };
     let body = o::new_snapshot_body(signer, &org_id, version, now, max_age, certs, revocations);
     let bytes = o::sign_snapshot(signer, &body)?;
-    write_file_atomic(&dir.join(DIRECTORY_FILE), &bytes)?;
-    let v = o::verify_snapshot(&bytes, &own_anchor(&signer.fingerprint), now)
-        .context("Self-check of the new directory failed")?;
+    o::verify_snapshot(&bytes, &own_anchor(&fp), now).context("Self-check of the new directory failed")?;
+    Ok(Publication { directory: Some(bytes), directory_version: Some(version), policy, policy_version, changes: p.changes })
+}
+
+/// A közzététel kiírása (a hívó tartja a `DirLock`-ot): előbb a házirend legmagasabb változata,
+/// aztán a házirend, végül a könyvtár.
+fn write_publication(dir: &Path, p: &Publication) -> Result<()> {
+    if let (Some(bytes), Some(version)) = (&p.policy, p.policy_version) {
+        write_file_atomic(&dir.join(POLICY_HWM_FILE), version.to_string().as_bytes())?;
+        write_file_atomic(&dir.join(POLICY_FILE), bytes)?;
+    }
+    if let Some(bytes) = &p.directory {
+        write_file_atomic(&dir.join(DIRECTORY_FILE), bytes)?;
+    }
+    Ok(())
+}
+
+/// Helyi közzététel: könyvtár + a meglévő házirend újraaláírása (a hívó tartja a `DirLock`-ot).
+fn publish_locked(dir: &Path, signer: &OrgSigner) -> Result<DirectoryInfo> {
+    let now = now_unix();
+    let p = build_publication(signer, &publish_inputs(dir)?, now, DirectoryMode::Always, None, false)?;
+    write_publication(dir, &p)?;
+    let bytes = p.directory.as_deref().ok_or_else(|| anyhow!("Internal error: no directory was signed"))?;
+    let v = o::verify_snapshot(bytes, &own_anchor(&signer.fingerprint), now)?;
     Ok(info_of(dir, &v, now))
 }
 
@@ -787,31 +980,6 @@ pub fn policy_info(dir: &Path) -> Result<Option<PolicyInfo>> {
     Ok(load_policy(dir)?.map(PolicyInfo::of))
 }
 
-/// Új házirend-változat aláírása. `settings`: `None` = a meglévő újraaláírása (ha nincs, vagy
-/// érvénytelen, semmi nem történik). A változatszám szigorúan nő, a sérült fájlénál is.
-fn resign_policy_locked(dir: &Path, signer: &OrgSigner, settings: Option<PolicySettings>) -> Result<Option<PolicyInfo>> {
-    let current = load_policy(dir).ok().flatten();
-    let settings = match (settings, &current) {
-        (Some(s), _) => s,
-        (None, Some(c)) => c.body.settings.clone(),
-        (None, None) => return Ok(None),
-    };
-    let now = now_unix();
-    let prev_version = policy_bytes(dir)?.and_then(|b| pol::peek_policy_version(&b)).unwrap_or(0);
-    let hwm = fs::read_to_string(dir.join(POLICY_HWM_FILE))
-        .ok()
-        .and_then(|t| t.trim().parse::<u64>().ok())
-        .unwrap_or(0);
-    let version = prev_version.max(hwm).saturating_add(1).max(now);
-    let anchor = policy_anchor(dir)?.ok_or_else(|| anyhow!("This server has no organisation key"))?;
-    let org_id = anchor.org_id.clone().unwrap_or_else(|| signer.fingerprint.clone());
-    let bytes = pol::sign_policy(signer, &pol::new_policy_body(&org_id, version, now, settings))?;
-    write_file_atomic(&dir.join(POLICY_HWM_FILE), version.to_string().as_bytes())?;
-    write_file_atomic(&dir.join(POLICY_FILE), &bytes)?;
-    let v = pol::verify_policy(&bytes, &anchor, now).context("Self-check of the new policy failed")?;
-    Ok(Some(PolicyInfo::of(v)))
-}
-
 /// Új házirend kiadása (admin jelszó kell). A könyvtárat is újraaláírja, ha már ki van adva, hogy
 /// a pillanatkép elavulási ideje is a házirendé legyen.
 pub fn publish_policy(dir: &Path, password: &[u8], settings: PolicySettings) -> Result<PolicyInfo> {
@@ -823,13 +991,216 @@ pub fn publish_policy_with(dir: &Path, src: OrgKeySource, password: &[u8], setti
     settings.validate()?;
     let signer = unlock_from(dir, src, password)?;
     let _l = staff::DirLock::acquire(dir)?;
-    let info = resign_policy_locked(dir, &signer, Some(settings))?
-        .ok_or_else(|| anyhow!("The policy could not be signed"))?;
-    if directory_bytes(dir)?.is_some() {
-        publish_directory_locked(dir, &signer)?;
-    }
-    Ok(info)
+    let now = now_unix();
+    let p = build_publication(&signer, &publish_inputs(dir)?, now, DirectoryMode::IfPublished, Some(settings), false)?;
+    write_publication(dir, &p)?;
+    let anchor = policy_anchor(dir)?.ok_or_else(|| anyhow!("This server has no organisation key"))?;
+    let bytes = p.policy.as_deref().ok_or_else(|| anyhow!("The policy could not be signed"))?;
+    Ok(PolicyInfo::of(pol::verify_policy(bytes, &anchor, now)?))
 }
+
+// ───────────────────────── 3d-2: távolról aláírt dokumentumok fogadása ─────────────────────────
+
+/// Egy távolról feltöltött aláírt dokumentum legfeljebb ennyi idős lehet (másodperc).
+pub const MAX_REMOTE_DOC_AGE_SECS: u64 = 3600;
+
+/// Melyik művelet tölt fel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RemoteDocKind {
+    /// `AdminPublishDirectory`: könyvtár, és ha van érvényes házirend, annak VÁLTOZATLAN
+    /// beállításokkal újraaláírt változata.
+    Directory,
+    /// `AdminPublishPolicy`: új házirend, és ha van kiadott könyvtár, az újraaláírt könyvtár.
+    Policy { delete_expired: bool },
+}
+
+/// 3d-2: jóváhagyás rögzítése távolról (`AdminApprove`). A tanúsítvány a következő aláírt
+/// közzététellel jön; a szerver semmit nem ír alá.
+pub(super) fn remote_approve(
+    dir: &Path,
+    mailbox_id: &str,
+    expected_fp: &str,
+) -> Result<std::result::Result<(), &'static str>> {
+    if !is_hex_id(mailbox_id) || !o::is_fingerprint(expected_fp) {
+        return Ok(Err(E_BAD_REQUEST));
+    }
+    let _l = staff::DirLock::acquire(dir)?;
+    if staff::active_member(dir, mailbox_id).is_none() {
+        return Ok(Err(E_NOT_FOUND));
+    }
+    let Some((_, fp)) = load_claim(dir, mailbox_id) else {
+        return Ok(Err(E_NOT_FOUND));
+    };
+    if fp != expected_fp {
+        return Ok(Err(E_ADMIN_STALE));
+    }
+    staff::set_approval_locked(dir, mailbox_id, &fp)?;
+    Ok(Ok(()))
+}
+
+fn doc_bytes(b64: Option<&str>, max: u64) -> std::result::Result<Option<Vec<u8>>, &'static str> {
+    b64.map(|b| decode_b64url(b, max).map_err(|_| E_BAD_REQUEST)).transpose()
+}
+
+/// 3d-2: a távoli panel által aláírt könyvtár és/vagy házirend fogadása. A szerver ugyanúgy
+/// ellenőrzi, mint a kliens (gyökér, szervezet, változat), és a saját állapotával is:
+///
+/// * a házirend változata nagyobb a valaha kiadottnál (`policy.version`), friss (1 óra);
+///   `Directory` esetén a beállításai a mostani érvényes házirendéi; ha üzenet törlődne miatta,
+///   `delete_expired` kell;
+/// * a könyvtár változata nagyobb a mostaninál, friss, egyetlen gyökér (ez a cégkulcs), lejárati
+///   ideje a házirendé; minden tanúsítványa egy aktív dolgozó ismert, jóváhagyott eszközéé, a
+///   `staff.json` szerinti névvel és szereppel; a megtartott tanúsítványok bájtra azonosak, az újak
+///   sorszáma nagyobb minden eddiginél; a visszavonási lista nem rövidül (csak lejárt elem esik ki),
+///   és minden kimaradó érvényes tanúsítvány rajta van.
+///
+/// Elutasításnál semmi nem íródik ki (`Ok(Err(kód))`).
+pub(super) fn accept_remote(
+    dir: &Path,
+    docs: &AdminSignedDocs,
+    kind: RemoteDocKind,
+) -> Result<std::result::Result<AdminPublishedBody, &'static str>> {
+    let now = now_unix();
+    let Some(fp) = org_fingerprint(dir)? else { return Ok(Err(E_NOT_FOUND)) };
+    let new_dir = match doc_bytes(docs.directory_b64.as_deref(), MAX_DIRECTORY_BYTES) {
+        Ok(v) => v,
+        Err(e) => return Ok(Err(e)),
+    };
+    let new_pol = match doc_bytes(docs.policy_b64.as_deref(), pol::MAX_POLICY_BYTES) {
+        Ok(v) => v,
+        Err(e) => return Ok(Err(e)),
+    };
+    let _l = staff::DirLock::acquire(dir)?;
+    let current_dir = directory_bytes(dir)?;
+    let current_body = current_dir.as_deref().and_then(|b| o::peek_snapshot(b).ok());
+    let org_id = current_body.as_ref().map(|b| b.org_id.clone()).unwrap_or_else(|| fp.clone());
+    let anchor = TrustAnchor { org_id: Some(org_id), roots: vec![fp.clone()] };
+    let current_policy = load_policy(dir).ok().flatten();
+
+    // ── a dokumentumok jelenléte a művelet szerint ──
+    match kind {
+        RemoteDocKind::Directory if new_dir.is_none() => return Ok(Err(E_BAD_REQUEST)),
+        // A könyvtár minden újraaláírása a házirendet is újraaláírja (elavulás a visszatartás ellen).
+        RemoteDocKind::Directory if current_policy.is_some() && new_pol.is_none() => return Ok(Err(E_ADMIN_DOC)),
+        RemoteDocKind::Policy { .. } if new_pol.is_none() => return Ok(Err(E_BAD_REQUEST)),
+        // Új házirendnél a kiadott könyvtár is újraaláírandó (lejárati idő), nem kiadottnál nem jöhet.
+        RemoteDocKind::Policy { .. } if new_dir.is_some() != current_dir.is_some() => return Ok(Err(E_BAD_REQUEST)),
+        _ => {}
+    }
+
+    // ── házirend ──
+    let mut policy_settings = current_policy.as_ref().map(|p| p.body.settings.clone());
+    let mut policy_version = None;
+    if let Some(bytes) = &new_pol {
+        let Ok(v) = pol::verify_policy(bytes, &anchor, now) else { return Ok(Err(E_ADMIN_DOC)) };
+        if v.body.version <= policy_high_water(dir) || v.body.issued_unix + MAX_REMOTE_DOC_AGE_SECS < now {
+            return Ok(Err(E_ADMIN_DOC));
+        }
+        match kind {
+            // Újraaláírás: a beállítások nem változhatnak (azt az `AdminPublishPolicy` teszi, megerősítéssel).
+            RemoteDocKind::Directory => {
+                if policy_settings.as_ref() != Some(&v.body.settings) {
+                    return Ok(Err(E_ADMIN_DOC));
+                }
+            }
+            RemoteDocKind::Policy { delete_expired } => {
+                let (expiring, _) = files_expiring_with_retention(dir, v.body.settings.retention_days)?;
+                if expiring > 0 && !delete_expired {
+                    return Ok(Err(E_ADMIN_CONFIRM));
+                }
+            }
+        }
+        policy_version = Some(v.body.version);
+        policy_settings = Some(v.body.settings);
+    }
+
+    // ── könyvtár ──
+    let mut directory_version = None;
+    if let Some(bytes) = &new_dir {
+        let Ok(v) = o::verify_snapshot(bytes, &anchor, now) else { return Ok(Err(E_ADMIN_DOC)) };
+        let single_root = v.body.roots.len() == 1 && v.root_fps.first() == Some(&fp);
+        let fresh = v.body.issued_unix + MAX_REMOTE_DOC_AGE_SECS >= now;
+        let newer = current_body.as_ref().map(|c| v.body.version > c.version).unwrap_or(true);
+        let max_age = match &policy_settings {
+            Some(s) => s.max_directory_age_secs(),
+            None => current_body.as_ref().map(|c| c.max_age_secs).unwrap_or(DEFAULT_MAX_DIRECTORY_AGE_SECS),
+        };
+        if !single_root || !fresh || !newer || v.skipped_certs != 0 || v.body.max_age_secs != max_age {
+            return Ok(Err(E_ADMIN_DOC));
+        }
+        if let Err(code) = check_against_state(dir, &v, current_body.as_ref(), now) {
+            return Ok(Err(code));
+        }
+        directory_version = Some(v.body.version);
+    }
+
+    // ── kiírás (mint helyben: házirend-változat, házirend, könyvtár) ──
+    if let (Some(bytes), Some(version)) = (&new_pol, policy_version) {
+        write_file_atomic(&dir.join(POLICY_HWM_FILE), version.to_string().as_bytes())?;
+        write_file_atomic(&dir.join(POLICY_FILE), bytes)?;
+    }
+    if let Some(bytes) = &new_dir {
+        write_file_atomic(&dir.join(DIRECTORY_FILE), bytes)?;
+    }
+    Ok(Ok(AdminPublishedBody { directory_version, policy_version }))
+}
+
+/// A feltöltött könyvtár tartalma a szerver állapotához mérve (a hívó tartja a `DirLock`-ot).
+fn check_against_state(
+    dir: &Path,
+    new: &VerifiedSnapshot,
+    current: Option<&o::SnapshotBody>,
+    now: u64,
+) -> std::result::Result<(), &'static str> {
+    let devices = publish_inputs(dir).and_then(|i| decode_inputs(&i)).map_err(|_| E_INTERNAL)?;
+    let want: HashMap<String, Desired> = desired(&devices.devices).into_iter().map(|d| (d.mailbox_id.clone(), d)).collect();
+    // A mostani könyvtár (aláírás nélkül nézve: a sajátunk) tanúsítványai és visszavonásai.
+    let cur_certs: HashMap<u64, (&SignedCert, OrgCert)> = current
+        .map(|c| {
+            c.certs
+                .iter()
+                .filter_map(|sc| serde_json::from_str::<OrgCert>(&sc.cert).ok().map(|oc| (oc.serial, (sc, oc))))
+                .collect()
+        })
+        .unwrap_or_default();
+    let cur_revoked: HashMap<u64, &RevokedCert> =
+        current.map(|c| c.revocations.iter().map(|r| (r.serial, r)).collect()).unwrap_or_default();
+    let max_serial = cur_certs.keys().chain(cur_revoked.keys()).copied().max().unwrap_or(0);
+
+    // Minden tanúsítvány: a kívánt állapot, a megtartottak változatlanok, az újak sorszáma nagyobb.
+    let mut new_serials = std::collections::HashSet::new();
+    for sc in &new.body.certs {
+        let Ok(c) = serde_json::from_str::<OrgCert>(&sc.cert) else { return Err(E_ADMIN_DOC) };
+        match cur_certs.get(&c.serial) {
+            Some((old, _)) if *old != sc => return Err(E_ADMIN_DOC),
+            Some(_) => {}
+            None if c.serial <= max_serial => return Err(E_ADMIN_DOC),
+            None => {}
+        }
+        let Some(w) = want.get(&c.device_id) else { return Err(E_ADMIN_STALE) };
+        if w.staff_id != c.staff_id || w.fingerprint != c.fingerprint || w.role != c.role || w.name != c.display_name {
+            return Err(E_ADMIN_STALE);
+        }
+        new_serials.insert(c.serial);
+    }
+    // Visszavonások: csak ismert sorszám; a mostaniak (le nem jártak) maradnak; minden kimaradó
+    // érvényes tanúsítvány visszavonva.
+    let new_revoked: std::collections::HashSet<u64> = new.body.revocations.iter().map(|r| r.serial).collect();
+    if new_revoked.iter().any(|s| !cur_certs.contains_key(s) && !cur_revoked.contains_key(s)) {
+        return Err(E_ADMIN_DOC);
+    }
+    if cur_revoked.values().any(|r| r.not_after > now && !new_revoked.contains(&r.serial)) {
+        return Err(E_ADMIN_DOC);
+    }
+    let dropped_valid = cur_certs.values().any(|(_, c)| {
+        c.not_after > now && !cur_revoked.contains_key(&c.serial) && !new_serials.contains(&c.serial) && !new_revoked.contains(&c.serial)
+    });
+    if dropped_valid {
+        return Err(E_ADMIN_DOC);
+    }
+    Ok(())
+}
+
 
 /// A futó szerver nézete a házirendről. Csak akkor olvas újra, ha a `policy.json` megváltozott.
 ///
