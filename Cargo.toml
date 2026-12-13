@@ -2,6 +2,9 @@
 name = "twobsecret"
 version = "0.8.5"
 edition = "2021"
+# Legkisebb támogatott Rust (MSRV). A Cargo.lock függőségei (rcgen 0.14, time, icu_*) ezt kérik;
+# a CI `msrv` jobja 1.88-cal ellenőrzi.
+rust-version = "1.88"
 authors = ["2BDeV_Studio <info@2bdevon.top>"]
 license = "MIT"
 description = "Post-quantum hybrid file encryption with a graphical interface"

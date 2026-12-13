@@ -149,7 +149,8 @@ pub fn check_pin_rules(pin: &str) -> Result<()> {
     let steps: Vec<i16> = d.windows(2).map(|w| w[1] as i16 - w[0] as i16).collect();
     let sequence = steps.iter().all(|s| *s == steps[0]) && matches!(steps[0], -1..=1);
     // Rövid ismétlődő minta: legfeljebb fél hosszú periódussal (121212, 123123, 112112).
-    // `%`: az `is_multiple_of` csak Rust 1.87 óta stabil, a README 1.78-at ígér.
+    // `%` szándékosan (a tulajdonos döntése): egyszerű, bármely toolchainen ugyanaz; a clippy
+    // `is_multiple_of`-javaslatát nem követjük (az MSRV 1.88 mellett az is fordulna).
     #[allow(clippy::manual_is_multiple_of)]
     let repeating = (1..=d.len() / 2).any(|p| d.len() % p == 0 && d.chunks(p).all(|c| c == &d[..p]));
     if sequence || repeating {

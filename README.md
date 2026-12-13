@@ -309,7 +309,7 @@ A 0.5.0 és a 0.6.0 között (0. fázis) változott:
 
 ## 🛠️ Fordítás
 
-Szükséges: **Rust 1.78 vagy újabb** (a `Cargo.lock` v4 formátumú). A kiadásokat a rögzített függőségekkel érdemes építeni (`--locked`).
+Szükséges: **Rust 1.88 vagy újabb** (a rögzített függőségek, pl. az `rcgen` 0.14, ezt kérik; a CI ellenőrzi). A kiadásokat a rögzített függőségekkel érdemes építeni (`--locked`).
 
 **Windows** (Rust + Visual Studio Build Tools „Desktop development with C++” csomaggal):
 
@@ -720,7 +720,7 @@ Changed between 0.5.0 and 0.6.0 (Phase 0):
 
 ## 🛠️ Building
 
-Requires **Rust 1.78 or newer** (`Cargo.lock` is in v4 format). Build releases with the pinned dependencies (`--locked`).
+Requires **Rust 1.88 or newer** (the pinned dependencies, e.g. `rcgen` 0.14, need it; CI checks it). Build releases with the pinned dependencies (`--locked`).
 
 **Windows** (Rust + Visual Studio Build Tools with "Desktop development with C++"):
 
