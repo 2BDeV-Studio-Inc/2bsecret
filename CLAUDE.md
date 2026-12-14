@@ -130,7 +130,11 @@ Plan: `docs/PHASE3-PLAN.md`. Stop points: report after each part; permission mat
   Pin: the panel never pins and never writes the device dir; header shows full org fp + source. `pin_source = server`
   (TOFU) → `Phase::ConfirmPin` at EVERY start, no network before the admin ticks + confirms (not saved; reasons in
   BUSINESS-MODE.md). `code` → unchanged. Signing key must be one of the anchor roots.
-  Next: 3e = byte-level v8 plan first (approval before code).
+  3e plan APPROVED 2026-12-14 with owner amendments: `docs/PHASE3E-V8-PLAN.md` (section 0 = decisions). Work on branch
+  `phase3e`; stops 3e-0 → 3e-1 (timing first) → 3e-2 → 3e-3 (fan-out + SCALING row), report after each; f1/f2 (3f) open.
+  3e-0 DONE: frozen v5/v6/v7 vectors in `tests/fixtures/formats/` with PUBLIC TEST KEYS (`TEST-ONLY-*`, gitleaks
+  allowlist for that folder only), test `frozen_format_vectors_still_decrypt` (no keyring, pinned SHA-256 of every file).
+  Never regenerate or edit these files; v5/v6/v7 code stays untouched in 3e (only version dispatch lines may change).
 Planned: groups (new v8 format, v6 caps at 64 recipients), CSV import; phase 4 hash-chained
 metadata log, optional company recovery (Shamir), hardware keys/passkeys, root rotation tooling, packaging, threat model, SBOM.
 Recovery key for the company is OPTIONAL and must be visible in the UI when on (it breaks zero-trust).

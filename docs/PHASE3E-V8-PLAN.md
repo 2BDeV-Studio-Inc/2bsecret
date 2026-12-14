@@ -481,6 +481,10 @@ kihagyottak, változatok, feltöltési mennyiség) és a címzett oldali „Csop
 ### 7.4 Javasolt megállási pontok a kódoláshoz
 
 1. **3e-0:** rögzített v5/v6/v7 vektorok (csak tesztek). Megállás, jelentés.
+   **KÉSZ 2026-12-14** (`phase3e` ág): `tests/fixtures/formats/` (13 fájl, 1,5 MB, README), `src/format_vectors_tests.rs`
+   (`frozen_format_vectors_still_decrypt`, kulcstár nélkül; `generate_format_vectors` `#[ignore]`, egyszeri),
+   `.gitleaks.toml` (csak erre a mappára), `.gitattributes` (`-text`). Nem teszt kód nem változott; a `prekey.rs`-ben
+   csak a `#[cfg(test)]` modul-bejegyzés új. Eltérés a 7.1-től: a v6-ból egy két darabos vektor is készült.
 2. **3e-1:** **először az időmérés** (a 3.3 becslései release buildben: 256 bejegyzés lezárása, próbadekódolás a
    legrosszabb esetben, előkulcs-ellenőrzés), utána a v8 formátum (író, olvasó, vektorok, fuzz, proptest), még
    csoportok nélkül. Megállás, a mért számokkal.
