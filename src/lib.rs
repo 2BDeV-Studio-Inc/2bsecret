@@ -59,6 +59,8 @@ pub mod proto;
 pub mod server;
 #[cfg(feature = "gui")]
 pub mod staff_ui;
+#[cfg(feature = "gui")]
+pub mod remote_admin_ui;
 // Vállalati mód, 2. fázis: cégkulcs, cégkönyvtár.
 pub mod org;
 pub mod totp;

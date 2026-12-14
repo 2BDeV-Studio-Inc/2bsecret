@@ -233,6 +233,28 @@ fn check_ok(r: Response) -> Result<Response> {
         Some(E_TOTP_ENROLLED) => "Two-factor login is already set up for you; ask the administrator to reset it if you lost it.",
         Some(E_TOTP_USED) => "This code was already used; wait for the next code in your authenticator app.",
         Some(E_TOTP_RESET) => "Your two-factor login cannot be used any more; ask the administrator to reset it (Reset 2FA).",
+        // 3d: távoli admin (a `twobsecret-admin --server` panel ezeket mutatja).
+        Some(E_ADMIN_DISABLED) => "Remote administration is off on this server, or the organisation key is still stored \
+            on the server (it must be only on the admin's machine). Use the local panel on the server (twobsecret-admin --dir) \
+            or its command line (twobsecret-server admin remote status).",
+        Some(E_ADMIN_RATE) => "Too many disable/remove actions in a short time: remotely at most 5 per hour per admin and \
+            10 per 24 hours on the server. For a mass exit (many people leaving at once) use the local panel on the server \
+            (twobsecret-admin --dir) or its command line (twobsecret-server staff disable NAME); they have no such limit.",
+        Some(E_ADMIN_SELF) => "You cannot do this to your own account remotely (disable, remove, demote or reset your own \
+            two-factor login). Ask another administrator, or use the local panel on the server.",
+        Some(E_ADMIN_LAST) => "This is the last active administrator: it cannot be disabled, removed or demoted remotely, \
+            or nobody could administer the company any more. Make someone else an administrator first (and publish the \
+            directory), or use the local panel on the server.",
+        Some(E_ADMIN_NOT_DISABLED) => "Only a disabled employee can be removed: disable them first.",
+        Some(E_ADMIN_CONFIRM) => "The new retention time would delete stored messages: confirm the deletion and try again.",
+        Some(E_ADMIN_DOC) => "The server did not accept the signed document (signature, version or content does not match \
+            its state). Nothing was changed. Refresh and try again.",
+        Some(E_ADMIN_REUSED) => "This request was already sent with other content. Refresh and try again.",
+        Some(E_ADMIN_TARGET_DISABLED) => "This employee is disabled: enable them first.",
+        Some(E_ADMIN_EXISTS) => "An employee with this name already exists.",
+        Some(E_ADMIN_STALE) => "The server's state changed since your last refresh (for example a device sent a new key). \
+            Refresh, check again, and repeat.",
+        Some(E_POLICY) => "The company policy does not allow this.",
         _ => "The server reported an error.",
     };
     Err(anyhow::Error::new(ServerRefused(format!(
@@ -256,6 +278,10 @@ impl std::error::Error for ServerRefused {}
 fn is_server_refusal(e: &anyhow::Error) -> bool {
     e.downcast_ref::<ServerRefused>().is_some()
 }
+
+/// 3d-3: távoli admin, kliensoldal (`twobsecret-admin --server`).
+#[path = "mailbox_remote_admin.rs"]
+pub mod remote_admin;
 
 // ───────────────────────── Csatlakozás (beléptetés) ─────────────────────────
 
@@ -4121,5 +4147,11 @@ mod phase2_tests {
     mod admin3d {
         include!("mailbox_admin_tests.rs");
         include!("mailbox_admin2_tests.rs");
+
+        /// 3d-3: a távoli admin panel végponttól végpontig.
+        #[cfg(feature = "gui")]
+        mod remote_panel {
+            include!("mailbox_admin3_tests.rs");
+        }
     }
 }

@@ -377,6 +377,16 @@ pub fn peek_policy_version(bytes: &[u8]) -> Option<u64> {
     serde_json::from_str::<PolicyBody>(&signed.body).ok().map(|b| b.version)
 }
 
+/// A házirendben megnevezett szervezet, ellenőrzés nélkül (3d-3: a távoli panel horgonyához, ha az
+/// eszköz még nem szinkronizált könyvtárat; a `verify_policy` utána a rögzített gyökérrel ellenőriz).
+pub fn peek_policy_org_id(bytes: &[u8]) -> Option<String> {
+    if bytes.len() as u64 > MAX_POLICY_BYTES {
+        return None;
+    }
+    let signed: SignedPolicy = serde_json::from_slice(bytes).ok()?;
+    serde_json::from_str::<PolicyBody>(&signed.body).ok().map(|b| b.org_id)
+}
+
 /// Egy aláírt házirend teljes ellenőrzése a rögzített horgonnyal.
 ///
 /// * a horgonyban a szervezet már rögzített (az első könyvtár-szinkron után), és egyezik;

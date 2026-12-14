@@ -80,6 +80,72 @@ fn key_src(p: &Option<PathBuf>) -> org::OrgKeySource<'_> {
     }
 }
 
+/// A házirend szerkesztője (a helyi és a távoli panel közös része).
+pub(crate) fn policy_editor(ui: &mut egui::Ui, d: &mut PolicySettings) {
+    egui::Grid::new("policy_edit").striped(true).num_columns(3).show(ui, |ui| {
+        ui.label("Minimum app version");
+        ui.add(egui::TextEdit::singleline(&mut d.min_client_version).desired_width(80.0));
+        ui.small("older apps warn and can only receive (0.0.0 = none) · app");
+        ui.end_row();
+        ui.label("Unknown sender");
+        egui::ComboBox::from_id_source("pol_unknown")
+            .selected_text(format!("{:?}", d.unknown_sender))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut d.unknown_sender, UnknownSender::Refuse, "Refuse");
+                ui.selectable_value(&mut d.unknown_sender, UnknownSender::Warn, "Warn");
+            });
+        ui.small("app");
+        ui.end_row();
+        ui.label("Forward secrecy");
+        egui::ComboBox::from_id_source("pol_fs")
+            .selected_text(format!("{:?}", d.fs_policy))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut d.fs_policy, FsPolicy::Required, "Required");
+                ui.selectable_value(&mut d.fs_policy, FsPolicy::Preferred, "Preferred");
+            });
+        ui.small("app");
+        ui.end_row();
+        ui.label("Unlock");
+        egui::ComboBox::from_id_source("pol_unlock")
+            .selected_text(format!("{:?}", d.unlock_min))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut d.unlock_min, UnlockMin::Pin, "Pin (PIN or master password)");
+                ui.selectable_value(&mut d.unlock_min, UnlockMin::KeystoreOnly, "KeystoreOnly (not offered by apps yet)");
+                ui.selectable_value(&mut d.unlock_min, UnlockMin::MasterPassword, "MasterPassword (no PIN)");
+            });
+        ui.small("app");
+        ui.end_row();
+        ui.label("Auto-lock (minutes)");
+        ui.add(egui::DragValue::new(&mut d.autolock_minutes).clamp_range(1..=240));
+        ui.small("app");
+        ui.end_row();
+        ui.label("2FA session (hours)");
+        ui.add(egui::DragValue::new(&mut d.totp_every_hours).clamp_range(1..=72));
+        ui.small("server");
+        ui.end_row();
+        ui.label("Max file size (MiB)");
+        ui.add(egui::DragValue::new(&mut d.max_file_mb).clamp_range(1..=16_384));
+        ui.small("server (never above config.json)");
+        ui.end_row();
+        ui.label("Retention (days)");
+        ui.add(egui::DragValue::new(&mut d.retention_days).clamp_range(1..=365));
+        ui.small("server (never above config.json)");
+        ui.end_row();
+        ui.label("Guest uploads");
+        ui.checkbox(&mut d.allow_guests, "allowed (upload tokens / invites)");
+        ui.small("server");
+        ui.end_row();
+        ui.label("Max directory age (days)");
+        ui.add(egui::DragValue::new(&mut d.max_directory_age_days).clamp_range(1..=30));
+        ui.small("app (re-sign the directory more often than this)");
+        ui.end_row();
+        ui.label("Secure delete of originals");
+        ui.checkbox(&mut d.secure_delete_original, "on by default");
+        ui.small("app");
+        ui.end_row();
+    });
+}
+
 fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -331,68 +397,7 @@ impl AdminApp {
             return;
         }
         let Some(d) = self.policy_draft.as_mut() else { return };
-        egui::Grid::new("policy_edit").striped(true).num_columns(3).show(ui, |ui| {
-            ui.label("Minimum app version");
-            ui.add(egui::TextEdit::singleline(&mut d.min_client_version).desired_width(80.0));
-            ui.small("older apps warn and can only receive (0.0.0 = none) · app");
-            ui.end_row();
-            ui.label("Unknown sender");
-            egui::ComboBox::from_id_source("pol_unknown")
-                .selected_text(format!("{:?}", d.unknown_sender))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut d.unknown_sender, UnknownSender::Refuse, "Refuse");
-                    ui.selectable_value(&mut d.unknown_sender, UnknownSender::Warn, "Warn");
-                });
-            ui.small("app");
-            ui.end_row();
-            ui.label("Forward secrecy");
-            egui::ComboBox::from_id_source("pol_fs")
-                .selected_text(format!("{:?}", d.fs_policy))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut d.fs_policy, FsPolicy::Required, "Required");
-                    ui.selectable_value(&mut d.fs_policy, FsPolicy::Preferred, "Preferred");
-                });
-            ui.small("app");
-            ui.end_row();
-            ui.label("Unlock");
-            egui::ComboBox::from_id_source("pol_unlock")
-                .selected_text(format!("{:?}", d.unlock_min))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut d.unlock_min, UnlockMin::Pin, "Pin (PIN or master password)");
-                    ui.selectable_value(&mut d.unlock_min, UnlockMin::KeystoreOnly, "KeystoreOnly (not offered by apps yet)");
-                    ui.selectable_value(&mut d.unlock_min, UnlockMin::MasterPassword, "MasterPassword (no PIN)");
-                });
-            ui.small("app");
-            ui.end_row();
-            ui.label("Auto-lock (minutes)");
-            ui.add(egui::DragValue::new(&mut d.autolock_minutes).clamp_range(1..=240));
-            ui.small("app");
-            ui.end_row();
-            ui.label("2FA session (hours)");
-            ui.add(egui::DragValue::new(&mut d.totp_every_hours).clamp_range(1..=72));
-            ui.small("server");
-            ui.end_row();
-            ui.label("Max file size (MiB)");
-            ui.add(egui::DragValue::new(&mut d.max_file_mb).clamp_range(1..=16_384));
-            ui.small("server (never above config.json)");
-            ui.end_row();
-            ui.label("Retention (days)");
-            ui.add(egui::DragValue::new(&mut d.retention_days).clamp_range(1..=365));
-            ui.small("server (never above config.json)");
-            ui.end_row();
-            ui.label("Guest uploads");
-            ui.checkbox(&mut d.allow_guests, "allowed (upload tokens / invites)");
-            ui.small("server");
-            ui.end_row();
-            ui.label("Max directory age (days)");
-            ui.add(egui::DragValue::new(&mut d.max_directory_age_days).clamp_range(1..=30));
-            ui.small("app (re-sign the directory more often than this)");
-            ui.end_row();
-            ui.label("Secure delete of originals");
-            ui.checkbox(&mut d.secure_delete_original, "on by default");
-            ui.small("app");
-            ui.end_row();
-        });
+        policy_editor(ui, d);
         if let Err(e) = d.validate() {
             ui.colored_label(red, format!("{e:#}"));
         }
