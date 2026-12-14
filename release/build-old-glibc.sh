@@ -3,6 +3,7 @@
 #
 #   bash release/build-old-glibc.sh            build + .deb + glibc-ellenőrzés
 #   bash release/build-old-glibc.sh --check-only [DEB]   csak ellenőrzés (alap: a meglévő kimenet .deb-je)
+#   bash release/build-old-glibc.sh --show-mounts        kiírja a konténer csatolásait, nem fut semmi
 #
 # Miért: a fejlesztői gépen fordított bináris a gép glibc-jét kéri (pl. >= 2.43), így a .deb csak nagyon
 # új rendszeren települ, és az önfrissítő is ilyen binárist tenne a régebbi gépekre. A Debian 12-ben
@@ -15,7 +16,10 @@
 # Kell: docker vagy podman (CONTAINER=podman kényszeríthető). Az első futás letölti a képet és
 # felteszi a rendszercsomagokat és a cargo-deb-et (pár perc); utána a réteg gyorsítótárból jön.
 # A Rust verziója a hoston futó rustc-é (RUST_VERSION felülírja), hogy a két build egyezzen.
-# Kulcsot, jelszót a szkript nem olvas és nem lát; a konténer csak a projektmappát kapja meg.
+# Kulcsot, jelszót a szkript nem olvas és nem lát; a konténer csak a projektmappát kapja meg,
+# azt is CSAK OLVASHATÓAN: írni egyedül a target/old-glibc/ mappába tud (a fordítás és a cargo-deb
+# kimenete, a cargo-home). Így a konténerben futó build-szkriptek sem írhatnak, mozgathatnak vagy
+# törölhetnek semmit a repóban (pl. a scripts/ vagy a release-out/ mappában).
 set -euo pipefail
 
 SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
@@ -25,10 +29,12 @@ cd "$ROOT"
 MAX_GLIBC="2.36"
 CHECK_ONLY=0
 CHECK_DEB=""
+SHOW_MOUNTS=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --check-only) CHECK_ONLY=1; shift; if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then CHECK_DEB="$1"; shift; fi ;;
-    -h|--help) sed -n '2,19p' "$SELF"; exit 0 ;;
+    --show-mounts) SHOW_MOUNTS=1; shift ;;
+    -h|--help) sed -n '2,22p' "$SELF"; exit 0 ;;
     *) echo "Ismeretlen kapcsoló: $1 (súgó: --help)" >&2; exit 2 ;;
   esac
 done
@@ -41,6 +47,12 @@ VERSION="$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | sed -n 1p)"
 [ -n "$VERSION" ] || die "Nem olvasható a verzió a Cargo.toml-ból."
 TDIR="$ROOT/target/old-glibc"
 DIST="$TDIR/dist"
+# A konténer csatolásai: a repó csak olvasható, egyedül a target/old-glibc írható.
+MOUNTS=(-v "$ROOT:/src:ro" -v "$TDIR:/src/target/old-glibc:rw")
+if [ "$SHOW_MOUNTS" = 1 ]; then
+  printf '%s\n' "${MOUNTS[@]}"
+  exit 0
+fi
 DEB_NAME="twobsecret_${VERSION}-1_amd64.deb"
 
 # Verzió-összehasonlítás: igaz, ha $1 <= $2 (pl. 2.34 <= 2.36).
@@ -115,7 +127,7 @@ mkdir -p "$TDIR/cargo-home" "$DIST"
 USER_ARGS=(--user "$(id -u):$(id -g)")
 [ "$ENGINE" != podman ] || USER_ARGS=(--userns=keep-id --user "$(id -u):$(id -g)")
 "$ENGINE" run --rm "${USER_ARGS[@]}" \
-  -v "$ROOT:/src" -w /src \
+  "${MOUNTS[@]}" -w /src \
   -e HOME=/tmp \
   -e CARGO_HOME=/src/target/old-glibc/cargo-home \
   -e CARGO_TARGET_DIR=/src/target/old-glibc \
