@@ -222,7 +222,8 @@ aláírt házirend), `Admin2faReset { staff_id }`.
 `AdminDevices` válaszából tervez, helyben aláír, majd feltölt.
 
 **Panel:** `twobsecret-admin --server CÍM --device-dir D`. Az admin saját eszközének identitásával lép be, a TOTP-t
-bekéri, és a helyi mód (`--dir`) változatlan marad.
+bekéri, és a helyi mód (`--dir`) változatlan marad. (Megvalósítva 3d-3: `--server` cím nélkül; a cím és a rögzített
+szerverkulcs az eszköz profiljából jön, lásd `docs/BUSINESS-MODE.md`.)
 
 **Tesztterv:** jogosulatlan hívások táblázatosan (nem admin, letiltott admin, TOTP nélkül, lejárt munkamenet,
 `member` szerepkör, régi tanúsítvány) → `E_UNAUTHORIZED`. Hamis vagy régebbi aláírt pillanatkép, illetve házirend

@@ -11,6 +11,7 @@ kulcs, a szerver továbbra sem lát tartalmat.
 twobsecret-server --dir /srv/2bsecret init --public szerver.ceg.hu:7443
 twobsecret-server --dir /srv/2bsecret run            # a szerver
 twobsecret-admin  --dir /srv/2bsecret                # az admin felület (grafikus)
+twobsecret-admin  --server                          # távoli panel az admin saját gépéről (3d-3)
 ```
 Az admin felület és a parancssor ugyanazt a nyilvántartást kezeli, bármikor, a szerver futása közben is.
 
@@ -540,3 +541,94 @@ Ha a megőrzés miatt tárolt üzenet törlődne, `delete_expired = true` nélk�
 * A TOTP kötelezővé tétele, a saját 2FA visszaállítása, `org init`, `org key …`, `admin remote on|off`, `delete-mailbox`,
   vendégkód, szerverbeállítások: csak helyben.
 * Napló továbbra sincs (4. fázis); csak a névtelen számláló.
+
+---
+
+# 3. fázis, 3d-3: távoli admin panel
+
+`twobsecret-admin --server [--device-dir MAPPA]`: az admin a **saját gépéről, a saját dolgozói eszközével** kezeli a
+cég szerverét; a szerver adatkönyvtára nem kell hozzá. A jogosultságot a szerver kapuja dönti el (3d-1, 3d-2), a
+panel csak kényelmi réteg: amit a kapu nem enged, azt a panel sem tudja megkerülni. A `--device-dir` alapértéke az
+alkalmazás eszközmappája (ugyanaz, mint a `twobsecret`-é). A helyi panel (`--dir`) változatlan.
+
+## Előfeltételek
+
+* Az admin eszköze vállalati módban van (rögzített cégkulcs-ujjlenyomat), admin a `staff.json`-ban ÉS az aláírt
+  tanúsítványában, és a kétlépcsős belépése be van állítva (a `twobsecret` *Server* fülén).
+* A szerveren `admin remote on`, és a titkos cégkulcs nincs a szerveren (`org key export`, majd
+  `org key remove-from-server`). A kiexportált kulcsfájl az admin gépén van.
+
+## Kapcsolat és munkamenet
+
+* A cím és a **rögzített szerverkulcs az eszköz profiljából** jön (`server.json`), ezért a panel nem kér címet:
+  külön megadott cím a rögzítést kerülhetné meg. Eltérés a tervtől (`--server CÍM`). A TLS-kézfogás minden kérésnél
+  ellenőrzi a kulcsot; eltérésnél a kapcsolat megszakad, mielőtt bármi elmenne.
+* Minden művelet új kapcsolat (MAK-belépés, majd a memóriában tartott TOTP-jegy). A panel tétlensége így nem szakít
+  meg semmit, és a hálózati műveletek háttérszálon futnak (egyszerre egy).
+* Indításkor a panel kódot kér (a munkamenethez); ugyanez a kód nyitja meg az 5 perces ablakot.
+* Egy módosító kérés hálózati hibánál egyszer újra elmegy **ugyanazzal** a `request_id`-vel: a szerver a kész választ
+  adja vissza, kétszer nem hajtja végre. A magas kockázatú műveletek azonosítója a megerősítő ablak megnyitásakor
+  keletkezik.
+
+## TOTP-szintek a felületen
+
+* **Alacsony kockázat (S)**: új dolgozó, új kód, jóváhagyás. A panel kijelzi az 5 perces ablakot („Low-risk actions
+  open: 4:12 left”); ha bezárult, a gombok tiltottak, és a kódmező („Open 5-minute window”) jelenik meg. Ha a szerver
+  szerint lejárt (`totp_required`), a panel bezárja az ablakot és kódot kér.
+* **Magas kockázat (Ú)**: letiltás és visszaengedés, törlés, szerepkör, 2FA-visszaállítás, könyvtár és házirend
+  közzététele. Mindegyik megerősítő ablakot nyit, **külön mezővel az új kódnak**; a kód egyszer használható.
+
+## Cégkulcs és aláírás
+
+* A kulcsfájl és a jelszava a *Organisation key (only on this machine)* részben adható meg. A panel csak akkor oldja
+  fel, ha a kulcs ujjlenyomata az eszközön rögzített cégkulcsé (idegen kulcs: hiba, mielőtt bármi aláíródna).
+* **Kulcs nélkül nincs aláírás**: a *Sign and publish directory…* és a *Sign and review…* gomb tiltott, és a művelet
+  maga is ellenőrzi.
+* Hogy a kulcs **nincs a szerveren**, azt a szerver minden `Admin*` kérésnél ellenőrzi; ha mégis ott van (vagy a távoli
+  mód ki van kapcsolva), `admin_disabled` jön, a panel letiltott állapotba vált, és minden titkot eldob. A fejléc
+  „Key on the server: no (confirmed by the server with every request)” sora csak sikeres admin kérés után jelenik meg.
+* Az aláírás **helyben** történik (`build_publication`, szigorú módban); a megerősítő ablak a változásokat mutatja
+  (könyvtárnál eszközönként, házirendnél mezőnként), és csak az új kóddal küld. A házirend rövidebb megőrzése előtt
+  a panel lekéri, hány üzenet törlődne, és kifejezett jelölés nélkül nem küld.
+* A szerver házirendjét a panel a **saját horgonyával** ellenőrzi (rögzített gyökér; a szervezet a lepecsételt
+  `org.json`-ból, ha még nincs, a házirendből, de az aláírásnak ekkor is a rögzített gyökértől kell jönnie).
+
+## Titkok a memóriában (legfeljebb 5 perc)
+
+* A feloldott cégkulcs a feloldás után **5 perccel** eltűnik (nem tétlenségi, hanem abszolút idő), vele együtt az
+  aláírt, de el nem küldött közzététel is.
+* A beírt kulcsjelszó a feloldáskor azonnal törlődik a mezőből (hibánál is); a beírt, de nem használt jelszó 5 perc
+  után törlődik. A kódok a küldéskor törlődnek. Minden `Zeroizing`.
+* A TOTP-jegy a meglévő szabály szerint a memóriában van (12 óra vagy a házirend); a panel bezárásakor eldobja.
+
+## Hibák
+
+A kapu hibái érthető szöveget kapnak (`check_ok`), a kód zárójelben marad:
+
+* `admin_rate_limited`: kimondja a korlátot (5 / óra adminonként, 10 / 24 óra összesen), és hogy **tömeges kilépésnél
+  a helyi panel (`twobsecret-admin --dir`) vagy a parancssor (`twobsecret-server staff disable NÉV`) használható**,
+  azoknak nincs ilyen korlátja.
+* `admin_self`: a saját fiókján távolról nem (letiltás, törlés, lefokozás, saját 2FA); másik admin vagy a helyi panel.
+* `admin_last`: az utolsó aktív admint nem; előbb legyen más is admin (és közzététel), vagy a helyi panel.
+* `admin_disabled`, `admin_not_disabled`, `admin_confirm_required`, `admin_document_rejected`, `admin_request_reused`,
+  `admin_target_disabled`, `admin_exists`, `admin_stale`, `policy_denied`: rövid magyarázat és teendő.
+* `unauthorized` a kód után is: a panel elmagyarázza, mi kell (aktív admin a listában ÉS a tanúsítványban, beállított
+  kétlépcsős belépés).
+
+## Kvóta
+
+Minden módosítás után a panel frissít (három olvasó kérés), és 60 másodpercenként magától is. A 120 / 10 perces
+`Admin*` kvótába így kb. 30 módosítás fér 10 percenként; tömeges munkához a helyi panel vagy a parancssor való.
+
+## Tesztek
+
+* Kirajzolás minden állapotban (`remote_admin_ui::tests`): kapcsolódás, hiba, kódkérés, letiltott, kész; minden
+  eszköz-állapot, érvényes és hibás könyvtár, házirend (nincs, hibás, érvényes, elavult, szerkesztés), nyitott és zárt
+  ablak, feloldott kulcs, minden megerősítő ablak (kód, jóváhagyás, mind a hat magas kockázatú, közzététel törléssel).
+* A titkok 5 perces ideje és a kapu hibáinak állapotváltásai.
+* Végponttól végpontig valódi szerverrel (`mailbox::…::admin3d::remote_panel`): rossz rögzített kulcs → nincs
+  kapcsolat; kulcs a szerveren → letiltott; távoli felvétel → kód → csatlakozás → jóváhagyás → helyi aláírás →
+  közzététel → **a kolléga a könyvtárban látja**; lejárt 5 perces ablak; idegen kulcs és rossz jelszó; elhasznált kód;
+  önmagán; szerepkör; sebességkorlát a tömeges kilépés szövegével; házirend; a kulcs 5 perc után zárol; a szerverre
+  visszakerült kulcs → letiltott; member eszközzel semmi.
+

@@ -9,6 +9,8 @@
   **KÉSZ 2026-12-13.** Eltérés: új, J szintű olvasó művelet `AdminPublishInputs` (a panel ebből tervez és ír alá;
   titok nincs benne). Leírás: `docs/BUSINESS-MODE.md`, „3d-2”.
 * **3d-3:** távoli módú admin felület (`twobsecret-admin --server …`).
+  **KÉSZ 2026-12-14.** Eltérés: a cím és a rögzített szerverkulcs az eszköz profiljából jön (`--server` cím nélkül,
+  `--device-dir` választható). Leírás: `docs/BUSINESS-MODE.md`, „3d-3”.
 
 ## Alapelvek
 

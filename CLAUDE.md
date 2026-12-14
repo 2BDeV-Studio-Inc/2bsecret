@@ -120,7 +120,14 @@ Plan: `docs/PHASE3-PLAN.md`. Stop points: report after each part; permission mat
   on the admin's machine via the shared planner `server::org::build_publication`; the server's `accept_remote` checks
   signature/root, version > current (policy > high water), ≤1 h old, and `check_against_state` (kept certs byte-equal,
   new serials higher, certs match staff.json, no dropped revocations) → `admin_document_rejected` / `admin_stale`.
-  Fuzz target `admin_formats`. Next: 3d-3 (remote panel).
+  Fuzz target `admin_formats`.
+  3d-3 DONE 2026-12-14: `twobsecret-admin --server [--device-dir D]` = `src/remote_admin_ui.rs` (GUI) +
+  `src/mailbox_remote_admin.rs` (`mailbox::remote_admin`, client). Address + pinned server key from the device profile
+  (no address argument), new connection per op with the cached TOTP ticket, worker thread, retry once with the same
+  `request_id`. S: 5-min window shown; Ú: separate new-code field. Signing only with the locally unlocked key whose fp
+  equals the pinned org fp; unlocked key + typed password at most 5 min (absolute). Admin error texts in `check_ok`
+  (rate limit names the local panel/CLI for mass exits). Shared `staff_ui::policy_editor`. No server change.
+  Next: 3e = byte-level v8 plan first (approval before code).
 Planned: groups (new v8 format, v6 caps at 64 recipients), CSV import; phase 4 hash-chained
 metadata log, optional company recovery (Shamir), hardware keys/passkeys, root rotation tooling, packaging, threat model, SBOM.
 Recovery key for the company is OPTIONAL and must be visible in the UI when on (it breaks zero-trust).
