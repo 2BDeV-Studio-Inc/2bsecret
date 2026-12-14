@@ -127,6 +127,9 @@ Plan: `docs/PHASE3-PLAN.md`. Stop points: report after each part; permission mat
   `request_id`. S: 5-min window shown; Ú: separate new-code field. Signing only with the locally unlocked key whose fp
   equals the pinned org fp; unlocked key + typed password at most 5 min (absolute). Admin error texts in `check_ok`
   (rate limit names the local panel/CLI for mass exits). Shared `staff_ui::policy_editor`. No server change.
+  Pin: the panel never pins and never writes the device dir; header shows full org fp + source. `pin_source = server`
+  (TOFU) → `Phase::ConfirmPin` at EVERY start, no network before the admin ticks + confirms (not saved; reasons in
+  BUSINESS-MODE.md). `code` → unchanged. Signing key must be one of the anchor roots.
   Next: 3e = byte-level v8 plan first (approval before code).
 Planned: groups (new v8 format, v6 caps at 64 recipients), CSV import; phase 4 hash-chained
 metadata log, optional company recovery (Shamir), hardware keys/passkeys, root rotation tooling, packaging, threat model, SBOM.

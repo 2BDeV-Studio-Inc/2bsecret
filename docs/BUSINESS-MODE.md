@@ -593,6 +593,37 @@ alkalmazás eszközmappája (ugyanaz, mint a `twobsecret`-é). A helyi panel (`-
 * A szerver házirendjét a panel a **saját horgonyával** ellenőrzi (rögzített gyökér; a szervezet a lepecsételt
   `org.json`-ból, ha még nincs, a házirendből, de az aláírásnak ekkor is a rögzített gyökértől kell jönnie).
 
+## A rögzített cégkulcs és a megerősítés
+
+A panel **soha nem rögzít** cégkulcsot, és nem ír az eszközmappába (`server.json`, `org.json`, pecsét, névjegyek):
+a rögzítés a panel előtt, az eszköz csatlakozásakor történik. A fejléc mindig a **teljes ujjlenyomatot** és a
+rögzítés **forrását** mutatja.
+
+* **Kódból** (`pin_source = code`; a `v2` csatlakozási kód hozza, vagy a profilban van, ha még nincs `org.json`): a
+  panel azonnal kapcsolódik, mint eddig.
+* **Szervertől** (`pin_source = server`; az 1. fázisból átállt eszköz, TOFU): a panel induláskor a teljes
+  ujjlenyomatot mutatja, és kéri, hogy az admin vesse össze az `org init` által kiírttal (vagy a szerveren az
+  `org status` kimenetével). Jelölőnégyzet és *Confirm and connect* gomb; **előtte semmi nem megy a hálózatra**: a
+  házirend és a könyvtár ellenőrzése, a kódkérés és a lista is erre az ujjlenyomatra támaszkodna. A háttérművelet-
+  indító is elutasít minden műveletet megerősítés előtt (mélységi védelem).
+* A megerősítés **csak az adott futásra** szól, és **minden indításkor újra kell**; semmi nem íródik. Választás és
+  indok:
+  * a „megerősítem és rögzítem” egy új forrásértéket (`admin-confirmed`) írna a lepecsételt `org.json`-ba; ezt a
+    meglévő olvasó sérültnek tekinti (fail closed), így egy régebbi build ugyanazon az eszközön elveszítené a céges
+    módot;
+  * a főalkalmazás állandó figyelmeztetése (TOFU, az admin vesse össze) a dolgozó saját eszközéről szól; egy admin
+    panelbeli kattintás ne tüntesse el csendben az eszköz egész bizalmi állapotát;
+  * a panel „nem ír az eszközmappába” tulajdonsága így kivétel nélküli és egyszerűen tesztelhető;
+  * a költség csekély: a távoli panelt ritkán indítják, és a sikeres kulcsfeloldás úgyis bizonyítja az egyezést (a
+    kulcsfájl ujjlenyomatának a horgony egyik gyökerével kell egyeznie, különben a panel nem old fel).
+* Aláírni továbbra is csak olyan kulccsal lehet, amelynek ujjlenyomata a horgony egyik gyökere (első szinkron előtt:
+  a rögzített ujjlenyomat).
+* A tartós „admin által megerősítve” állapot, ha kell, a főalkalmazásba való (külön döntés, nem része a 3d-3-nak).
+
+Tesztek: megerősítés előtt egyetlen kapcsolat sem nyílik, semmilyen művelettel (kapcsolatszámláló); jelölés nélkül a
+megerősítés sem megy; a forrás nem változik; valódi eszközmappán és kulcstárral a panel (idegen kulccsal sem) nem
+ír semmit; kódból rögzített eszköz az eddigiek szerint azonnal kapcsolódik.
+
 ## Titkok a memóriában (legfeljebb 5 perc)
 
 * A feloldott cégkulcs a feloldás után **5 perccel** eltűnik (nem tétlenségi, hanem abszolút idő), vele együtt az
@@ -622,7 +653,7 @@ Minden módosítás után a panel frissít (három olvasó kérés), és 60 más
 
 ## Tesztek
 
-* Kirajzolás minden állapotban (`remote_admin_ui::tests`): kapcsolódás, hiba, kódkérés, letiltott, kész; minden
+* Kirajzolás minden állapotban (`remote_admin_ui::tests`): ujjlenyomat-megerősítés, kapcsolódás, hiba, kódkérés, letiltott, kész; minden
   eszköz-állapot, érvényes és hibás könyvtár, házirend (nincs, hibás, érvényes, elavult, szerkesztés), nyitott és zárt
   ablak, feloldott kulcs, minden megerősítő ablak (kód, jóváhagyás, mind a hat magas kockázatú, közzététel törléssel).
 * A titkok 5 perces ideje és a kapu hibáinak állapotváltásai.
