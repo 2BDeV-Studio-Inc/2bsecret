@@ -734,3 +734,8 @@ mod phase3_tests {
         assert_eq!(local_prekey_count(&bob), 1);
     }
 }
+
+// 3e-0: rögzített v5/v6/v7 tesztvektorok (csak teszt; a prekey-tár belső függvényeit használja).
+#[cfg(test)]
+#[path = "format_vectors_tests.rs"]
+mod format_vectors_tests;

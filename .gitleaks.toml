@@ -1,0 +1,11 @@
+# gitleaks beállítás. Az alapszabályok érvényesek; egyetlen kivétel a 3e-0 tesztvektorok mappája.
+title = "2BSecret gitleaks config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Szándékosan nyilvános TESZTKULCSOK a rögzített v5/v6/v7 vektorokhoz (tests/fixtures/formats, 3e-0); valódi adatra soha."
+paths = [
+  '''^tests/fixtures/formats/''',
+]

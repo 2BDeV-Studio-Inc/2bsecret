@@ -1,0 +1,13 @@
+{
+  "warning": "PUBLIC TEST KEYS / NYILVANOS TESZTKULCSOK: 3e-0 format vectors only, never use for real data",
+  "prekeys": [
+    {
+      "id": "c4fb018b019d59a19d20117f19ef4141",
+      "secret_hex": "10387ef429f1f851114ec0bbf809ac85aaa2b69b3263a02d8663beaeb4a26ac304617fc6a8c0acae4abbe6b83bed1818cc5f6ea86f8320e286836d96e86cc1e483e800304b7b0cb7e88d6ba856c3948bb4af73e1184def4b8c53150b9c7f77d2"
+    },
+    {
+      "id": "55b26b3649d0db3b6a4740081c682b38",
+      "secret_hex": "51a6f0a2f93404880c7159fad010d1e5b1ab326cfe72e463bb3021d2ece36dbb0ddb9a248141167f2921961a1dfb504d13d99951551a432fe48b726df660371ab588d2e4ac9b33201480008c571ade1c6b1e27a555d5b92efb81342f0434b1e8"
+    }
+  ]
+}
