@@ -252,3 +252,84 @@ fn remote_admin_for_device_needs_company_mode() {
     assert_eq!(ra.org_fp, fp);
     assert_eq!(ra.profile.pins, env.pins(), "the panel connects with the device's pinned server key");
 }
+
+/// A fájlok bájtjai egy mappában (rekurzívan), az összevetéshez.
+fn dir_bytes(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                out.push((p.clone(), fs::read(&p).unwrap()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Valódi eszközmappa, valódi kulcstárral. A szervertől rögzített cégkulcsnál a panel megerősítés
+/// előtt nem kapcsolódik, a forrás nem változik, és a panel (idegen kulccsal sem) nem ír semmit az
+/// eszközmappába. A kódból rögzített eszköz azonnal kapcsolódik, mint eddig.
+#[test]
+fn remote_panel_pin_confirmation_and_no_writes_with_real_keystore() {
+    let _g = KEYSTORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !keystore_available() {
+        return;
+    }
+    let env = Env::new(|s| s.max_connections_per_ip = 64);
+    let data = env.data.clone();
+    let root = tempfile::tempdir().unwrap();
+    // 1. fázisú dolgozó (ujjlenyomat nélküli kód), majd átállás: TOFU a szervertől
+    let (_, early_code) = staff::add_staff(&data, "Early Bird", 3600).unwrap();
+    let org_fp = sorg::init_org(&data, ORG_PW).unwrap();
+    let (early, _) = join(&env, root.path(), "early", &early_code);
+    assert_eq!(adopt_server_org(&early).unwrap().as_deref(), Some(org_fp.as_str()));
+    assert_eq!(load_org_state(&early).unwrap().unwrap().pin_source, PIN_FROM_SERVER);
+    let before = dir_bytes(&early);
+
+    let ra = RemoteAdmin::for_device(&early).unwrap();
+    assert_eq!(ra.pin_source, PIN_FROM_SERVER);
+    assert_eq!(ra.org_fp, org_fp);
+    let mut app = RemoteAdminApp::build(ra, true);
+    assert_eq!(app.phase, Phase::ConfirmPin);
+    frame(&mut app);
+    app.refresh();
+    app.confirm_pin(); // jelölés nélkül
+    assert_eq!(app.ra.connections(), 0, "no network request before the confirmation");
+    assert_eq!(load_org_state(&early).unwrap().unwrap().pin_source, PIN_FROM_SERVER, "source unchanged without confirmation");
+    assert_eq!(dir_bytes(&early), before);
+
+    app.pin_ack = true;
+    app.confirm_pin();
+    assert!(app.ra.connections() > 0);
+    frame(&mut app);
+    // idegen cégkulcs: elutasítva, semmi nem íródik
+    let foreign = root.path().join("foreign.key.json");
+    fs::write(&foreign, serde_json::to_vec(&crate::org::create_org_key(ORG_PW).unwrap()).unwrap()).unwrap();
+    app.key_path = foreign.display().to_string();
+    app.key_pw = Zeroizing::new(String::from_utf8(ORG_PW.to_vec()).unwrap());
+    app.unlock_key();
+    assert_err_contains(&app, "another organisation");
+    assert!(app.signer.is_none());
+    drop(app);
+    assert_eq!(dir_bytes(&early), before, "the panel never writes to the device directory");
+    assert_eq!(load_org_state(&early).unwrap().unwrap().pin_source, PIN_FROM_SERVER, "confirmation is not saved");
+
+    // kódból rögzített eszköz: nincs megerősítés, azonnal kapcsolódik (az eddigi viselkedés)
+    let (_, code) = staff::add_staff(&data, "Coded Carl", 3600).unwrap();
+    let (coded, pc) = join(&env, root.path(), "coded", &code);
+    assert_eq!(pc.org_fp.as_deref(), Some(org_fp.as_str()));
+    let before = dir_bytes(&coded);
+    let ra = RemoteAdmin::for_device(&coded).unwrap();
+    assert_eq!(ra.pin_source, PIN_FROM_CODE);
+    let mut app = RemoteAdminApp::build(ra, true);
+    assert_ne!(app.phase, Phase::ConfirmPin);
+    assert!(app.ra.connections() > 0);
+    frame(&mut app);
+    drop(app);
+    assert_eq!(dir_bytes(&coded), before);
+}

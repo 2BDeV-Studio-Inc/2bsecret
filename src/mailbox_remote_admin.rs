@@ -14,6 +14,7 @@
 use super::*;
 use crate::org::{OrgKeyFile, OrgSigner, TrustAnchor};
 use crate::server::org as sorg;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
 /// Ennyi ideig nyitott az alacsony kockázatú (S) műveletek ablaka egy kód után (a szerverrel egyezik).
@@ -28,6 +29,14 @@ pub struct RemoteAdmin {
     pub profile: ServerProfile,
     /// Az eszközön rögzített cégkulcs-ujjlenyomat (a csatlakozási kódból vagy a lepecsételt `org.json`-ból).
     pub org_fp: String,
+    /// Honnan jön a rögzítés: [`PIN_FROM_CODE`] (a csatlakozási kódból) vagy [`PIN_FROM_SERVER`]
+    /// (a szervertől átvett, TOFU). Az utóbbinál a panel minden indításkor megerősítést kér, mielőtt
+    /// bármi a hálózatra menne; a panel ezt soha nem írja vissza.
+    pub pin_source: String,
+    /// A horgony gyökerei (ezekkel ír alá a cégkulcs; első szinkron előtt csak a rögzített ujjlenyomat).
+    pub org_roots: Vec<String>,
+    /// Hány kapcsolatot nyitott eddig (a tesztek ellenőrzik, hogy megerősítés előtt egyet sem).
+    connections: Arc<AtomicUsize>,
     /// A szervezet azonosítója az eszköz lepecsételt horgonyából (az első könyvtár-szinkron után).
     pub org_id: Option<String>,
 }
@@ -52,6 +61,7 @@ impl RemoteAdmin {
         // A lepecsételt org.json elsőbbséget kap (az átvett, `server` forrású horgony is ott van).
         let state = load_org_state(device_dir)?;
         let org_id = state.as_ref().and_then(|s| s.anchor.org_id.clone());
+        let pin_source = state.as_ref().map(|s| s.pin_source.clone()).unwrap_or_else(|| PIN_FROM_CODE.to_string());
         let org_fp = match &state {
             Some(s) => Some(s.org_fp().to_string()),
             None => profile.org_fp.clone(),
@@ -59,12 +69,19 @@ impl RemoteAdmin {
         .ok_or_else(|| {
             anyhow!("This device is not in company mode (no organisation key pinned); remote administration is not available.")
         })?;
+        let org_roots = match &state {
+            Some(s) if !s.anchor.roots.is_empty() => s.anchor.roots.clone(),
+            _ => vec![org_fp.clone()],
+        };
         let dir = device_dir.to_path_buf();
         Ok(RemoteAdmin {
             connect: Arc::new(move || Inbox::open(&dir)),
             profile,
+            org_roots,
             org_fp,
             org_id,
+            pin_source,
+            connections: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -76,13 +93,32 @@ impl RemoteAdmin {
         RemoteAdmin {
             connect: Arc::new(move || Inbox::open_with(p.clone(), &mak)),
             profile,
+            org_roots: vec![org_fp.clone()],
             org_fp,
             org_id: None,
+            pin_source: PIN_FROM_CODE.into(),
+            connections: Arc::new(AtomicUsize::new(0)),
         }
     }
 
     fn open(&self) -> Result<Inbox> {
+        self.connections.fetch_add(1, AtomicOrdering::SeqCst);
         (self.connect)()
+    }
+
+    /// Hány kapcsolatot nyitott eddig ez a munkamenet (a klónokkal együtt).
+    pub fn connections(&self) -> usize {
+        self.connections.load(AtomicOrdering::SeqCst)
+    }
+
+    /// A rögzítés a szervertől jött (TOFU): a panel megerősítést kér, mielőtt kapcsolódna.
+    pub fn needs_pin_confirmation(&self) -> bool {
+        self.pin_source != PIN_FROM_CODE
+    }
+
+    /// A kulcs ujjlenyomata a horgony egyik gyökere-e.
+    fn is_own_root(&self, fp: &str) -> bool {
+        self.org_roots.iter().any(|r| r == fp)
     }
 
     /// A szerver tud-e távoli admint (és TOTP-t, cégkönyvtárat). Régebbi szervernek ismeretlen
@@ -196,7 +232,7 @@ impl RemoteAdmin {
             .clone()
             .or_else(|| crate::org::policy::peek_policy_org_id(json.as_bytes()))
             .ok_or_else(|| anyhow!("The organisation policy is damaged"))?;
-        let anchor = TrustAnchor { org_id: Some(org_id), roots: vec![self.org_fp.clone()] };
+        let anchor = TrustAnchor { org_id: Some(org_id), roots: self.org_roots.clone() };
         crate::org::policy::verify_policy(json.as_bytes(), &anchor, now_secs()).map(Some)
     }
 
@@ -278,7 +314,7 @@ impl RemoteAdmin {
         let f: OrgKeyFile = serde_json::from_slice(&data)
             .map_err(|_| anyhow!("{} is not an organisation key file", path.display()))?;
         let fp = f.public.fingerprint()?;
-        if fp != self.org_fp {
+        if !self.is_own_root(&fp) {
             return Err(anyhow!(
                 "This key file belongs to another organisation ({}…), not to this server's ({}…).",
                 &fp[..16.min(fp.len())],
@@ -286,7 +322,7 @@ impl RemoteAdmin {
             ));
         }
         let signer = crate::org::unlock_org_key(&f, password)?;
-        if signer.fingerprint != self.org_fp {
+        if !self.is_own_root(&signer.fingerprint) {
             return Err(anyhow!("The organisation key does not match the pinned organisation"));
         }
         Ok(signer)
@@ -295,7 +331,7 @@ impl RemoteAdmin {
     /// A közzététel tervezése és aláírása (helyben; semmi nem megy el). `new_policy`: új házirend,
     /// különben a könyvtár (és a meglévő házirend újraaláírása).
     pub fn plan(&self, signer: &OrgSigner, new_policy: Option<crate::org::policy::PolicySettings>) -> Result<sorg::Publication> {
-        if signer.fingerprint != self.org_fp {
+        if !self.is_own_root(&signer.fingerprint) {
             return Err(anyhow!("The organisation key does not match the pinned organisation"));
         }
         let inputs = self.publish_inputs()?;

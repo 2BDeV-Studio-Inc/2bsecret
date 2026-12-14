@@ -40,6 +40,9 @@ fn mmss(secs: u64) -> String {
 /// A panel állapota.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Phase {
+    /// A cégkulcs ujjlenyomata a szervertől jött (TOFU): az admin előbb összeveti a teljes
+    /// ujjlenyomatot. Addig semmi nem megy a hálózatra.
+    ConfirmPin,
     /// Még nem kérdeztük le a szervert.
     Connecting,
     /// A kapcsolat vagy a szerver nem használható (rossz kulcs, régi szerver, nem admin).
@@ -161,6 +164,11 @@ pub struct RemoteAdminApp {
     pub(crate) planned: Option<Planned>,
     pub(crate) planned_code: Zeroizing<String>,
     pub(crate) delete_ack: bool,
+    // ── a rögzített cégkulcs megerősítése (szervertől rögzített esetben, minden indításkor) ──
+    /// Az admin ebben a munkamenetben megerősítette a szervertől rögzített ujjlenyomatot.
+    pub(crate) pin_confirmed: bool,
+    /// A megerősítő jelölőnégyzet.
+    pub(crate) pin_ack: bool,
 }
 
 impl RemoteAdminApp {
@@ -198,8 +206,15 @@ impl RemoteAdminApp {
             planned: None,
             planned_code: Zeroizing::new(String::new()),
             delete_ack: false,
+            pin_confirmed: false,
+            pin_ack: false,
         };
-        a.start();
+        if a.ra.needs_pin_confirmation() {
+            // Szervertől rögzített cégkulcs: előbb az admin összeveti; addig semmi nem megy ki.
+            a.phase = Phase::ConfirmPin;
+        } else {
+            a.start();
+        }
         a
     }
 
@@ -218,9 +233,31 @@ impl RemoteAdminApp {
         });
     }
 
-    /// Háttérművelet indítása (egyszerre egy).
+    /// Az ujjlenyomat megerősítésre vár-e még (szervertől rögzített esetben).
+    pub(crate) fn pin_unconfirmed(&self) -> bool {
+        self.ra.needs_pin_confirmation() && !self.pin_confirmed
+    }
+
+    /// A szervertől rögzített ujjlenyomat megerősítése (csak erre a munkamenetre; semmi nem íródik).
+    pub(crate) fn confirm_pin(&mut self) {
+        if !self.pin_ack {
+            self.err_text("Tick the box after comparing the fingerprint");
+            return;
+        }
+        self.pin_confirmed = true;
+        self.status = None;
+        self.start();
+    }
+
+    /// Háttérművelet indítása (egyszerre egy). Megerősítetlen, szervertől rögzített ujjlenyomattal
+    /// semmi nem indul (minden hálózati ellenőrzés erre az ujjlenyomatra támaszkodna).
     fn run(&mut self, what: &'static str, job: impl FnOnce(&RemoteAdmin) -> Done + Send + 'static) {
         if self.busy.is_some() {
+            return;
+        }
+        if self.pin_unconfirmed() {
+            self.phase = Phase::ConfirmPin;
+            self.err_text("Confirm the organisation key fingerprint first.");
             return;
         }
         let job: Job = Box::new(job);
@@ -581,6 +618,7 @@ impl RemoteAdminApp {
                 self.header_ui(ui);
                 ui.separator();
                 match self.phase.clone() {
+                    Phase::ConfirmPin => self.confirm_pin_ui(ui),
                     Phase::Connecting => {
                         ui.label("Connecting to the server…");
                     }
@@ -620,7 +658,19 @@ impl RemoteAdminApp {
                 .on_hover_text("Checked in the TLS handshake of every request; a different key stops the connection before anything is sent.");
             ui.end_row();
             ui.label("Organisation key");
-            ui.monospace(format!("{}…", self.ra.org_fp.chars().take(32).collect::<String>()));
+            ui.monospace(&self.ra.org_fp);
+            ui.end_row();
+            ui.label("Pinned from");
+            if !self.ra.needs_pin_confirmation() {
+                ui.label("your employee code (checked when this device joined)");
+            } else if self.pin_confirmed {
+                ui.colored_label(
+                    egui::Color32::from_rgb(190, 130, 20),
+                    "the server (trust on first use); you confirmed it for this session",
+                );
+            } else {
+                ui.colored_label(egui::Color32::from_rgb(200, 60, 60), "the server (trust on first use); NOT confirmed");
+            }
             ui.end_row();
             ui.label("Key on the server");
             match &self.phase {
@@ -636,6 +686,28 @@ impl RemoteAdminApp {
             }
             ui.end_row();
         });
+    }
+
+    /// A szervertől rögzített ujjlenyomat összevetése. Minden indításkor; semmi nem íródik.
+    fn confirm_pin_ui(&mut self, ui: &mut egui::Ui) {
+        let amber = egui::Color32::from_rgb(190, 130, 20);
+        ui.colored_label(
+            amber,
+            "This device took the organisation key fingerprint from the server when it switched to company mode \
+             (trust on first use). A hostile server could have given a fake one.",
+        );
+        ui.label("Compare EVERY character with the fingerprint printed when the organisation key was created \
+                  (twobsecret-server org init), or shown by `twobsecret-server org status` on the server itself:");
+        ui.add(egui::TextEdit::multiline(&mut self.ra.org_fp.as_str()).desired_rows(2).desired_width(520.0).font(egui::TextStyle::Monospace));
+        ui.small("Nothing has been sent to the server yet. The confirmation is asked again at every start and is not saved.");
+        ui.checkbox(&mut self.pin_ack, "I compared it: the fingerprints are identical");
+        ui.horizontal(|ui| {
+            if ui.add_enabled(self.pin_ack, egui::Button::new("Confirm and connect")).clicked() {
+                self.confirm_pin();
+            }
+        });
+        ui.small("If they differ: do not continue. Forget the company directory in the 2BSecret app and join again with \
+                  a new employee code.");
     }
 
     /// A kód beírása: a munkamenethez (`first`) vagy az 5 perces ablakhoz.
@@ -1119,6 +1191,7 @@ pub(crate) mod tests {
         assert!(matches!(app.phase, Phase::Failed(_)), "{:?}", app.phase);
         frame(&mut app);
         for ph in [
+            Phase::ConfirmPin,
             Phase::Connecting,
             Phase::NeedCode,
             Phase::Disabled("off".into()),
@@ -1238,6 +1311,49 @@ pub(crate) mod tests {
         app.status = Some((true, "ok".into()));
         frame(&mut app);
         app.status = Some((false, "bad".into()));
+        frame(&mut app);
+    }
+
+    /// Szervertől rögzített cégkulcs: megerősítés előtt egyetlen kapcsolat sem nyílik, semmilyen
+    /// művelettel; a jelölőnégyzet nélkül a megerősítés sem megy. A kódból rögzített eset változatlan.
+    #[test]
+    fn server_pinned_fingerprint_needs_confirmation_before_any_network() {
+        let code_app = offline_app();
+        assert!(code_app.ra.connections() > 0, "pinned from the code: connects at once, as before");
+        assert!(matches!(code_app.phase, Phase::Failed(_)));
+        assert!(!code_app.pin_unconfirmed());
+
+        let mut ra = code_app.ra.clone();
+        drop(code_app);
+        ra.pin_source = crate::mailbox::PIN_FROM_SERVER.into();
+        let before = ra.connections();
+        let mut app = RemoteAdminApp::build(ra, true);
+        assert_eq!(app.phase, Phase::ConfirmPin);
+        frame(&mut app);
+        // minden hálózati út zárva
+        app.refresh();
+        app.new_name = "Kiss Anna".into();
+        app.add_staff();
+        app.session_code = Zeroizing::new("123456".into());
+        app.submit_session_code();
+        app.key_path = "/nonexistent/org.key.json".into();
+        app.key_pw = Zeroizing::new("pw".into());
+        app.unlock_key();
+        app.signer = Some((Arc::new(test_signer()), Instant::now()));
+        app.plan(None);
+        app.start();
+        frame(&mut app);
+        assert_eq!(app.ra.connections(), before, "no connection before the fingerprint is confirmed");
+        assert_eq!(app.phase, Phase::ConfirmPin);
+        assert!(app.planned.is_none());
+        // jelölés nélkül a megerősítés sem megy
+        app.confirm_pin();
+        assert!(!app.pin_confirmed);
+        assert_eq!(app.ra.connections(), before);
+        // megerősítés után kapcsolódik (itt elérhetetlen szerverhez)
+        app.pin_ack = true;
+        app.confirm_pin();
+        assert!(app.pin_confirmed && app.ra.connections() > before);
         frame(&mut app);
     }
 
