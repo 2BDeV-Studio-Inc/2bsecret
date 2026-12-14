@@ -1,0 +1,509 @@
+# 3e: csoportok és a v8 fájlformátum, bájtszintű terv (jóváhagyásra)
+
+Állapot: **terv, kód nélkül, 2026-12-14.** Kódolni csak a tulajdonos jóváhagyása után lehet. Alap: `docs/PHASE3-PLAN.md`
+3e és 3f része, valamint a mostani kód: `src/sharing.rs` (v6/v7), `src/prekey.rs` (v7 előkulcsok), `src/lib.rs` (v5),
+`src/mailbox.rs` (küldés), `src/org_policy.rs` (aláírt dokumentum mintája), `src/server_staff.rs` és `src/server_admin.rs`
+(korlátok, kvóta). A v5/v6/v7 kódját ehhez a tervhez csak olvastam, nem módosítottam.
+
+A 4. szakasz a **nyitott döntéseket** sorolja fel. Ezekben javaslatot teszek, de a döntés a tulajdonosé. A terv
+többi része a javasolt változatot írja le, és jelzi, hol függ egy döntéstől.
+
+---
+
+## 1. Kiinduló helyzet (a kódból)
+
+| Tény | Hol | Következmény a v8-ra |
+|---|---|---|
+| A v6/v7 fejléce JSON, base64 mezőkkel, legfeljebb 1 MiB (`V6_MAX_HEADER_BYTES`) | `sharing.rs` 45, `read_v6_header` | egy JSON-slot kb. 1640 bájt. A v8 bináris lesz (2. szakasz). |
+| `MAX_RECIPIENTS = 64`, az olvasó is ellenőrzi | `sharing.rs` 42, 2331 | változatlan marad, a v8-nak saját korlátja lesz |
+| A v6 címzett **próbadekódolással** keresi a saját slotját (minden slotra X25519 + ML-KEM dekapszuláció + AEAD) | `decrypt_v6_with` | a v8-nál ennek a költségét kell megmérni (3.3) |
+| A v7 slot hordozza a `prekey_id`-t, és a címzett csak a nála meglévő azonosítójú slotokat próbálja | `open_prekey_slots` | a v8 előkulcs-bejegyzése ugyanígy működik |
+| Az aláírt üzenet: verziónkénti tartomány ‖ fejléc-SHA-256 ‖ a chunk-rekordok láncolt hash-e. A záradék `2BSIGv6\0` ‖ Ed25519(64) ‖ ML-DSA-65(3309). | `v6_signed_message` | a v8 ugyanezt a sémát használja, új tartománnyal |
+| A régi (0.8.x) kliens a 6-os és 7-es verzión kívül mindent a v3–v5 olvasónak ad, és az ismeretlen verziót elutasítja („Unsupported file version 8; only v3, v4 and v5 are supported”) | `lib.rs` 2307, 2353 | a v8 fájl a régi kliensnél hibát ad, nem fejtődik vissza félig. Ez fail-closed, de a szöveg nem mondja, hogy frissíteni kell. |
+| A küldés a **teljes titkosított fájlt minden címzett postaládájába külön feltölti**, és minden előkulcs-lekérés új TLS-kapcsolat | `send_via_server_opts_with`, `fetch_prekey_as` | 256 címzettnél ez a valódi költség, nem a kriptográfia (4e döntés) |
+| A letiltott dolgozó postaládája úgy viselkedik, mintha nem létezne (a feltöltés elbukik) | `server.rs` `load_mailbox` | a küldés közben letiltott tagnak a kézbesítés elbukik (6. szakasz) |
+| `MAX_STAFF = 500`, `MAX_DEVICES = 5`, legfeljebb 256 nyitott dolgozói kód, admin kvóta 120 művelet / 10 perc | `server_staff.rs`, `server_admin.rs` | ezek a 3f korlátai (8. szakasz) |
+| A repóban **nincsenek rögzített v5/v6/v7 tesztvektor-fájlok**: minden teszt friss, véletlen kulcsokkal titkosít és fejt vissza | `src/`, `tests/` | az érintetlenség bizonyításához előbb rögzíteni kell őket, a v8 kód előtt (7.1) |
+
+A `docs/PHASE3-PLAN.md` 3e része „1 MiB metaadat-korlátot” írt, mert a slotok kb. 1,2 KiB-osak. Ez pontatlan: a slotok
+nem a lezárt metaadatban vannak, hanem mellette. A v8-ban a metaadat-korlát marad 64 KiB, a fejléc korlátja külön
+szám (3.1).
+
+---
+
+## 2. A v8 fájl bájtszintű felépítése
+
+Minden egész szám **előjel nélküli, big-endian**. Minden mező kötött hosszú, kivéve a lezárt metaadatot (`M`), amelynek
+hosszát a fejléc megadja. A fejléc bináris: nincs JSON, nincs base64, nincs opcionális mező.
+
+### 2.1 A fájl
+
+| Eltolás | Hossz | Mező | Szabály |
+|---|---|---|---|
+| 0 | 8 | `MAGIC` = `2BRECIP\0` | ugyanaz, mint v3–v7 |
+| 8 | 1 | verzió = `0x08` | |
+| 9 | 4 | `H` = a fejléc hossza (u32) | `H` = 64 + `M` + 1197 · `n` **pontosan**, és `H` ≤ `V8_MAX_HEADER_BYTES` |
+| 13 | `H` | fejléc (2.2) | a SHA-256-ja a `header_digest` |
+| 13 + `H` | … | chunk-rekordok | **bájtra ugyanaz, mint a v6-ban**: `plain_len` u32 ‖ `cipher_len` u32 ‖ nonce(12) = `nonce_from_index(i)` ‖ rejtjelszöveg. AAD = `header_digest` ‖ i (u64) ‖ utolsó-e (1). |
+| vége | 8 + 64 + 3309 | záradék | `2BSIGv8\0` ‖ Ed25519 ‖ ML-DSA-65. Utána nem lehet több bájt. |
+
+A tartalom titkosítása (AES-256-GCM-SIV, 1 MiB-os darabok, Padmé-párnázás, legalább 4096 bájt) változatlan, a
+`process_v6_body` logikájával azonos. A v8 saját példányt kap belőle, nem a v6-ét hívja (7.1).
+
+### 2.2 A fejléc
+
+| Eltolás | Hossz | Mező | Szabály |
+|---|---|---|---|
+| 0 | 8 | `2BHDRv8\0` | a fejléc saját bűvös szava, a `header_digest` része |
+| 8 | 1 | `suite` = `0x01` | 0x01 = AES-256-GCM-SIV, X25519 + ML-KEM-768, HKDF-SHA256, Ed25519 + ML-DSA-65. Más érték: elutasítás. |
+| 9 | 1 | `flags` = `0x00` | minden más érték: elutasítás (tartalék a jövőnek, új verzió nélkül nem használható) |
+| 10 | 4 | `chunk_size` = `0x00100000` | csak 1 MiB |
+| 14 | 2 | `n` = bejegyzések száma (u16) | 1 ≤ `n` ≤ 256 (a küldő szabálya a 4c döntéstől függ) |
+| 16 | 32 | `key_commit` | HKDF(fájlkulcs, `2BSecret v8 key commitment`) |
+| 48 | 12 | `meta_nonce` | |
+| 60 | 4 | `M` = a lezárt metaadat hossza (u32) | 528 ≤ `M` ≤ 65 040 és (`M` − 16) mod 512 = 0 |
+| 64 | `M` | `meta_sealed` | AES-256-GCM-SIV(metakulcs, AAD = `2BSecret v8 meta\0` ‖ `key_commit`) |
+| 64 + `M` | 1197 · `n` | címzett-bejegyzések (2.3) | |
+
+### 2.3 A címzett-bejegyzés (pontosan 1197 bájt, mindkét típusnál)
+
+| Eltolás | Hossz | Mező | Szabály |
+|---|---|---|---|
+| 0 | 1 | `kind` | `0x01` = tartós hibrid kulcs (mint a v6), `0x02` = egyszer használatos előkulcs (mint a v7). Más érték: elutasítás. |
+| 1 | 16 | `prekey_id` | `0x01`-nél csupa nulla. `0x02`-nél a v7-es 32 jegyű hex azonosító nyers 16 bájtja, nem lehet csupa nulla. |
+| 17 | 32 | `eph` | X25519 efemer publikus kulcs |
+| 49 | 1088 | `kem_ct` | ML-KEM-768 rejtjelszöveg |
+| 1137 | 12 | `nonce` | |
+| 1149 | 48 | `wrapped` | AES-256-GCM-SIV(slotkulcs, fájlkulcs 32 bájt) + 16 bájtos címke |
+
+A két típus azonos hosszú, ezért a fejléc hossza csak `n`-től és `M`-től függ, és a parser egyetlen képlettel ellenőrzi.
+Egy fájlban mindkét típus szerepelhet (4a döntés). További kanonikussági szabályok, amelyek megsértése elutasítást
+jelent: két bejegyzésben nem lehet azonos `eph`, és két `0x02` bejegyzésben nem lehet azonos `prekey_id`. A
+bejegyzések sorrendje véletlen, ahogy a v6-ban (`shuffle`).
+
+### 2.4 Kulcslevezetés (új tartományok, a v6/v7 állandói érintetlenek)
+
+* Slotkulcs: ugyanaz a szerkezet, mint a `seal_slot_generic`: `salt = eph ‖ kem_ct ‖ címzett_x ‖ SHA-256(címzett_ek) ‖
+  extra`, `HKDF(salt, x_shared ‖ kem_shared)`. A v8 tartományai:
+  * `0x01`: info `2BSecret v8 static slot key`, AAD-előtag `2BSecret v8 static slot\0`, extra = üres;
+  * `0x02`: info `2BSecret v8 prekey slot key`, AAD-előtag `2BSecret v8 prekey slot\0`, extra = `lp(címzett_fp) ‖
+    lp(prekey_id hex)` (mint a v7 `slot_extra`).
+  * Az AAD a v8-ban kiegészül a bejegyzés `kind` bájtjával: `előtag ‖ kind ‖ eph ‖ kem_ct`. Így egy bejegyzés típusa
+    nem cserélhető át észrevétlenül, még az aláírás ellenőrzése előtt sem.
+* Fájlkulcsból: `2BSecret v8 content key`, `2BSecret v8 metadata key`, `2BSecret v8 key commitment`.
+* Aláírt üzenet: `2BSecret v8 file signature\0` ‖ `header_digest` ‖ `chain_hash`.
+
+A tartományok miatt egy v6 vagy v7 slot, metaadat vagy aláírás bájtra átmásolva sem érvényes a v8-ban, és fordítva sem.
+
+### 2.5 A lezárt metaadat (`MetaV8`, JSON, `deny_unknown_fields`)
+
+A `MetaV6` mezői változatlanul (`original_name`, `file_len`, `padded_len`, `chunk_count`, `created_unix`,
+`sender_name`, `sender`, `pad`), és három új mező:
+
+* `group`: `null`, vagy `{ "id": 32 hex, "name": ≤ 64 karakter, "groups_version": u64 }`. Csak tájékoztatás a
+  címzett felületén („Csoport: Pénzügy, csoportlista v12”), jogosultságot nem ad.
+* `directory_version`: u64. A küldő ezt a cégkönyvtár-változatot használta.
+* `recipients`: u16, egyenlő `n`-nel. A visszafejtő ellenőrzi, és eltérésnél elutasít.
+
+A párnázás szabálya is a v6-é: a nyílt szöveg hossza 512 többszöröse.
+
+---
+
+## 3. Hosszkorlátok, méret és költség
+
+### 3.1 Korlátok számokkal
+
+| Állandó | Érték | Indoklás |
+|---|---|---|
+| `MAX_RECIPIENTS_V8` | **256** | 51 dolgozó × 5 eszköz, vagy 250 dolgozó × 1 eszköz + a küldő 4 másik eszköze |
+| bejegyzés mérete | **1197 bájt** | 1 + 16 + 32 + 1088 + 12 + 48 |
+| `V8_MAX_META_BYTES` (`M`) | **65 040 bájt** | 127 × 512 nyílt + 16 címke. Ennyi, mint a v6 64 KiB-os korlátja. |
+| fejléc felső korlátja | **371 536 bájt** (≈ 363 KiB) = 64 + 65 040 + 256 · 1197 | `V8_MAX_HEADER_BYTES` = 384 KiB-ra kerekítve. A `H`-nak a képlettel bájtra egyeznie kell, ezért a valós felső határ a képlet. |
+| fájlméret | `1 << 62` | mint a v6 |
+
+### 3.2 Méret 256 címzettnél
+
+* Bejegyzések: 256 · 1197 = **306 432 bájt** (299,3 KiB).
+* Lezárt metaadat: a feladó publikus csomagja (ML-KEM- és ML-DSA-kulcs base64-ben) miatt kb. 4,6–5,1 KB.
+* **Fejléc összesen: kb. 311 600 bájt ≈ 304 KiB.** Ez egyezik a tulajdonos becslésével (~1,1–1,2 KB/címzett,
+  ~300 KB).
+* Összevetés: ugyanez v6-os JSON-ban kb. 256 · 1640 ≈ 420 KB lenne. A bináris forma kb. 27%-kal kisebb.
+* 65 címzettnél: 64 + ~5 136 + 65 · 1197 ≈ **83 000 bájt**.
+* A záradék változatlanul 3381 bájt. A fejléc egy 4 KiB-os fájlnál is ~300 KB-tal növeli a méretet.
+
+### 3.3 Feldolgozási költség
+
+Az alábbi számok **becslések**. Az első kódolási lépésben mérjük őket release buildben, egy erre szolgáló teszttel
+(7.3), és a mért értékek kerülnek a dokumentációba.
+
+| Lépés | Egy címzettre | 256 címzettre |
+|---|---|---|
+| Küldő: X25519 kulcspár + DH, ML-KEM-768 enkapszuláció, AES-GCM-SIV | ~0,1–0,2 ms | ~25–50 ms |
+| Küldő: előkulcs hibrid aláírásának ellenőrzése (`verify_prekey`, Ed25519 + ML-DSA-65) | ~0,2–0,3 ms | ~50–80 ms |
+| Címzett: próbadekódolás bejegyzésenként (X25519 DH + ML-KEM dekapszuláció + AEAD), legrosszabb esetben mind a 256-ot | ~0,1–0,2 ms | **~25–50 ms** |
+| Címzett: `0x02` bejegyzésnél csak a nála meglévő `prekey_id`-jűt próbálja | 1 fájlrendszer-ellenőrzés | elhanyagolható |
+| **Hálózat (ma):** előkulcs-lekérés címzettenként új TLS-kapcsolattal | ~50–200 ms | **~13–50 s** |
+| **Hálózat (ma):** a teljes fájl feltöltése minden postaládába | fájlméret | **256 × fájlméret** (100 MB → 25,6 GB) |
+
+A kriptográfia tehát 256 címzettnél is legfeljebb egy-két tized másodperc. A szűk keresztmetszet a hálózat, erről szól
+a 4e döntés.
+
+### 3.4 Memória feldolgozáskor
+
+* A parser előbb csak a fejléc első 64 bájtját olvassa be. Ebből kiszámítja a várt `H`-t (`n`, `M`), összeveti a
+  külső hosszmezővel, és **csak ezután foglal le pontosan `H` bájtot** (legfeljebb 371 536-ot). Hamis hosszmezővel
+  tehát nem lehet nagy foglalást kikényszeríteni.
+* A bejegyzéseket a puffer szeleteiként olvassa, másolás nélkül. Próbánként a megosztott titkok `Zeroizing`-ben
+  vannak, és rögtön törlődnek.
+* A törzs feldolgozása a v6-tal azonos: egy 1 MiB-os nyílt és egy 1 MiB + 16 bájtos rejtjeles puffer.
+* **Csúcs a címzettnél: kb. 0,37 MiB fejléc + kb. 2,1 MiB pufferek ≈ 2,5 MiB.** A v6 1 MiB-os JSON-fejléce és a
+  base64 szövegek több memóriát igényelnek ennél.
+* A küldőnél a bejegyzések (306 KB) és az előkulcsok (~6 KB/db, 256-nál ~1,5 MB) vannak a memóriában.
+
+---
+
+## 4. Nyitott döntések (a tulajdonos dönt)
+
+### (a) Támogassa-e a v8 az előre-titkosságot (v7 előkulcsokat)?
+
+**Javaslat: igen.** A `0x02` bejegyzés pontosan a v7 előkulcs-slotja, v8-as tartománnyal.
+
+Indoklás:
+* Ha a cég házirendje `fs_policy = Required`, előkulcs nélkül egy 64 főnél nagyobb csoportnak **egyáltalán nem
+  lehetne küldeni**. Ez ütközne a házirenddel, vagy csendben gyengítené.
+* `fs_policy = Preferred` mellett egy fájlban vegyesen lehet `0x01` és `0x02` bejegyzés: akinek van előkulcsa, az
+  előkulcsost kap, akinek nincs, az tartós kulcsosat.
+
+Amit ki kell mondani (a felületen és a SECURITY.md-ben is):
+* **Egy fájl csak akkor előre-titkos, ha MINDEN bejegyzése `0x02`.** Egy fájlkulcs van. Ha egyetlen tartós kulcsos
+  címzett kulcsa később kiszivárog, a fájl visszafejthető. Vegyes fájlnál a felület ezt írja: „Előre-titkos: nem
+  (N címzettnek nem volt egyszer használatos kulcsa)”.
+* Ez nem gyengébb a mostaninál: ma `Preferred` mellett a küldés két fájlt készít, és a tartós kulcsos példány
+  ugyanazt a tartalmat hordozza.
+* `Required` mellett a v8 csak `0x02` bejegyzést ír. Akinek nincs előkulcsa, kimarad, és a felület megnevezi (mint ma).
+* A küldő saját eszköze csak tartós bejegyzést kaphat, és csak akkor, ha az előre-titkosság ki van kapcsolva. Ez
+  ugyanaz a szabály, mint ma (`include_self && fs == Off`).
+
+**Ha a döntés „nem”:** a v8 csak `0x01` bejegyzést ismer. A dokumentációnak ki kell mondania, hogy a 64 főnél nagyobb
+címzettkör soha nem előre-titkos, és `Required` mellett nem küldhető. A `kind` bájt ekkor is megmarad (csak `0x01`
+érvényes), így a támogatás később új formátum nélkül bekapcsolható.
+
+### (b) Kulcsazonosító-jelzés vagy próbadekódolás? Mit árul el a fejléc?
+
+**Javaslat: a tartós bejegyzéseknél nincs jelzés, a címzett próbadekódolással keres** (mint a v6-ban). Az
+előkulcs-bejegyzéseknél marad a `prekey_id` (mint a v7-ben).
+
+Indoklás:
+* A próbadekódolás költsége 256 bejegyzésnél is ~25–50 ms (3.3). A jelzés tehát nem szükséges a sebességhez.
+* **Nyílt jelzés** (például az ujjlenyomat első 8 bájtja): bárki, akinél ott van a fájl és a cégkönyvtár (azaz
+  minden kolléga), kiolvashatná belőle az összes címzettet. A fájl könnyen továbbkerül (e-mail, megosztott mappa).
+  **Nem javaslom.**
+* **Vakított jelzés** (4 bájt, az X25519 közös titokból levezetve): kívülállónak nem árul el semmit, és a nem
+  egyező bejegyzéseknél megspórolja az ML-KEM dekapszulációt, ami kb. a fele a költségnek. Csakhogy egy jövőbeli
+  kvantumtámadó az X25519-et megtörve utólag megállapíthatná, ki volt a címzett. Ez a címzettek kilétéről leveszi a
+  posztkvantum védelmet (a tartalomét nem). A nyereség néhány tíz ms. **Nem javaslom.**
+
+Mit árul el a fejléc annak, akinél a fájl van, de nem címzett:
+* **a bejegyzések pontos számát.** Ez az eszközök száma, nem a dolgozóké.
+* **a bejegyzések típusát**, vagyis hogy hány címzettnek volt előkulcsa;
+* **az előkulcs-azonosítókat.** Kívülállónak ezek véletlen számok; összekötni csak a szerver tudja (ő adta ki
+  őket) és a címzett.
+* a fejléc méretét, ami a darabszámból következik, és a fájlméret Padmé-sávját (mint a v6-ban).
+
+Mit **nem** árul el a fejléc kívülállónak: a címzettek és a feladó kilétét, a csoport azonosítóját és nevét, a
+fájlnevet, a pontos fájlméretet és a cégkönyvtár változatát. Ezek mind a lezárt metaadatban vannak.
+
+Amit a formátum **nem tud elrejteni:** a szerver látja, mely postaládákba tölt fel a küldő, mikor és mekkora
+fájlt. A címzettkört postaláda szinten tehát a szerver mindenképp ismeri, és a csoportlista is nála van. A fejléc
+elrejtése a fájl birtokosai elől véd, nem a szerver elől.
+
+**Al-kérdés: a bejegyzésszám párnázása.** Kitöltő bejegyzésekkel (véletlen bájtok, `0x01` típus) a darabszám 32-es
+sávokra kerekíthető. A szerver elől ez semmit nem rejt el, és sávonként legfeljebb 31 · 1197 bájtba, valamint 31
+fölösleges próbába kerül. **Javaslat: ne legyen az első változatban.** A `flags` bájt fenntartja a lehetőséget.
+
+### (c) A v8 csak 64 címzett fölött, vagy csoportoknak mindig?
+
+**Javaslat: csak 64 fölött**, ahogy a `PHASE3-PLAN.md` már rögzítette. 64-ig marad a v6/v7, akkor is, ha
+csoportnak küld.
+
+Indoklás:
+* A fájlok túlnyomó többségét így a 0.8.x kliensek is olvassák, a frissítésig sem marad le senki.
+* Az új kriptográfiai formátum csak ott fut, ahol muszáj, így kisebb a kockázati felület.
+* A v5/v6/v7 útja ma is jól tesztelt.
+
+Ára:
+* 64 alatt a címzett nem látja a csoport nevét. A `MetaV6` `deny_unknown_fields`, ezért a v6-ba nem tehető új mező
+  a 0.8.x olvasók eltörése nélkül.
+* A csoportos küldésnek két útja lesz (v6/v7 vagy v8), és a teszteknek mindkettőt le kell fedniük. A határon (64 és
+  65 címzett) külön teszt kell.
+
+Az olvasó a v8-at 1 és 256 bejegyzés között **mindig elfogadja**. A „csak 64 fölött” a küldő szabálya. Így a döntés
+később formátumváltás nélkül megfordítható, és biztonsági veszteség sincs, mert az aláírás a teljes fejlécet védi.
+
+**A másik út:** csoportnak mindig v8. Ennek előnye, hogy egy út van, és a csoportnév mindig látszik. Hátránya, hogy a
+0.8.x kliens egyetlen csoportos fájlt sem olvas, ezért a csoportokat a `min_client_version` emelésével együtt kellene
+bekapcsolni.
+
+### (d) A csoport maximális mérete
+
+A korlát a bejegyzések száma (256), nem a dolgozóké. Egy dolgozónak legfeljebb 5 eszköze lehet.
+
+| Változat | Tagkorlát | Előny | Hátrány |
+|---|---|---|---|
+| 1 | **51** | mindig belefér: 51 · 5 + 1 ≤ 256 | kis cégnél is szűk |
+| 2 (javaslat) | **128** | átlagosan 1–2 eszközzel bőven belefér | ha a tagoknak sok eszköze van, a küldés elutasítódhat |
+| 3 | 500 (`MAX_STAFF`) | nincs külön szabály | a legtöbb ilyen csoport nem küldhető |
+
+**Javaslat: a 2. változat.** Legfeljebb 128 tag csoportonként és 128 csoport (ahogy a `PHASE3-PLAN.md`-ben). A küldéskor
+a program megszámolja a bejegyzéseket. Ha 256-nál több lenne, nem küld, és megmondja, hány lett volna, és mely tagok
+eszközei miatt. A csoport közzétételekor a CLI és a panel kiírja a csoport mostani eszközszámát, és figyelmeztet, ha
+az 252 fölött van (256 mínusz a küldő 4 másik eszköze).
+
+### (e) Hálózati költség: kötegelt előkulcs-lekérés és szerveroldali szétosztás
+
+Ez nem szerepelt a kérdések között, de a kódból következik (3.3): ma 256 címzett 256 TLS-kapcsolatot és 256 teljes
+feltöltést jelent.
+
+**Javaslat:**
+1. **A 3e része:** `FetchPrekeys { mailbox_ids: [≤ 256] }` egy kapcsolaton, `groups-v1` képességgel. Olvasó művelet,
+   új szerveroldali állapot nélkül. A hiányzó előkulcsú postaládákat külön listában adja vissza.
+2. **Külön megállási pont (3e-3), csak jóváhagyással:** a szerveroldali szétosztás, vagyis egy feltöltés több
+   postaládába kézbesítve, egyszer tárolva, hivatkozásszámlálással. Ez új szerveroldali állapot, ezért bekerül a
+   `docs/SCALING.md` táblájába, és a megőrzés, a törlés és a kvóta logikáját is érinti.
+3. Addig a csoportos küldés előtt a felület kiírja a teljes feltöltendő mennyiséget (fájlméret × postaládák), és
+   1 GiB fölött külön megerősítést kér.
+
+---
+
+## 5. Kapcsolat a v6 aláírással és a v7 előre-titkossággal
+
+* **Aláírás:** ugyanaz a séma, mint a v6/v7-ben: a feladó hibrid aláírása (Ed25519 ÉS ML-DSA-65) a teljes fejléc
+  SHA-256-ja és a chunk-rekordok láncolt hash-e fölött, a záradékban. A feladó publikus csomagja a lezárt
+  metaadatban van, az ismeretlen feladóra vonatkozó szabály (`SenderPolicy`, cégnél a házirend `unknown_sender`)
+  változatlanul érvényes. Új csak a tartomány (`2BSecret v8 file signature\0`) és a záradék bűvös szava
+  (`2BSIGv8\0`).
+* **Kulcs-elköteleződés:** mint a v6-ban. Minden címzett ugyanazt a fájlkulcsot kapja; aki mást kap, a
+  `key_commit` eltérése miatt elutasít.
+* **Előre-titkosság:** a `0x02` bejegyzés a v7 slotja, v8-as tartománnyal. Az előkulcs ellenőrzése (`verify_prekey`),
+  az előkulcs törlése sikeres, teljesen ellenőrzött visszafejtés után (`consume_prekey`), és a hibánál meg nem
+  fogyó előkulcs szabálya **ugyanaz a kód**, nem másolat. Az előkulcsos bejegyzés a küldő saját identitására nem
+  készülhet, ahogy a v7-ben sem.
+* A v8 **nem cseréli le** a v6-ot és a v7-et. Mindkettő változatlanul íródik és olvasódik 64 címzettig (4c).
+
+---
+
+## 6. Csoportok: aláírt dokumentum, fail-closed, sorszámmal
+
+### 6.1 A dokumentum
+
+A szerveren `groups.json`, a `policy.json` mintájára: `{ "body": { … }, "sigs": [ … ] }`, ahol az aláírás a
+`domain_msg("2BSecret-OrgGroups-v1", body)` fölött van, a horgony gyökereivel ellenőrizve (≤ `MAX_ROOTS`, egy kulcs
+egyszer). A törzs mezői (`deny_unknown_fields`):
+
+| Mező | Szabály |
+|---|---|
+| `format` | `"2bsecret-org-groups"` |
+| `v` | `1`. Az aláírás után olvasódik; ismeretlen `v`: `UnsupportedGroupsVersion`, és az utolsó érvényes marad. |
+| `org_id` | egyezik a rögzített cég-ujjlenyomattal |
+| `version` | u64, **szigorúan nő** (`groups.version` felső vízjel a kliensen és a szerveren) |
+| `issued_unix` | |
+| `groups` | ≤ 128 elem: `{ id: 32 hex, name: a dolgozónév szabálya (≤ 64 karakter, kis- és nagybetűre érzéketlenül egyedi), members: [staff_id] }`. Egy csoportban legfeljebb 128 tag, ismétlődés nélkül (4d). |
+
+Méretkorlát: **1 MiB**. A legnagyobb érvényes dokumentum kb. 128 · 128 · 35 bájt (≈ 573 KB) a nevekkel együtt.
+
+### 6.2 Ellenőrzés és hibák (fail-closed)
+
+* Rossz aláírás, idegen `org_id`, nem növekvő változat, azonos változat más bájtokkal, ismeretlen mező vagy túllépett
+  korlát esetén **a teljes dokumentum elutasítva**. A kliens megtartja az utolsó érvényeset, és a hibát `groups_fault`
+  néven megmutatja.
+* Ha még soha nem volt érvényes csoportlista, **csoportnak nem lehet küldeni**. Egyéni küldés ettől függetlenül
+  működik.
+* Elavulás: a csoportlistát a szerver minden könyvtár-újraaláíráskor újra aláírja, ahogy a házirendet. Ha régebbi,
+  mint a `max_directory_age_days`, ugyanaz a figyelmeztetés és megerősítés jelenik meg, mint a könyvtárnál. Elutasítás
+  ilyenkor sincs.
+* A tagok `staff_id`-jai a cégkönyvtár alapján oldódnak fel. Azt a tagot, aki nincs a könyvtárban, le van tiltva
+  vagy nincs érvényes tanúsítványa, a küldés kihagyja, és a felület név szerint kiírja.
+* A szerver közzétételkor (helyben és `AdminPublishGroups`-szal) ellenőrzi, hogy minden tag létezik a
+  `staff.json`-ban, és a változat nagyobb a mostaninál. Az `AdminPublishGroups` **Ú szintű** (új TOTP-kód), mert azt
+  változtatja meg, ki kap adatot.
+
+### 6.3 Protokoll és állapot
+
+* Új képesség: `groups-v1`. Műveletek: `GroupsGet { since }`, `AdminPublishGroups`, és `FetchPrekeys` (4e/1).
+* Szerver: `groups.json`, `groups.version`. Ugyanabban a commitban bekerülnek a `docs/SCALING.md` „Megosztott
+  állapot” táblájába.
+* Kliens: az `org.json` 3-as változatra lép (`groups_version`, `groups`, `groups_fault`), egyirányú migrációval a
+  2-esről. A pecsét (`ORG_SEAL_DOMAIN`) marad.
+
+### 6.4 Ha a tagság küldés közben változik
+
+A szabály: **a küldés pillanatában rögzített állapot számít**, és a felhasználó mindig látja, melyik változat volt
+ez.
+
+1. **Frissítés:** a küldés előtt a kliens szinkronizálja a könyvtárat, a házirendet és a csoportlistát. Ha ez nem
+   sikerül, a mostani elavulási szabályok érvényesek (figyelmeztetés és megerősítés, csendes továbblépés soha).
+2. **Rögzítés:** a kliens egyszer feloldja a címzettkört: csoport (`g` változat) → aktív tagok → érvényes
+   tanúsítványú eszközök (`d` könyvtár-változat), + a küldő többi eszköze, ujjlenyomat szerint ismétlődés nélkül,
+   a helyben visszavont identitások nélkül. Ha 256-nál több, nem küld (4d).
+3. **Megerősítés:** a felület kiírja a darabszámot, a kihagyott tagokat és a `g`/`d` változatot.
+4. **Titkosítás egyszer**, utána feltöltés postaládánként. A `g` és a `d` a lezárt metaadatba kerül.
+5. **Ha közben új csoportlista vagy könyvtár érkezik** (a 15 perces háttérszinkron), az **nem változtat** a
+   folyamatban lévő küldésen. A fájl már a 2. lépés címzettjeire készült.
+   * Akit közben **letiltottak**, annak a feltöltése elbukik, mert a szerver a letiltott postaládát nem létezőnek
+     tekinti. A jelentésben hibaként látszik.
+   * Akit közben **kivettek a csoportból**, de aktív, az megkapja a fájlt. A küldés pillanatában jogosult volt, és
+     a fájl már rá is titkosítva van.
+   * Akit közben **felvettek**, nem kapja meg. A jelentés a rögzített címzettkört mutatja, és felajánlja az újraküldést
+     az új tagoknak.
+
+---
+
+## 7. Bizonyíték a v5/v6/v7 érintetlenségére és a visszalépés elleni védelemre
+
+### 7.1 Érintetlenség
+
+1. **Rögzített tesztvektorok, ELŐBB, külön commitban, v8 kód nélkül.** A mostani kóddal egyszer előállított fájlok
+   kerülnek a `tests/vectors/` alá: v5 (1 címzett), v6 (1 és 64 címzett, `include_self`-fel), v7 (1 és 64 előkulcsos
+   címzett). Mellettük: a tesztidentitás nyers titka és publikus csomagja (csak teszthez, sehol máshol nem
+   használt), a v7 előkulcsok titkai, és a várt nyílt szöveg SHA-256-ja. A teszt a fájlok SHA-256-ját is rögzíti,
+   így nem lehet őket csendben újragenerálni. A visszafejtés `#[cfg(test)]` belépési ponton át a **meglévő** belső
+   függvényeket hívja (`read_v6_header`, `v6_open_slot`, `open_slot_generic`, `process_v6_body`, illetve a v5
+   olvasó belseje), a nem teszt kód megváltoztatása nélkül. Ezeknek a teszteknek a v8 előtt és után is zöldnek
+   kell lenniük.
+2. **Kódszerkezet:** a v8 új fájlba kerül (`src/sharing_v8.rs`, a `sharing` gyereke). A meglévő fájlokban csak a
+   **verzió szerinti elágazás** változik: `lib.rs` (`6 | 7` mellé `8`), `cli.rs`, `sharing_ui.rs`, a küldés
+   címzettszám szerinti választása a `mailbox.rs`-ben, és a ≥ 9-es verziók érthető hibaszövege („újabb fájlformátum,
+   frissíts”). A `VERSION_V6`, `VERSION_V7`, `MAX_RECIPIENTS`, `read_v6_header`, `encrypt_core`, `process_v6_body`
+   és a v6/v7 tartományok nem változnak. A felülvizsgálatnál a `git diff <alap> -- src/sharing.rs src/prekey.rs
+   src/lib.rs` csak az elágazás sorait mutathatja.
+3. A meglévő tesztek **változtatás nélkül** futnak (v6/v7 módosítás-tesztek, előkulcs-tesztek, a 36
+   `cross_platform` teszt, a `tests_windows_gui.rs` API-ja). A tesztfájlokban csak hozzáadás lehet.
+4. A `v6_header` fuzz-cél változatlan.
+
+### 7.2 Visszalépéses támadás elleni védelem
+
+| Támadás | Miért bukik el |
+|---|---|
+| A verzióbájt átírása 8-ról 6-ra vagy 7-re | A v6 olvasó JSON fejlécet vár, a bináris fejléc nem JSON. Ha valaki át is kódolná, a `header_digest` megváltozik, ezért minden chunk AAD-ja és a feladó aláírása elbukik. Az aláírási tartomány is más (`v8` ≠ `v6`/`v7`). |
+| Bejegyzések törlése vagy a darabszám csökkentése, hogy a fájl „kis” fájlnak tűnjön | A `header_digest` a chunkok AAD-jában van, és a `n`-t a lezárt metaadat `recipients` mezője is rögzíti. |
+| Előkulcsos bejegyzés átírása tartósra (`0x02` → `0x01`) | A `kind` az AAD-ban (2.4) és a fejlécben van. A slot nem nyílik ki, és az aláírás is elbukik. |
+| Egy v6/v7 slot vagy aláírás átültetése v8-ba, vagy fordítva | Külön tartományok (2.4). |
+| Régebbi csoportlista visszajátszása (például egy volt tag visszacsempészése) | Szigorúan növekvő `version`, felső vízjel a kliensen és a szerveren (6.1). |
+| A szerver visszatartja az új csoportlistát | Újra aláírás minden könyvtár-kiadáskor, elavulási figyelmeztetés (6.2). |
+| Egy címzett (bennfentes) újracsomagolja a fájlt v6-ba | A fájlkulcs nála van, de a feladó nevében nem tud aláírni. Az új fájl az ő aláírásával jelenik meg, nem a feladóéval. |
+| Régi kliens és v8 fájl | A régi kliens elutasítja (fail-closed), részleges kimenet nem keletkezik. A 0.9-től kezdve a hibaszöveg a frissítést kéri. |
+
+### 7.3 Tesztterv
+
+**Új v8 vektorok** (`tests/vectors/v8/`, a v8 kóddal együtt): 65, 128 és 256 bejegyzés, vegyesen `0x01`/`0x02`,
+valamint egy 1 bejegyzéses fájl (az olvasó elfogadja, 4c). Mindegyiknél egy **elrendezésteszt** is fut, amely bájtra
+ellenőrzi az eltolásokat és a hosszakat (`H` = 64 + `M` + 1197 · `n`).
+
+**Kör és határok:** 64 címzett → v6/v7 készül, 65 → v8, 256 → v8, 257 → a küldő elutasítja, a darabszámmal.
+`Required` + előkulcs nélküli tag → kimarad. `Preferred` → vegyes fájl, és „nem előre-titkos” jelzés.
+
+**Parser-elutasítások:** `n` = 0 és 257; `H` ≠ képlet, egy bájttal kevesebb vagy több; `H` a korlát fölött (nincs
+lefoglalás); `M` < 528, `M` > 65 040, (`M` − 16) mod 512 ≠ 0; ismeretlen `kind`; `flags` ≠ 0; rossz `suite`; rossz
+`chunk_size`; `0x01` nem nulla `prekey_id`-val; `0x02` csupa nulla azonosítóval; ismétlődő `eph` és `prekey_id`;
+`recipients` ≠ `n`.
+
+**Módosítás-tesztek:** a v6 teljes sorozata átvéve v8-ra. Bájtcsere a fejléc minden mezőjében, chunk, aláírás,
+csonkolás, toldás, átrendezés, slotcsere két v8 fájl között, a verzióbájt 8 → 6/7, a záradék átültetése v6 ↔ v8.
+
+**Proptest** (a `proptest` már fejlesztési függőség): tetszőleges bájtsor a v8 fejléc-parsernek, soha nem pánikol,
+és nem foglal a képletnél többet. Egy érvényes fájl fejlécének bármely egybájtos módosítását a parser vagy legkésőbb a
+visszafejtés (AEAD, aláírás) elutasítja, és kimenet nem keletkezik.
+
+**Csoportok:** aláírás, idegen gyökér, idegen `org_id`, régebbi és azonos változat, ismeretlen mező és `v`, 129
+csoport, 129 tag, ismétlődő tag és név, 1 MiB fölött. Tagság-változás küldés közben (a 6.4 négy esete), letiltott
+tag kimarad, és a küldés nem indul, ha soha nem volt érvényes lista.
+
+**Teljesítmény** (`#[ignore]`, release buildben futtatva): 256 bejegyzés előállítása és visszafejtése, a legrosszabb
+eset (saját bejegyzés az utolsó), időméréssel. A 3.3 becslései ezzel cserélődnek mért értékekre.
+
+**Fuzz-célok (új):** `v8_header` (a fejléc-parser), `groups_doc` (a csoportlista-ellenőrző), és a 3f-hez `csv_import`.
+A `v6_header` és a többi meglévő cél változatlan.
+
+**Felület:** „minden állapotban kirajzolható” teszt a csoportválasztóra, a küldés-megerősítésre (darabszám,
+kihagyottak, változatok, feltöltési mennyiség) és a címzett oldali „Csoport: …” sorra.
+
+### 7.4 Javasolt megállási pontok a kódoláshoz
+
+1. **3e-0:** rögzített v5/v6/v7 vektorok (csak tesztek). Megállás, jelentés.
+2. **3e-1:** a v8 formátum (író, olvasó, vektorok, fuzz, proptest, teljesítménymérés), még csoportok nélkül.
+   Megállás, a mért számokkal.
+3. **3e-2:** a csoportlista (dokumentum, `groups-v1`, `GroupsGet`, `AdminPublishGroups`, `FetchPrekeys`), a küldés
+   és a felület. Megállás.
+4. **3e-3 (csak jóváhagyással):** szerveroldali szétosztás (4e/2).
+
+---
+
+## 8. A 3f előzetes terve: CSV-import kötegelt műveletként, a kvóta figyelembevételével
+
+A `PHASE3-PLAN.md` 3f része (parser, előnézet, 0600-s kimenet, képletbefecskendezés elleni `'`, `.gitignore`) érvényes.
+Ez a szakasz a mostani kódból adódó korlátokat és a távoli kötegelt műveletet teszi hozzá.
+
+### 8.1 Korlátok a kódból
+
+* `MAX_STAFF = 500`. Egy import legfeljebb 500 − a meglévő dolgozók száma sort vehet fel. A fájl ennél többet
+  tartalmazhat (a 3f-tervben 1000 sor / 1 MiB a parser korlátja), de akkor **semmi nem jön létre**, és az előnézet
+  megmondja, mennyivel több.
+* **Egyszerre legfeljebb 256 fel nem használt dolgozói kód** lehet (`MAX_OPEN_STAFF_CODES`). Egy 300 soros import
+  kódokkal együtt ma nem férne bele. Ez nyitott döntés (8.4).
+* Távoli admin: a kvóta 120 művelet / 10 perc / admin. Az `AdminStaffAdd` S szintű, és soronként egy hívás lenne.
+  500 sor tehát legalább 42 percig tartana, és közben minden mást blokkolna.
+
+### 8.2 Helyben (CLI `staff import`, helyi panel)
+
+A terv szerint: egyetlen `admin.lock` alatt minden vagy semmi. Kvóta itt nincs, mert a helyi panel és a CLI nem a
+távoli kapun át dolgozik.
+
+### 8.3 Távolról (`twobsecret-admin --server`): kötegelt művelet
+
+**Új művelet:** `AdminStaffImport { request_id, rows: [{ name, role? , group? }] (≤ 50), hours, totp_code }`, a
+`admin-v1` képesség mellett egy új al-képességgel (`admin-import-v1`). Szintje **Ú** (új TOTP-kód kötegenként), mert
+sok fiókot hoz létre egyszerre.
+
+* **Előnézet** a teljes fájlra, a szerver nélkül: a kliens az `AdminStaffList` alapján ellenőriz minden sort (név,
+  ismétlődés a fájlban és a meglévőkkel, szerepkör). Ha bármi hibás, nem küld semmit.
+* **Kötegenként minden vagy semmi:** a szerver egy kötegen belül egy `admin.lock` alatt vagy mind az 50 dolgozót
+  felveszi a kódjaikkal, vagy egyiket sem. Közben újra ellenőrzi a neveket, mert az előnézet óta változhattak.
+* **Kvóta:** egy köteg 1 egység a 120/10 perces kvótában, **plusz egy külön importkorlát: 500 sor / 24 óra / szerver**.
+  Ez a sebességkorlátos törlés párja: egy ellopott admin-munkamenet se tudjon tömegesen fiókot nyitni. 500 sor így
+  10 köteg és 10 kódbevitel.
+* **Idempotencia:** kötegenként saját `request_id`. Megszakadt kapcsolatnál ugyanazzal újrapróbálható (a 3d-2
+  szabálya), és nem jön létre kétszer.
+* **A kódok nem veszhetnek el:** a kliens minden sikeres köteg után azonnal hozzáírja a kódokat a 0600-s
+  kimenetfájlhoz, és `fsync`-et hív. Ha a 7. köteg elbukik, az 1–6. köteg dolgozói és kódjai megvannak, és a
+  jelentés pontosan kiírja, honnan kell folytatni. Az újraindított import a már felvett neveket „már létezik”
+  jelöléssel kihagyja.
+* **Csoport oszlop** (csak a 3e-2 után): a felvett dolgozók csoporthoz rendelése nem a kötegben történik, hanem a
+  végén **egy** `AdminPublishGroups` hívással (Ú, egy kód). Így a csoportlista változata egyszer nő.
+* Hibaszöveg a kvótánál: hány sor ment be, mennyi maradt, mikor folytatható, és hogy helyben (`--dir`, CLI) nincs
+  korlát.
+
+### 8.4 Nyitott döntések a 3f-hez
+
+* **(f1) 256 nyitott kód:** **(i)** az import a kódokat csak 256-ig adja ki, a többi dolgozó kód nélkül jön létre,
+  és később `staff code`-dal kap kódot, vagy **(ii)** a `MAX_OPEN_STAFF_CODES` 512-re nő (ez szerveroldali változás).
+  **Javaslat: (i).** Nem lazít meglévő korlátot, és a 256 feletti import ritka.
+* **(f2) Az importkorlát 500 sor / 24 óra:** ez új, memóriában tartott szerveroldali számláló, ezért bekerül a
+  `docs/SCALING.md` táblájába. **Javaslat: igen**, a törlési korlát mintájára.
+
+**Teszttervet kiegészítő elemek:** 50 és 51 soros köteg, kvóta kimerülése a 3. kötegnél (az első kettő megvan, a kódok
+a fájlban), ismételt `request_id`, név-ütközés az előnézet és a köteg között (a köteg egésze elutasítva), 24 órás
+korlát, és a kimenetfájl jogosultsága és tartalma a megszakítás után.
+
+---
+
+## 9. Összefoglaló a döntésekhez
+
+| # | Kérdés | Javaslat |
+|---|---|---|
+| a | Előre-titkosság a v8-ban | **igen**, `0x02` bejegyzés; vegyes fájl = nem előre-titkos, ezt a felület kimondja |
+| b | Kulcsazonosító-jelzés | **nincs** (próbadekódolás, ~25–50 ms / 256); a `prekey_id` marad; darabszám-párnázás nincs |
+| c | Mikor v8 | **csak 64 fölött**; az olvasó 1–256 között elfogad |
+| d | Csoportméret | **128 tag**, 128 csoport, küldéskor ≤ 256 bejegyzés, figyelmeztetés közzétételkor |
+| e | Hálózat | `FetchPrekeys` a 3e-ben; szerveroldali szétosztás külön megállási pontként (3e-3) |
+| f1 | 256 nyitott kód | a kódkiadás 256-nál megáll, nem nő a korlát |
+| f2 | Importkorlát | 500 sor / 24 óra, SCALING-táblában |
