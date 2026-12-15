@@ -1145,3 +1145,250 @@ fn own_contact_in_list_and_delete_original() {
         assert!(e.enc(&e.input(100), &[], false, std::slice::from_ref(&t)).is_err());
     }
 }
+
+// ───────────────────────── 3e-1 kiegészítés: a lefedettségi mérés hibaútjai ─────────────────────────
+
+/// Az író közvetlen hívása az önellenőrzés nélkül (a rosszindulatú feladó fájljához).
+fn enc_unverified(e: &Env, input: &Path, contacts: &[Contact]) -> Result<PathBuf> {
+    let r = V8Recipients { contacts, include_self: false, prekeys: &[], group: None, directory_version: 0 };
+    encrypt_v8_with(input, &e.s_dev, Credential::Unlocked(&e.s), &r, "S", false, false, Some(&e.dir()))
+}
+
+type MetaEdit = fn(&mut MetaV8);
+
+/// A tesztelő horgok visszaállítása akkor is, ha a teszt elbukik.
+struct HookReset;
+impl Drop for HookReset {
+    fn drop(&mut self) {
+        TEST_META_EDIT.with(|c| c.set(None));
+        TEST_META_GARBAGE.with(|c| c.set(false));
+        TEST_PAD_BYTE.with(|c| c.set(0));
+    }
+}
+
+fn dec_err_without_output(e: &Env, bytes: &[u8], needle: &str) {
+    let f = e.isolate(bytes);
+    let err = e.dec_r(&f).unwrap_err();
+    assert!(format!("{err:#}").contains(needle), "{err:#} (expected: {needle})");
+    only_input_left(&f);
+}
+
+#[test]
+fn truncation_at_every_read_is_rejected_without_output() {
+    let e = env();
+    let good = two_entry_file(&e);
+    let h = header_len(&good);
+    // Fejléc: MAGIC, verzióbájt, hosszmező, rögzített rész, bejegyzések.
+    rejects(&good[..0], "Not a supported");
+    rejects(&good[..5], "Not a supported");
+    rejects(&good[..8], "Not a supported");
+    rejects(&good[..9], "Corrupt v8 header");
+    rejects(&good[..11], "Corrupt v8 header");
+    rejects(&good[..HB + 10], "Corrupt v8 header");
+    rejects(&good[..HB + h - 1], "truncated inside the v8 header");
+    // Törzs: hosszmezők, nonce, titkosított darab, záradék-MAGIC, Ed25519, ML-DSA.
+    let t = good.len() - (8 + 64 + 3309);
+    for (cut, needle) in [
+        (HB + h + 4, "chunk 0 is missing"),
+        (HB + h + 10, "truncated in chunk 0"),
+        (HB + h + 30, "truncated in chunk 0"),
+        (t, "signature trailer is missing"),
+        (t + 4, "signature trailer is missing"),
+        (t + 8 + 10, "truncated in the signature trailer"),
+        (t + 8 + 64 + 10, "truncated in the signature trailer"),
+    ] {
+        dec_err_without_output(&e, &good[..cut], needle);
+    }
+}
+
+#[test]
+fn low_order_ephemeral_keys_open_nothing() {
+    // Alacsony rendű X25519 pont (0 és 1) a bejegyzésben: a parser átengedi (ismétlődés nincs), de a
+    // próbadekódolás egyiket sem nyitja ki, és nem marad kimenet.
+    let e = env();
+    let mut b = two_entry_file(&e);
+    for (i, first) in [(0usize, 0u8), (1, 1u8)] {
+        let o = entry_off(&b, i) + 17;
+        b[o..o + 32].fill(0);
+        b[o] = first;
+    }
+    assert!(parse(&b).is_ok(), "the parser does not decide about key validity");
+    dec_err_without_output(&e, &b, "not addressed to this identity");
+}
+
+#[test]
+fn malicious_signed_sender_metadata_is_rejected_without_output() {
+    // Egy érvényesen aláíró, de rosszindulatú feladó: a metaadat és a kitöltés hibái is elutasítva,
+    // a félig visszafejtett ideiglenes fájl sem marad meg.
+    let e = env();
+    let _reset = HookReset;
+    let input = e.input(5000);
+    let r = [e.r_contact()];
+
+    TEST_META_GARBAGE.with(|c| c.set(true));
+    let f = enc_unverified(&e, &input, &r).unwrap();
+    TEST_META_GARBAGE.with(|c| c.set(false));
+    dec_err_without_output(&e, &fs::read(&f).unwrap(), "Corrupt metadata");
+
+    let edits: [(&str, MetaEdit); 6] = [
+        ("padded_len", |m| m.padded_len += 1),
+        ("chunk_count", |m| m.chunk_count += 1),
+        ("file_len too large", |m| m.file_len = V6_MAX_FILE_LEN + 1),
+        ("sender_name", |m| m.sender_name = " S\u{7}".into()),
+        (
+            "group id",
+            |m| m.group = Some(GroupRefV8 { id: "nem-hex".into(), name: "X".into(), groups_version: 1 }),
+        ),
+        (
+            "group name",
+            |m| m.group = Some(GroupRefV8 { id: random_hex_id(), name: String::new(), groups_version: 1 }),
+        ),
+    ];
+    for (name, edit) in edits {
+        TEST_META_EDIT.with(|c| c.set(Some(edit)));
+        let f = enc_unverified(&e, &input, &r).unwrap_or_else(|err| panic!("{name}: {err:#}"));
+        TEST_META_EDIT.with(|c| c.set(None));
+        let f = e.isolate(&fs::read(&f).unwrap());
+        let err = e.dec_r(&f).unwrap_err();
+        assert!(format!("{err:#}").contains("Inconsistent metadata"), "{name}: {err:#}");
+        only_input_left(&f);
+    }
+
+    // Nem nulla kitöltés (5000 bájt → a kitöltött hossz nagyobb): az utolsó darab után derül ki.
+    assert!(padded_length(5000) > 5000);
+    TEST_PAD_BYTE.with(|c| c.set(0x5a));
+    let f = enc_unverified(&e, &input, &r).unwrap();
+    // Az író saját ellenőrzése ugyanezt elkapja: önellenőrzéssel nem marad kimenet.
+    let out_dir = e.dir();
+    let rr = V8Recipients { contacts: &r, include_self: false, prekeys: &[], group: None, directory_version: 0 };
+    let err = encrypt_v8_with(&input, &e.s_dev, Credential::Unlocked(&e.s), &rr, "S", false, true, Some(&out_dir)).unwrap_err();
+    assert!(format!("{err:#}").contains("Corrupt padding"), "{err:#}");
+    assert_eq!(fs::read_dir(&out_dir).unwrap().count(), 0);
+    TEST_PAD_BYTE.with(|c| c.set(0));
+    dec_err_without_output(&e, &fs::read(&f).unwrap(), "Corrupt padding");
+}
+
+#[cfg(unix)]
+#[test]
+fn unwritable_output_directory_leaves_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = env();
+    let good = two_entry_file(&e);
+    let f = e.isolate(&good);
+    let dir = f.parent().unwrap().to_path_buf();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+    if fs::write(dir.join("probe"), b"x").is_ok() {
+        // root alatt a jogosultság nem véd: ilyenkor a teszt nem mond semmit.
+        let _ = fs::remove_file(dir.join("probe"));
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        eprintln!("SKIPPED unwritable_output_directory_leaves_nothing (running as root)");
+        return;
+    }
+    let res = e.dec_r(&f);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let err = res.unwrap_err();
+    assert!(format!("{err:#}").contains("Cannot create"), "{err:#}");
+    only_input_left(&f);
+}
+
+#[test]
+fn low_order_recipient_key_is_refused_by_the_writer() {
+    let e = env();
+    let (mut b, _) = fv::fake_owner();
+    b.x25519_b64 = B64.encode([0u8; 32]);
+    let out_dir = e.dir();
+    let c = [fv::contact_for("bad", b)];
+    let r = V8Recipients { contacts: &c, include_self: false, prekeys: &[], group: None, directory_version: 0 };
+    let err = encrypt_v8_with(&e.input(100), &e.s_dev, Credential::Unlocked(&e.s), &r, "S", false, true, Some(&out_dir))
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("low-order"), "{err:#}");
+    assert_eq!(fs::read_dir(&out_dir).unwrap().count(), 0);
+}
+
+#[test]
+fn needs_v8_is_false_for_a_malformed_bundle() {
+    // Hibás bundle a listában: a v6 út adja a megszokott hibát, nem a v8.
+    let e = env();
+    let f = fakes(65);
+    let mut contacts = fake_contacts(&f);
+    assert!(needs_v8(&e.s_dev, &contacts, false));
+    contacts[3].bundle.x25519_b64 = "nem base64!".into();
+    assert!(contacts[3].bundle.fingerprint().is_err());
+    assert!(!needs_v8(&e.s_dev, &contacts, false));
+}
+
+#[test]
+fn known_sender_label_is_reported() {
+    use crate::phase0_tests::{keystore_available, KEYSTORE_LOCK};
+    // A névjegyfájl pecsétje a kulcstárat használja: kulcstár nélkül kihagyva.
+    if !keystore_available() {
+        return;
+    }
+    let _g = KEYSTORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let e = env();
+    let s_bundle = own_public_bundle(&e.s_dev).unwrap();
+    super::save_contacts(&e.r_dev, &[fv::contact_for("Sanyi", s_bundle)]).unwrap();
+    let f = e.enc(&e.input(700), &[e.r_contact()], false, &[]).unwrap();
+    let o = decrypt_v6_with(&f, &e.r_dev, Credential::Unlocked(&e.r), SenderPolicy::ContactsOnly).unwrap();
+    assert_eq!(o.sender.contact_label.as_deref(), Some("Sanyi"));
+    assert_eq!(o.sender.claimed_name, "S");
+}
+
+#[test]
+fn old_reader_paths_reject_v8_cleanly() {
+    // A v6/v7 olvasó (`read_v6_header`, a 0.8.x óta változatlan) minden v8 vektorra tiszta hibát ad,
+    // pánik és foglalás nélkül; ha valaki a verzióbájtot 6-ra vagy 7-re írja át, a bináris fejléc nem
+    // JSON, és a teljes visszafejtés is kimenet nélkül áll meg.
+    let e = env();
+    let dir = v8_vectors_dir();
+    for (name, _) in V8_PINNED.iter().filter(|(f, _)| f.ends_with(".2brecip")) {
+        let bytes = fs::read(dir.join(name)).unwrap();
+        assert_eq!(bytes[8], 8);
+        let Err(err) = crate::sharing::read_v6_header(&mut &bytes[..]) else { panic!("{name} accepted as v6/v7") };
+        assert_eq!(format!("{err:#}"), "This is not a v6/v7 file", "{name}");
+        for v in [6u8, 7] {
+            let mut b = bytes.clone();
+            b[8] = v;
+            let Err(err) = crate::sharing::read_v6_header(&mut &b[..]) else { panic!("{name} as v{v} accepted") };
+            let msg = format!("{err:#}");
+            assert!(msg.contains("Corrupt v6 header") || msg.contains("Invalid header size"), "{name} as v{v}: {msg}");
+            let f = e.isolate(&b);
+            assert!(e.dec_r(&f).is_err(), "{name} as v{v}");
+            only_input_left(&f);
+        }
+    }
+}
+
+#[test]
+fn prekey_vector_opens_once_and_the_prekey_is_erased() {
+    // A rögzített v8-65 vektor (65 előkulcsos bejegyzés, előre-titkos): az első megnyitás után R
+    // előkulcsa eltűnik a tárból, és a fájl másodszor már nem nyílik, kimenet nélkül.
+    let dir = v8_vectors_dir();
+    let fdir = fv::vectors_dir();
+    let prekeys: fv::TestPrekeys =
+        serde_json::from_slice(&fs::read(fdir.join("R").join(fv::PREKEYS_FILE)).unwrap()).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let (dev, unlocked) = fv::device_from_fixture(&fdir, "R", root.path());
+    let secret = fv::read_test_secret(&fdir, "R");
+    for p in &prekeys.prekeys {
+        fv::install_test_prekey(&dev, &secret, &p.id, &hex_decode(&p.secret_hex).unwrap());
+    }
+    let store = store_key(&secret);
+    let ids_before: Vec<String> = prekeys.prekeys.iter().map(|p| p.id.clone()).filter(|id| load_prekey(&dev, &store, id).is_some()).collect();
+
+    let input = fv::copy_input(&dir, "v8-65.2brecip", root.path());
+    let h = read_v8_header(&mut File::open(&input).unwrap()).unwrap();
+    assert!(h.all_prekey());
+    let o = decrypt_v6_with(&input, &dev, Credential::Unlocked(&unlocked), SenderPolicy::AcceptUnknown).unwrap();
+    assert!(o.forward_secret && o.key_erased);
+    let used: Vec<&String> = ids_before.iter().filter(|id| load_prekey(&dev, &store, id).is_none()).collect();
+    assert_eq!(used.len(), 1, "exactly the one prekey of this file is erased");
+    let used = used[0].clone();
+    assert!(h.entries().any(|en| hex_encode(&en[1..17]) == used), "the erased prekey is the one named in the file");
+
+    let again_dir = tempfile::tempdir().unwrap();
+    let again = fv::copy_input(&dir, "v8-65.2brecip", again_dir.path());
+    let err = decrypt_v6_with(&again, &dev, Credential::Unlocked(&unlocked), SenderPolicy::AcceptUnknown).unwrap_err();
+    assert!(format!("{err:#}").contains("one-time key is gone"), "{err:#}");
+    only_input_left(&again);
+}

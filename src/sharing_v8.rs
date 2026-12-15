@@ -503,6 +503,12 @@ pub struct V8Recipients<'a> {
 #[cfg(test)]
 thread_local! {
     pub(crate) static TEST_META_RECIPIENTS_OVERRIDE: std::cell::Cell<Option<u16>> = const { std::cell::Cell::new(None) };
+    // A metaadat módosítása a kitöltés (pad) előtt: egy rosszindulatú, de érvényesen aláíró feladó fájlja.
+    static TEST_META_EDIT: std::cell::Cell<Option<fn(&mut MetaV8)>> = const { std::cell::Cell::new(None) };
+    // A lezárt metaadat helyett ugyanolyan hosszú, nem JSON bájtsor.
+    static TEST_META_GARBAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // A kitöltő bájtok értéke (0 helyett).
+    static TEST_PAD_BYTE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
 /// v8 fájl készítése a megadott címzetteknek, a címzettszámtól függetlenül (1–256). A szokásos
@@ -644,9 +650,18 @@ pub fn encrypt_v8_with(
         recipients: meta_recipients,
         pad: String::new(),
     };
+    #[cfg(test)]
+    if let Some(edit) = TEST_META_EDIT.with(|c| c.get()) {
+        edit(&mut meta);
+    }
     let base_len = serde_json::to_vec(&meta)?.len();
     meta.pad = "0".repeat((META_PAD_BLOCK - base_len % META_PAD_BLOCK) % META_PAD_BLOCK);
-    let meta_json = Zeroizing::new(serde_json::to_vec(&meta)?);
+    #[allow(unused_mut)]
+    let mut meta_json = Zeroizing::new(serde_json::to_vec(&meta)?);
+    #[cfg(test)]
+    if TEST_META_GARBAGE.with(|c| c.get()) {
+        meta_json.fill(b'x');
+    }
     let meta_cipher =
         Aes256GcmSiv::new_from_slice(keys.meta.as_ref()).map_err(|e| anyhow!("meta cipher init: {e:?}"))?;
     let mut meta_nonce = [0u8; NONCE_LEN];
@@ -713,7 +728,11 @@ pub fn encrypt_v8_with(
         let real = real_remaining.min(chunk_len as u64) as usize;
         fin.read_exact(&mut buffer[..real])
             .context("The source file changed while it was being encrypted")?;
-        buffer[real..chunk_len].fill(0);
+        #[cfg(not(test))]
+        let pad_byte = 0u8;
+        #[cfg(test)]
+        let pad_byte = TEST_PAD_BYTE.with(|c| c.get());
+        buffer[real..chunk_len].fill(pad_byte);
         plain_hasher.update(&buffer[..real]);
         real_remaining -= real as u64;
         let nonce_bytes = nonce_from_index(index);
