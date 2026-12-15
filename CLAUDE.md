@@ -132,8 +132,8 @@ Plan: `docs/PHASE3-PLAN.md`. Stop points: report after each part; permission mat
   BUSINESS-MODE.md). `code` → unchanged. Signing key must be one of the anchor roots.
   3e plan APPROVED 2026-12-14 with owner amendments: `docs/PHASE3E-V8-PLAN.md` (section 0 = decisions). Work on branch
   `phase3e`; stops 3e-0 → 3e-1 (timing first) → 3e-2 → 3e-3 (fan-out + SCALING row), report after each; f1/f2 (3f) decided 2026-12-15: both (i).
-  3e-0 DONE: frozen v5/v6/v7 vectors in `tests/fixtures/formats/` with PUBLIC TEST KEYS (`TEST-ONLY-*`, gitleaks
-  allowlist for that folder only), test `frozen_format_vectors_still_decrypt` (no keyring, pinned SHA-256 of every file).
+  3e-0 DONE: frozen v5/v6/v7 vectors in `tests/fixtures/formats/` with PUBLIC TEST KEYS (`TEST-ONLY-*`; gitleaks
+  allowlist only for `tests/fixtures/formats/[RS]/TEST-ONLY-*` files, 5a8cd58), test `frozen_format_vectors_still_decrypt` (no keyring, pinned SHA-256 of every file).
   Never regenerate or edit these files; v5/v6/v7 code stays untouched in 3e (only version dispatch lines may change).
   3e-1 DONE 2026-12-15: gitleaks in CI (`.github/workflows/gitleaks.yml`, image pinned by digest, full history;
   allowlist path is RELATIVE, run from the repo root). v8 = `src/sharing_v8.rs` (`sharing::v8`), tests
@@ -142,7 +142,6 @@ Plan: `docs/PHASE3-PLAN.md`. Stop points: report after each part; permission mat
   `encrypt_v8_with` forces v8 for any count; >256 = error with the number, no output. Reader: `decrypt_v6_with`
   dispatches version 8; header cap 371 536 exactly, alloc only after the formula matches. `forward_secret` comes
   from the header (all entries 0x02). Timing (i3-1005G1): 256 seal 34 ms, worst trial 28 ms, verify_prekey 75 ms.
-  f1 = (i), f2 = (i) decided 2026-12-15.
   3e-2 DONE 2026-12-15 (branch `phase3e`): `src/org_groups.rs` (`org::groups`), signed `groups.json` (domain
   `2BSecret-OrgGroups-v1`, strictly increasing, `groups.version` high-water), re-signed with every directory re-sign
   (removed staff pruned), members must be in `staff.json`; cap `groups-v1`, ops `GroupsGet { since }`, `FetchPrekeys`
@@ -150,7 +149,7 @@ Plan: `docs/PHASE3-PLAN.md`. Stop points: report after each part; permission mat
   `send_to_group_with` (>256 refused with real numbers, `max_file_mb` before encrypting); group name in v8 is
   sender-signed only. UI: Files tab group picker + confirmation; group editor shared by both admin panels
   (`staff_ui::groups_editor`). Fuzz `groups_doc`. Next: 3e-3 (server-side fan-out) only after owner approval.
-Planned: groups (new v8 format, v6 caps at 64 recipients), CSV import; phase 4 hash-chained
+Planned: 3e-3 server-side fan-out (plan first), 3f CSV import; phase 4 hash-chained
 metadata log, optional company recovery (Shamir), hardware keys/passkeys, root rotation tooling, packaging, threat model, SBOM.
 Recovery key for the company is OPTIONAL and must be visible in the UI when on (it breaks zero-trust).
 

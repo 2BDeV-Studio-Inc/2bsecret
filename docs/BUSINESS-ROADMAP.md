@@ -73,7 +73,8 @@ Ellenőrzés: aláírás, `org_id`, idő (a kliens órájához tűréssel), ninc
 **[KÉSZ]** `DirSnapshot{ since: u64 }` (0 = nincs még), `DirGet`, szigorúan növekvő változat. Elavulás: 7 nap után figyelmeztetés, és kollégának csak megerősítéssel küld. Elutasítás nincs. A `max_directory_age` állítása a 3. fázis házirendjével jön. A `DirGet` kliensfüggvénye (`fetch_staff_certs`) kész és tesztelt, a felület szándékosan nem használja (a teljes szinkron ugyanazt adja; lásd `docs/BUSINESS-MODE.md`).
 - Új szerverműveletek: `DirSnapshot{ since: Option<u64> }`, `DirGet{ staff_id }`.
 - A pillanatkép tartalma: `version` (szigorúan növekvő), `issued_at`, az érvényes `OrgCert`-ek, a **visszavonási lista**
-  (serial + ok + időpont), a csoportok (3. fázis), a házirend (3. fázis). A pillanatképet a gyökér hibrid aláírása hitelesíti.
+  (serial + ok + időpont). A pillanatképet a gyökér hibrid aláírása hitelesíti. A házirend (3c) és a csoportlista (3e-2) végül
+  nem a pillanatképbe került, hanem külön aláírt dokumentumba, saját változatszámmal; a könyvtárral együtt íródnak alá újra.
 - Visszaállítás-védelem: a kliens a legmagasabb látott `version`-t eltárolja; kisebbet elutasít. Elavulás: ha a legutóbbi
   érvényes pillanatkép régebbi, mint a házirend `max_directory_age` (alap 7 nap), a kliens figyelmeztet, és csak kifejezett
   jóváhagyással titkosít régi adatra. A szerver visszatarthat, de nem hamisíthat.
@@ -162,12 +163,12 @@ a szerver kényszeríti, amit tud (kvóta, megőrzés, feltöltési jog). Dokume
 ### 3.4 Csoportok
 **[KÉSZ: 3e-2 2026-12-15, `phase3e` ág]** Aláírt csoportlista (`groups.json`, szigorúan növekvő változat, fail-closed),
 tagság a cégkönyvtárral összevetve, csoportmódosítás Ú szinten (távolról új kód), v8 fájl 64 címzett fölött (legfeljebb
-256), kötegelt előkulcs-lekérés. Eltérés a lenti első ponttól: a tagság nem a pillanatképben, hanem külön aláírt
-dokumentumban van (mint a házirend). Részletek: `docs/BUSINESS-MODE.md` (3e-2), `docs/PHASE3E-V8-PLAN.md` 7.4.
-- Névvel ellátott csoport (pl. "Pénzügy"), tagjai dolgozók; a tagságot a gyökér írja alá a pillanatképben (a szerver nem módosíthatja).
-- Küldés csoportnak: a küldés pillanatában érvényes tagok minden érvényes eszközére. A v6 jelenleg legfeljebb 64 címzettet enged
-  (5 eszköz/dolgozó mellett ez kb. 12 dolgozó). Teendő: **új v8 formátum** magasabb korláttal (javasolt 256 címzett), a fejlécméret-korlát
-  és a `inspect`/hosszkorlát ellenőrzések átgondolásával, a v5/v6/v7 érintetlenül. Addig a felület világosan jelezze a korlátot.
+256), kötegelt előkulcs-lekérés. Részletek: `docs/BUSINESS-MODE.md` (3e-2), `docs/PHASE3E-V8-PLAN.md` 7.4.
+- Névvel ellátott csoport (pl. "Pénzügy"), tagjai dolgozók. A tagságot a cégkulcs írja alá, **külön dokumentumban**
+  (`groups.json`, saját, szigorúan növekvő változattal, mint a házirend), nem a könyvtár-pillanatképben. A szerver nem
+  módosíthatja, csak visszatarthatja; a könyvtár minden újraaláírásával ez is újraaláíródik (elavulás-jelzés).
+- Küldés csoportnak: a küldés előtt rögzített tagok minden érvényes tanúsítványú eszközére. 64 címzettig v6/v7, fölötte
+  v8 (legfeljebb 256 címzett); a v5/v6/v7 érintetlen. 256 fölött a program nem küld, és a valódi számokat írja ki.
 
 ### 3.5 Távoli adminisztráció (hitelesített `Admin*` műveletek)
 **[KÉSZ: 3d-1 és 3d-2 2026-12-13, 3d-3 2026-12-14]** Mátrix: `docs/PHASE3D-PERMISSIONS.md`. Kész: közös kapu (`staff.json` ÉS tanúsítvány-szerep, TOTP-munkamenet, távoli mód), olvasó műveletek, `admin remote on|off`, `org key export|remove-from-server|passwd`, `--org-key`, erős admin jelszó, `staff role`. 3d-2: módosító műveletek (S: 5 percen belüli kód, Ú: új kód kérésenként), önvédelem és utolsó admin, sebességkorlát (letiltás + törlés 5/óra/admin, 10/nap összesen), idempotencia (`request_id`, 10 perc), aláírt könyvtár és házirend fogadása az admin gépéről (változat, frissesség, a szerver állapotával egyeztetve), új olvasó művelet `AdminPublishInputs`. Eltérés: napló helyett névtelen számláló a 4. fázisig. 3d-3: távoli panel (`twobsecret-admin --server`): a rögzített szerverkulcs és a cím az eszköz profiljából, S műveleteknél az 5 perces ablak kijelezve, Ú műveleteknél külön mező az új kódnak, aláírás csak a helyben feloldott cégkulccsal (legfeljebb 5 percig a memóriában), érthető hibaszövegek (a sebességkorlátnál a tömeges kilépés útja), végponttól végpontig teszt valódi szerverrel.
