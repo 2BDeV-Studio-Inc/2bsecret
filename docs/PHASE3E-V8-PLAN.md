@@ -595,6 +595,8 @@ kihagyottak, változatok, feltöltési mennyiség) és a címzett oldali „Csop
      azokat nevezi meg, akiknek új eszköze került a körbe; gombot nem ad, a felhasználó újra küld.
    * A csoportszerkesztő aláírás előtti összefoglalója új csoportnál a tagok nevét is kiírja (nem csak a számukat).
 4. **3e-3:** szerveroldali szétosztás (4e/2), a `docs/SCALING.md` sorával. Megállás.
+   **ELHALASZTVA 2026-12-15** (D1): nem kerül a 0.9.0-ba. A terv: `docs/PHASE3E3-FANOUT-PLAN.md`. A kliensoldali
+   többszöri feltöltés marad; a B változat (kemény hivatkozás) később, mérések alapján.
 
 ---
 

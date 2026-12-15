@@ -148,8 +148,11 @@ Plan: `docs/PHASE3-PLAN.md`. Stop points: report after each part; permission mat
   (≤256, batch), `AdminPublishGroups` (Ú); CLI `org groups …`; client `org.json` v3, `resolve_group` once per send,
   `send_to_group_with` (>256 refused with real numbers, `max_file_mb` before encrypting); group name in v8 is
   sender-signed only. UI: Files tab group picker + confirmation; group editor shared by both admin panels
-  (`staff_ui::groups_editor`). Fuzz `groups_doc`. Next: 3e-3 (server-side fan-out) only after owner approval.
-Planned: 3e-3 server-side fan-out (plan first), 3f CSV import; phase 4 hash-chained
+  (`staff_ui::groups_editor`). Fuzz `groups_doc`.
+  3e-3 (server-side fan-out) POSTPONED 2026-12-15 (D1), NOT in 0.9.0: client-side repeated upload is enough; plan kept in
+  `docs/PHASE3E3-FANOUT-PLAN.md` (variant B = hard links, later, based on measurements). Parallel client upload =
+  later, non-blocking. Next: 3f (CSV import) only after owner approval.
+Planned: 3f CSV import; later: parallel client upload, fan-out variant B; phase 4 hash-chained
 metadata log, optional company recovery (Shamir), hardware keys/passkeys, root rotation tooling, packaging, threat model, SBOM.
 Recovery key for the company is OPTIONAL and must be visible in the UI when on (it breaks zero-trust).
 

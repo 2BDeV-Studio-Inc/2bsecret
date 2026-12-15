@@ -1,5 +1,9 @@
 # 3e-3 terv: szerveroldali szétosztás (egy feltöltés, több postaláda)
 
+> **ELHALASZTVA 2026-12-15, nem kerül a 0.9.0-ba; a D1 döntés: kliensoldali többszöri feltöltés elég; B változat
+> később, mérések alapján.** A terv változatlanul megmarad a későbbi döntéshez. A párhuzamos kliensoldali feltöltés
+> (D változat) későbbi, nem blokkoló tétel (`docs/BUSINESS-ROADMAP.md` 3.4).
+
 Állapot: **TERV, kód nélkül** (2026-12-15). A kód csak a tulajdonos jóváhagyása után készül, a `phase3e` ágon.
 Előzmény: `docs/PHASE3E-V8-PLAN.md` 4(e), döntés 2026-12-14: a kötegelt `FetchPrekeys` a 3e-2-ben elkészült, a
 szétosztás külön megállási pont.
