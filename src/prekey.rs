@@ -59,14 +59,14 @@ fn prekey_message(owner_fp: &str, id: &str, x: &[u8], ek: &[u8], created_unix: u
 }
 
 /// A slot-levezetéshez kapcsolt extra: a címzett ujjlenyomata és a prekey azonosítója.
-fn slot_extra(recipient_fp: &str, id: &str) -> Vec<u8> {
+pub(super) fn slot_extra(recipient_fp: &str, id: &str) -> Vec<u8> {
     let mut e = Vec::new();
     push_lp(&mut e, recipient_fp.as_bytes());
     push_lp(&mut e, id.as_bytes());
     e
 }
 
-fn store_key(identity_secret: &[u8]) -> Zeroizing<[u8; 32]> {
+pub(super) fn store_key(identity_secret: &[u8]) -> Zeroizing<[u8; 32]> {
     let hk = Hkdf::<Sha256>::new(None, identity_secret);
     let mut key = Zeroizing::new([0u8; 32]);
     hk.expand(b"2BSecret prekey store key v1", key.as_mut())
@@ -261,14 +261,14 @@ pub fn discard_local_prekeys(device_dir: &Path) -> Result<usize> {
     Ok(n)
 }
 
-struct PrekeySecret {
-    x_secret: StaticSecret,
-    x_pub: [u8; 32],
-    dk: DecapsulationKey768,
-    ek_hash: [u8; 32],
+pub(super) struct PrekeySecret {
+    pub(super) x_secret: StaticSecret,
+    pub(super) x_pub: [u8; 32],
+    pub(super) dk: DecapsulationKey768,
+    pub(super) ek_hash: [u8; 32],
 }
 
-fn load_prekey(device_dir: &Path, key: &[u8; 32], id: &str) -> Option<PrekeySecret> {
+pub(super) fn load_prekey(device_dir: &Path, key: &[u8; 32], id: &str) -> Option<PrekeySecret> {
     if !is_hex_id(id) {
         return None;
     }
@@ -738,4 +738,4 @@ mod phase3_tests {
 // 3e-0: rögzített v5/v6/v7 tesztvektorok (csak teszt; a prekey-tár belső függvényeit használja).
 #[cfg(test)]
 #[path = "format_vectors_tests.rs"]
-mod format_vectors_tests;
+pub(super) mod format_vectors_tests;

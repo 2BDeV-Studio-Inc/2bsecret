@@ -2304,7 +2304,7 @@ pub fn decrypt_on_this_device_with(
     // a biztonságos alapértelmezés (csak ismert névjegytől fogad el fájlt) él;
     // az ismeretlen feladó kezelését a hívó a `decrypt_v6` közvetlen hívásával
     // tudja másképp megoldani.
-    if matches!(peek_file_version(input)?, 6 | 7) {
+    if matches!(peek_file_version(input)?, 6..=8) {
         return decrypt_v6_with(input, device_dir, cred, SenderPolicy::ContactsOnly)
             .map(|outcome| outcome.path);
     }
@@ -2350,6 +2350,11 @@ pub fn decrypt_on_this_device_with(
     let mut version_buf = [0u8; 1];
     fin.read_exact(&mut version_buf)?;
     let file_version = version_buf[0];
+    if file_version > 8 {
+        return Err(anyhow!(
+            "This file uses a newer format (v{file_version}) than this version of 2BSecret supports; update the app to open it"
+        ));
+    }
     if !(3..=5).contains(&file_version) {
         return Err(anyhow!(
             "Unsupported file version {}; only v3, v4 and v5 are supported",

@@ -78,7 +78,7 @@ impl App {
             }
         };
         let (dir, cred) = (self.device_dir.clone(), self.op_credential());
-        if version != 6 && version != 7 {
+        if !(6..=8).contains(&version) {
             self.pending_unknown = None;
             self.start_job("Decrypting…", move || {
                 JobResult::DecryptedLegacy(decrypt_on_this_device_with(&path, &dir, cred.as_cred()))

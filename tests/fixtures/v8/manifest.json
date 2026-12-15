@@ -1,0 +1,98 @@
+{
+  "warning": "PUBLIC TEST VECTORS (3e-1). Keys: tests/fixtures/formats (PUBLIC TEST KEYS). Never regenerate or edit.",
+  "vectors": [
+    {
+      "file": "v8-1.2brecip",
+      "original_name": "v8-1-plain.bin",
+      "plaintext_len": 1000,
+      "plaintext_sha256": "18f5b55614e3ba9b79995f07ce4289e7cba6a79554c1fd232f68c9fdf2a25160",
+      "sender_fp": "654ff994a7f01f7c9227c4fd860f94dc7c35f5d45e3469280ff28d837ee69d5c",
+      "entries": 1,
+      "static_entries": 1,
+      "prekey_entries": 0,
+      "openers": [
+        "R"
+      ],
+      "r_via_prekey": false,
+      "forward_secret": false
+    },
+    {
+      "file": "v8-2.2brecip",
+      "original_name": "v8-2-plain.bin",
+      "plaintext_len": 1048577,
+      "plaintext_sha256": "ad4665942b5c74820989013da5b8ed8551689abc212e25836bbca385d699ec59",
+      "sender_fp": "654ff994a7f01f7c9227c4fd860f94dc7c35f5d45e3469280ff28d837ee69d5c",
+      "entries": 2,
+      "static_entries": 1,
+      "prekey_entries": 1,
+      "openers": [
+        "R",
+        "S"
+      ],
+      "r_via_prekey": true,
+      "forward_secret": false
+    },
+    {
+      "file": "v8-64.2brecip",
+      "original_name": "v8-64-plain.bin",
+      "plaintext_len": 5000,
+      "plaintext_sha256": "f7459eae34ba35c0f8ad87e0ed605c93dee33ebfe1c9018fcf40027e0092d94e",
+      "sender_fp": "654ff994a7f01f7c9227c4fd860f94dc7c35f5d45e3469280ff28d837ee69d5c",
+      "entries": 64,
+      "static_entries": 64,
+      "prekey_entries": 0,
+      "openers": [
+        "R"
+      ],
+      "r_via_prekey": false,
+      "forward_secret": false
+    },
+    {
+      "file": "v8-65.2brecip",
+      "original_name": "v8-65-plain.bin",
+      "plaintext_len": 7000,
+      "plaintext_sha256": "27ce455e55d72303b317fda5a13e623453a56ef9d83e4ffbcc99fd7d4ccf41fc",
+      "sender_fp": "654ff994a7f01f7c9227c4fd860f94dc7c35f5d45e3469280ff28d837ee69d5c",
+      "entries": 65,
+      "static_entries": 0,
+      "prekey_entries": 65,
+      "openers": [
+        "R"
+      ],
+      "r_via_prekey": true,
+      "forward_secret": true
+    },
+    {
+      "file": "v8-128.2brecip",
+      "original_name": "v8-128-plain.bin",
+      "plaintext_len": 9000,
+      "plaintext_sha256": "12501d9b28c4a55da6077c148e2c70eccdc8d196165399c7dee1a2f7b5ec5669",
+      "sender_fp": "654ff994a7f01f7c9227c4fd860f94dc7c35f5d45e3469280ff28d837ee69d5c",
+      "entries": 128,
+      "static_entries": 65,
+      "prekey_entries": 63,
+      "openers": [
+        "R",
+        "S"
+      ],
+      "r_via_prekey": false,
+      "forward_secret": false
+    },
+    {
+      "file": "v8-256.2brecip",
+      "original_name": "v8-256-plain.bin",
+      "plaintext_len": 12000,
+      "plaintext_sha256": "62d7a8add0162b5732857ef5d9e716e3102301fb8806ec9f77a94785e97d7512",
+      "sender_fp": "654ff994a7f01f7c9227c4fd860f94dc7c35f5d45e3469280ff28d837ee69d5c",
+      "entries": 256,
+      "static_entries": 128,
+      "prekey_entries": 128,
+      "openers": [
+        "R",
+        "S"
+      ],
+      "r_via_prekey": true,
+      "forward_secret": false
+    }
+  ]
+}

@@ -13,9 +13,9 @@ use crate::phase0_tests::{keystore_available, KEYSTORE_LOCK};
 use crate::proto::{hex_decode, hex_encode};
 
 const PW: &[u8] = b"correct horse battery staple 42";
-const SENDER_NAME: &str = "TEST VECTOR SENDER S";
-const SECRET_FILE: &str = "TEST-ONLY-SECRET.hex";
-const PREKEYS_FILE: &str = "TEST-ONLY-PREKEYS.json";
+pub(crate) const SENDER_NAME: &str = "TEST VECTOR SENDER S";
+pub(crate) const SECRET_FILE: &str = "TEST-ONLY-SECRET.hex";
+pub(crate) const PREKEYS_FILE: &str = "TEST-ONLY-PREKEYS.json";
 const SECRET_BANNER: &str =
     "# 2BSecret NYILVANOS TESZTKULCS / PUBLIC TEST KEY: test vectors only (3e-0). NEVER use for real data.";
 const IDENTITY_MARKER: &str = "TEST-VECTOR-ONLY: no wrapped key here; the raw test secret is in TEST-ONLY-SECRET.hex";
@@ -40,7 +40,7 @@ const PINNED: &[(&str, &str)] = &[
     // PINNED-END
 ];
 
-fn vectors_dir() -> PathBuf {
+pub(crate) fn vectors_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join("formats")
 }
 
@@ -70,31 +70,31 @@ struct Vector {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct TestPrekey {
-    id: String,
+pub(crate) struct TestPrekey {
+    pub(crate) id: String,
     /// X25519 titok (32) ‖ ML-KEM-768 mag (64), hex. NYILVÁNOS TESZTKULCS.
-    secret_hex: String,
+    pub(crate) secret_hex: String,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct TestPrekeys {
-    warning: String,
-    prekeys: Vec<TestPrekey>,
+pub(crate) struct TestPrekeys {
+    pub(crate) warning: String,
+    pub(crate) prekeys: Vec<TestPrekey>,
 }
 
-fn vector_payload(seed: u8, len: usize) -> Vec<u8> {
+pub(crate) fn vector_payload(seed: u8, len: usize) -> Vec<u8> {
     (0..len)
         .map(|i| (i.wrapping_mul(131) ^ (i >> 5)) as u8 ^ seed)
         .collect()
 }
 
-fn sha_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha_hex(bytes: &[u8]) -> String {
     hex_encode(&Sha256::digest(bytes))
 }
 
 /// Minden fájl a vektormappában (a README kivételével), `/`-es relatív úttal.
-fn fixture_files(dir: &Path) -> Vec<String> {
+pub(crate) fn fixture_files(dir: &Path) -> Vec<String> {
     fn walk(base: &Path, d: &Path, out: &mut Vec<String>) {
         for e in fs::read_dir(d).unwrap() {
             let p = e.unwrap().path();
@@ -115,7 +115,7 @@ fn fixture_files(dir: &Path) -> Vec<String> {
     out
 }
 
-fn read_test_secret(dir: &Path, who: &str) -> Zeroizing<Vec<u8>> {
+pub(crate) fn read_test_secret(dir: &Path, who: &str) -> Zeroizing<Vec<u8>> {
     let text = fs::read_to_string(dir.join(who).join(SECRET_FILE)).unwrap();
     let mut lines = text.lines();
     assert_eq!(lines.next(), Some(SECRET_BANNER), "the test key file must carry the banner");
@@ -124,7 +124,7 @@ fn read_test_secret(dir: &Path, who: &str) -> Zeroizing<Vec<u8>> {
 }
 
 /// Egy friss eszközmappa a tesztidentitással (csak a publikus rész + a nyers titok a hívónál).
-fn device_from_fixture(dir: &Path, who: &str, root: &Path) -> (PathBuf, UnlockedIdentity) {
+pub(crate) fn device_from_fixture(dir: &Path, who: &str, root: &Path) -> (PathBuf, UnlockedIdentity) {
     let dev = root.join(format!("dev-{who}"));
     fs::create_dir_all(&dev).unwrap();
     fs::copy(dir.join(who).join("identity.json"), device_identity_path(&dev)).unwrap();
@@ -137,7 +137,7 @@ fn device_from_fixture(dir: &Path, who: &str, root: &Path) -> (PathBuf, Unlocked
 
 /// Egy rögzített előkulcs titkának elhelyezése az eszköz tárában, MOSTANI időbélyeggel (a helyi
 /// tár 45 napos élettartama a fogadó oldal szabálya, nem a fájlformátumé).
-fn install_test_prekey(dev: &Path, identity_secret: &[u8], id: &str, raw: &[u8]) {
+pub(crate) fn install_test_prekey(dev: &Path, identity_secret: &[u8], id: &str, raw: &[u8]) {
     assert_eq!(raw.len(), 96);
     let key = store_key(identity_secret);
     let now = unix_now();
@@ -156,7 +156,7 @@ fn install_test_prekey(dev: &Path, identity_secret: &[u8], id: &str, raw: &[u8])
     fs::write(prekey_path(dev, id), file).unwrap();
 }
 
-fn copy_input(dir: &Path, file: &str, root: &Path) -> PathBuf {
+pub(crate) fn copy_input(dir: &Path, file: &str, root: &Path) -> PathBuf {
     let d = root.join(format!("in-{}", random_hex_id()));
     fs::create_dir_all(&d).unwrap();
     let dst = d.join(file);
@@ -237,7 +237,7 @@ fn frozen_format_vectors_still_decrypt() {
 
 // ───────────────────────── Előállítás (egyszer, kézzel) ─────────────────────────
 
-fn make_test_prekey(signer: &HybridSigner, owner_fp: &str, now: u64) -> (PrekeyPublic, Vec<u8>) {
+pub(crate) fn make_test_prekey(signer: &HybridSigner, owner_fp: &str, now: u64) -> (PrekeyPublic, Vec<u8>) {
     let id = random_hex_id();
     let mut x_bytes = [0u8; 32];
     OsRng.fill_bytes(&mut x_bytes);
@@ -260,8 +260,26 @@ fn make_test_prekey(signer: &HybridSigner, owner_fp: &str, now: u64) -> (PrekeyP
     (p, raw)
 }
 
+/// Egy MEGLÉVŐ (rögzített) előkulcs publikus fele, most aláírva a tulajdonos aláírójával (3e-1, v8 vektorok).
+pub(crate) fn sign_existing_prekey(signer: &HybridSigner, owner_fp: &str, id: &str, raw: &[u8], now: u64) -> PrekeyPublic {
+    assert_eq!(raw.len(), 96);
+    let x_bytes: [u8; 32] = raw[..32].try_into().unwrap();
+    let x_pub = *PublicKey::from(&StaticSecret::from(x_bytes)).as_bytes();
+    let dk = DecapsulationKey768::from_seed(ml_kem::Seed::try_from(&raw[32..]).unwrap());
+    let ek = dk.encapsulation_key().to_bytes();
+    let (ed_sig, dsa_sig) = signer.sign(&prekey_message(owner_fp, id, &x_pub, ek.as_slice(), now)).unwrap();
+    PrekeyPublic {
+        id: id.to_string(),
+        x25519_b64: B64.encode(x_pub),
+        ml_kem_b64: B64.encode(ek.as_slice()),
+        created_unix: now,
+        sig_ed25519_b64: B64.encode(&ed_sig),
+        sig_ml_dsa_b64: B64.encode(&dsa_sig),
+    }
+}
+
 /// Kitalált címzett (aláíró maggal, hogy előkulcsot is aláírhasson).
-fn fake_owner() -> (PublicBundle, HybridSigner) {
+pub(crate) fn fake_owner() -> (PublicBundle, HybridSigner) {
     let x = PublicKey::from(&StaticSecret::random_from_rng(OsRng));
     let dk = DecapsulationKey768::generate();
     let seeds = generate_signing_seeds();
@@ -275,7 +293,7 @@ fn fake_owner() -> (PublicBundle, HybridSigner) {
     (bundle, HybridSigner::from_seeds(seeds.as_slice()).unwrap())
 }
 
-fn contact_for(label: &str, bundle: PublicBundle) -> Contact {
+pub(crate) fn contact_for(label: &str, bundle: PublicBundle) -> Contact {
     Contact {
         fingerprint: bundle.fingerprint().unwrap(),
         label: label.into(),

@@ -32,6 +32,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "v8_header"
+path = "fuzz_targets/v8_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "proto_json"
 path = "fuzz_targets/proto_json.rs"
 test = false

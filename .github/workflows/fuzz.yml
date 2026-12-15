@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [v6_header, proto_json, invite_file, org_formats, totp_formats, pin_formats, policy_formats, admin_formats]
+        target: [v6_header, v8_header, proto_json, invite_file, org_formats, totp_formats, pin_formats, policy_formats, admin_formats]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly

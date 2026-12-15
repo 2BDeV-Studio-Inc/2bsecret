@@ -64,6 +64,11 @@ const PROFILE_FILE: &str = "profile.json";
 mod prekey;
 pub use prekey::*;
 
+// 3e: v8 formátum (64 címzett fölött), lásd docs/PHASE3E-V8-PLAN.md.
+#[path = "sharing_v8.rs"]
+mod v8;
+pub use v8::{encrypt_v8_with, fuzz_parse_v8_header, GroupRefV8, V8Recipients, MAX_RECIPIENTS_V8};
+
 // ───────────────────────── Aláíró kulcsok ─────────────────────────
 
 /// Az aláíró kulcsok publikus fele (nyers bájtok).
@@ -1904,6 +1909,11 @@ pub fn encrypt_for_contacts_to_with(
     verify_output: bool,
     out_dir: Option<&Path>,
 ) -> Result<PathBuf> {
+    // 3e: 64 különböző címzett fölött v8 (döntés c).
+    if v8::needs_v8(device_dir, recipients, include_self) {
+        let r = V8Recipients { contacts: recipients, include_self, prekeys: &[], group: None, directory_version: 0 };
+        return encrypt_v8_with(input, device_dir, cred, &r, sender_name, delete_original, verify_output, out_dir);
+    }
     encrypt_core(
         input,
         device_dir,
@@ -1950,6 +1960,11 @@ pub fn encrypt_forward_secret_with(
     verify_output: bool,
     out_dir: Option<&Path>,
 ) -> Result<PathBuf> {
+    // 3e: 64 címzett fölött v8, csupa előkulcsos bejegyzéssel (döntés c).
+    if targets.len() > MAX_RECIPIENTS {
+        let r = V8Recipients { contacts: &[], include_self: false, prekeys: targets, group: None, directory_version: 0 };
+        return encrypt_v8_with(input, device_dir, cred, &r, sender_name, false, verify_output, out_dir);
+    }
     encrypt_core(
         input,
         device_dir,
@@ -2512,6 +2527,10 @@ pub fn decrypt_v6_with(
     cred: Credential<'_>,
     policy: SenderPolicy,
 ) -> Result<V6Outcome> {
+    // 3e: a v8 fájlt a v8 olvasó fejti vissza (ugyanazzal a kimenettel és szabályokkal).
+    if peek_file_version(input)? == v8::VERSION_V8 {
+        return v8::decrypt_v8_with(input, device_dir, cred, policy);
+    }
     let identity = load_identity(device_dir)?;
     let secret = unlock_with(&identity, cred)?;
     let own = load_own_keys(&identity, &secret)?;
@@ -3427,7 +3446,7 @@ mod phase1_tests {
         let out = decrypt_v6(&enc, &alice, PW, SenderPolicy::AcceptUnknown).unwrap();
         assert_eq!(fs::read(&out.path).unwrap(), b"to be shredded");
 
-        // 64 címzett még megy, 65 már nem.
+        // 64 címzett még v6; 65 már nem v6 (3e óta v8, lásd sharing_v8_tests).
         let many: Vec<Contact> = (0..MAX_RECIPIENTS)
             .map(|i| {
                 let b = fake_bundle();
@@ -3436,8 +3455,12 @@ mod phase1_tests {
             .collect();
         fs::write(&src, b"x").unwrap();
         let big = encrypt_for_contacts(&src, &alice, PW, &many, false, "A", false).unwrap();
+        assert_eq!(peek_file_version(&big).unwrap(), 6);
         fs::remove_file(&big).unwrap();
-        assert!(encrypt_for_contacts(&src, &alice, PW, &many, true, "A", false).is_err());
+        // 3e (döntés c): a 65. címzettnél a v6 helyett v8 készül, nem hiba.
+        let v8 = encrypt_for_contacts(&src, &alice, PW, &many, true, "A", false).unwrap();
+        assert_eq!(peek_file_version(&v8).unwrap(), 8);
+        fs::remove_file(&v8).unwrap();
         // Ismétlődő címzett egynek számít.
         let dup = vec![many[0].clone(), many[0].clone()];
         let ok = encrypt_for_contacts(&src, &alice, PW, &dup, false, "A", false).unwrap();
