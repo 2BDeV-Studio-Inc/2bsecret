@@ -524,6 +524,43 @@ kihagyottak, változatok, feltöltési mennyiség) és a címzett oldali „Csop
      (64 → v6, 65 → v8). A teszt többi része változatlan.
    * A v8 író a 257. bejegyzésnél a pontos számmal áll le („Too many recipients: 257 devices … Nothing was encrypted
      or sent.”). A csoportos szöveg (tagok, eszközök) a 3e-2 része.
+
+   **3e-1 utómunka (2026-12-15), lefedettség.** Mérés: `cargo llvm-cov --release --locked --lib -- sharing::v8
+   format_vectors` (a v8 és a rögzített vektorok tesztjei). `src/sharing_v8.rs`:
+
+   | | Sorok | Régiók | Függvények (lezárásokkal) |
+   |---|---|---|---|
+   | 3e-1 commit után | 92,75% (58 nem fedett) | 89,61% | 61,43% |
+   | az utómunka tesztjeivel | **94,81%** (42 nem fedett) | **91,66%** | **75,34%** |
+
+   A függvény-arányt a `map_err`/`ok_or_else` lezárások húzzák le: mindegyik külön függvénynek számít.
+   Új tesztek (`src/sharing_v8_tests.rs`): csonkolás a parser és a törzs minden olvasásánál; alacsony rendű
+   X25519 pont a bejegyzésben és a címzett kulcsában; rosszindulatú, de érvényesen aláíró feladó (nem JSON
+   metaadat, hat következetlen metaadat-mező, nem nulla kitöltés); írhatatlan kimeneti könyvtár; ismert feladó
+   címkéje (kulcstárral); hibás bundle a `needs_v8`-ban; a régi v6/v7 olvasó v8 fejlécre; a rögzített `v8-65`
+   vektor előkulcsa a megnyitás után törlődik, és a fájl másodszor nem nyílik. A rosszindulatú feladóhoz három
+   csak tesztben létező horog került az íróba (`TEST_META_EDIT`, `TEST_META_GARBAGE`, `TEST_PAD_BYTE`, mind
+   `#[cfg(test)]`; a kiadott kódban nincsenek benne).
+
+   **A fejléc-parser (`read_v8_header`, `check_fixed`, `check_entries`) minden elutasító ága fedett**, és az olvasó
+   minden hibája után ellenőrizve van, hogy nem maradt kimenet. Ami nem fedett, és miért:
+   * Nem érhető el, védelmi ellenőrzés: AES-GCM-SIV inicializálás 32 bájtos kulccsal és titkosítás (a hossz
+     2^36 alatt), ML-KEM kulcs- és rejtjelhossz (a `PublicBundle::decode` és a `verify_prekey` előbb ellenőriz),
+     előkulcs base64 és azonosító (`verify_prekey`, `is_hex_id` előbb), `open_entry` hosszellenőrzés (a fejléc
+     szeletei pontosan 1197 bájtosak), a lezárt fájlkulcs 32 bájtnál (csak a fájlkulcs birtokában hamisítható, és
+     akkor a kulcs-commitment bukik), darabhossz a hitelesített visszafejtés után, belső fejléchossz, túl nagy
+     metaadat, saját bundle vagy aláíró kulcs hiánya (`ensure_signing_keys` létrehozza).
+   * Elérhető, de versenyhelyzet vagy környezet kell hozzá: a forrásfájl titkosítás közben nő, az író
+     önellenőrzésénél eltérő fejléc vagy tartalom (lemezhiba), a kimeneti név közben foglalttá válik, a
+     `hard_link` nem támogatott (FAT, egyes hálózati meghajtók), ezért `rename` jön.
+   * Elérhető, nincs külön v8 tesztje: visszavont címzett (`ensure_none_revoked`, a v6 tesztjei fedik), üres
+     feladónév (a mentett megjelenítési név kerül a fájlba), a fuzz-segéd `Ok` ága. A 2^62 bájtos fájlméret-korlát
+     gyakorlatilag elérhetetlen.
+
+   Fuzz (`v8_header`, 361 s, a CI-ével azonos `-rss_limit_mb=2048`, `-timeout=5`): 28,2 millió futás, nincs összeomlás
+   és nincs időtúllépés, a leglassabb bemenet 0 s, a memóriacsúcs 500 MB (a folyamat egészére, a sanitizerrel együtt;
+   a parser bemenetenként legfeljebb 371 536 bájtot foglal). A bemenetek 4096 bájtig nőttek, ebbe egy
+   egybejegyzéses fejléc belefér; a többbejegyzéses ágakat a proptestek és a módosítás-tesztek fedik.
 3. **3e-2:** a csoportlista (dokumentum, `groups-v1`, `GroupsGet`, `AdminPublishGroups`, `FetchPrekeys`), a küldés
    (eszközszám, feltöltési mennyiség, `max_file_mb`) és a felület. Megállás.
 4. **3e-3:** szerveroldali szétosztás (4e/2), a `docs/SCALING.md` sorával. Megállás.
