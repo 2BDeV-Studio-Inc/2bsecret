@@ -157,7 +157,7 @@ metadata log, optional company recovery (Shamir), hardware keys/passkeys, root r
 Recovery key for the company is OPTIONAL and must be visible in the UI when on (it breaks zero-trust).
 
 ## Open items
-- SECURITY.md leaked-key notice: DONE (draft 2026-12-12). Affected: 0.8.2 AND 0.8.3 (0.8.3 still embeds the old key). Transition end date 2027-01-15 CONFIRMED by owner (may be pushed out if many old installs remain; keep SECURITY.md in sync).
+- SECURITY.md leaked-key notice: DONE (draft 2026-12-12). Affected: 0.8.2 AND 0.8.3 (0.8.3 still embeds the old key). Transition end date 2027-01-31 (owner moved it from 2027-01-15 on 2026-12-15) (may be pushed out if many old installs remain; keep SECURITY.md in sync).
 - glibc: host builds need glibc 2.43. Release with `bash release/kiadas.sh --old-glibc` (Debian 12 container via
   `release/build-old-glibc.sh`, verified GLIBC_2.35 with objdump on 2026-12-12). The kiadas.sh post-check now FAILS above 2.36.
 - Desktop icon for the `.desktop` file; OpenSSF badge; external audit; ESP32 server demo (HiLetgo ESP-WROOM-32,
