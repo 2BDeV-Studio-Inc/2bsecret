@@ -13,7 +13,7 @@ _English below!_
 | **Érintett verziók** | **0.8.2 és 0.8.3**: ezek csak a régi kulcsot fogadják el. A 0.8.1 és régebbi verziókban nincs önfrissítés. |
 | **Nem érintett** | **0.8.4-től**: a program csak az új kulcsot ismeri (régi publikus kulcs ujjlenyomata Ed25519: `Qh/ApjBe…`, új: `M2TNPuzx…`, lásd `src/update_keys.rs`). |
 | **Kockázat** | Aki a régi kulccsal hamis jegyzéket ír alá, **és** azt a hivatalos frissítési címen (`cdn.2bdevon.top`, csak HTTPS) ki is tudja szolgálni (pl. a CDN, a DNS vagy a TLS-tanúsítvány kompromittálásával), az egy 0.8.2/0.8.3 klienssel hamis frissítést telepíttethet. A frissítés csak kérésre indul, és a telepítés előtt megerősítést kér. Tudomásunk szerint ilyen visszaélés nem történt. |
-| **Átmeneti időszak** | A 0.8.4 és 0.8.5 jegyzékét még a régi kulccsal is aláírjuk, hogy a telepített 0.8.2/0.8.3 példányok frissülni tudjanak. **2027-01-15** után a jegyzéket már csak az új kulcs írja alá, a régi kulcsot megsemmisítjük, és a 0.8.2/0.8.3 a beépített frissítővel nem frissíthető tovább. |
+| **Átmeneti időszak** | A 0.8.4 és 0.8.5 jegyzékét még a régi kulccsal is aláírjuk, hogy a telepített 0.8.2/0.8.3 példányok frissülni tudjanak. **2027-01-31** után a jegyzéket már csak az új kulcs írja alá, a régi kulcsot megsemmisítjük, és a 0.8.2/0.8.3 a beépített frissítővel nem frissíthető tovább. |
 
 **Mit tegyél:**
 
@@ -168,7 +168,7 @@ Köszönjük, hogy segítesz biztonságban tartani a projektet.
 | **Affected versions** | **0.8.2 and 0.8.3**: they accept only the old key. 0.8.1 and older have no self-update. |
 | **Not affected** | **0.8.4 and later**: the app trusts only the new key (old Ed25519 public key starts `Qh/ApjBe…`, new one `M2TNPuzx…`, see `src/update_keys.rs`). |
 | **Risk** | Someone who signs a forged manifest with the old key **and** can serve it from the official update location (`cdn.2bdevon.top`, HTTPS only), e.g. by compromising the CDN, DNS or TLS certificate, could make a 0.8.2/0.8.3 client install a forged update. Updates run only on request and ask for confirmation before installing. We are not aware of any abuse. |
-| **Transition period** | The 0.8.4 and 0.8.5 manifests are still signed with the old key so installed 0.8.2/0.8.3 copies can update. After **2027-01-15** the manifest is signed with the new key only, the old key is destroyed, and 0.8.2/0.8.3 can no longer update through the built-in updater. |
+| **Transition period** | The 0.8.4 and 0.8.5 manifests are still signed with the old key so installed 0.8.2/0.8.3 copies can update. After **2027-01-31** the manifest is signed with the new key only, the old key is destroyed, and 0.8.2/0.8.3 can no longer update through the built-in updater. |
 
 **What to do:**
 
