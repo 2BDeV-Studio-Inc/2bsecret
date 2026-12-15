@@ -114,3 +114,7 @@ release-old.key
 .vs/
 *.log
 eddig.md
+
+# 3f: CSV-import be- és kimenete (névsor, egyszer használatos kódok): SOHA ne kerüljön a repóba
+*.csv
+*.csv.partial

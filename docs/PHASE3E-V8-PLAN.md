@@ -620,6 +620,11 @@ Ez a szakasz a mostani kódból adódó korlátokat és a távoli kötegelt műv
 A terv szerint: egyetlen `admin.lock` alatt minden vagy semmi. Kvóta itt nincs, mert a helyi panel és a CLI nem a
 távoli kapun át dolgozik.
 
+> **3f-1 KÉSZ (2026-12-15), a tulajdonos pontosításával:** a teljes fájl ellenőrzése az írás előtt (hibás fájlnál
+> semmi nem íródik), az írás viszont **50 soros kötegekben**, kötegenként egy `admin.lock` alatt, kötegen belül
+> mindent vagy semmit (a zár így rövid ideig foglalt). Bemenet: csak vessző, csak `name` oszlop (szerep nem). Részletek:
+> `docs/BUSINESS-MODE.md`, 3f-1.
+
 ### 8.3 Távolról (`twobsecret-admin --server`): kötegelt művelet
 
 **Új művelet:** `AdminStaffImport { request_id, rows: [{ name, role? , group? }] (≤ 50), hours }`, a `admin-v1`

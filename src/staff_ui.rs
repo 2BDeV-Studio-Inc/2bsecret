@@ -1082,7 +1082,7 @@ impl AdminApp {
                         }
                         let color = match s.status() {
                             "active" => egui::Color32::from_rgb(40, 150, 70),
-                            "disabled" | "code expired" => egui::Color32::from_rgb(200, 60, 60),
+                            "disabled" | "no valid code" => egui::Color32::from_rgb(200, 60, 60),
                             _ => egui::Color32::from_rgb(190, 130, 20),
                         };
                         ui.colored_label(color, st);

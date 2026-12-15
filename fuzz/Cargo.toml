@@ -93,3 +93,10 @@ path = "fuzz_targets/groups_doc.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "csv_import"
+path = "fuzz_targets/csv_import.rs"
+test = false
+doc = false
+bench = false

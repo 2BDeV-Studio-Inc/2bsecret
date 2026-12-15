@@ -29,6 +29,11 @@ COMMANDS:
         Add an employee and print their one-time enrolment code (default 72 h).
   staff code NAME|ID [--hours N]
         New one-time code for an existing employee (additional device).
+  staff import FILE.csv [--yes --codes-out FILE] [--hours N]
+        Add many employees from a CSV file (UTF-8, one column: name). Without --yes
+        it only checks the file and shows what would happen. Everyone is a member.
+        At most 256 open codes exist; the rest get a code later with `staff code`.
+        The codes go to a new file (mode 0600, never overwritten): keep it secret.
   staff totp require on|off
         Require two-factor login (authenticator app code) for employees (business
         mode, 3a). The session lasts 12 hours and ends when the app is closed.
@@ -239,6 +244,7 @@ fn staff_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
             let s = staff::find_staff(dir, &need()?)?;
             println!("{}", staff::issue_code(dir, &s.id, hours(rest, 72)?.saturating_mul(3600))?);
         }
+        "import" => staff_import(dir, rest, hours(rest, 72)?)?,
         "disable" | "enable" => {
             let s = staff::find_staff(dir, &need()?)?;
             staff::set_disabled(dir, &s.id, sub == "disable")?;
@@ -270,8 +276,77 @@ fn staff_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
                 directory_hint(dir);
             }
         }
-        _ => println!("Usage: staff list | add NAME | code NAME | disable NAME | enable NAME | remove NAME | role NAME admin|member | totp require on|off | totp reset NAME"),
+        _ => println!("Usage: staff list | add NAME | code NAME | import FILE.csv | disable NAME | enable NAME | remove NAME | role NAME admin|member | totp require on|off | totp reset NAME"),
     }
+    Ok(())
+}
+
+/// 3f-1: `staff import FILE.csv [--yes --codes-out FILE] [--hours N]`. Alapból száraz futás.
+fn staff_import(dir: &std::path::Path, rest: &[String], hours: u64) -> anyhow::Result<()> {
+    use std::io::Read;
+    use twobsecret::server::staff::csv_import as imp;
+    let arg = |flag: &str| rest.iter().position(|a| a == flag).and_then(|i| rest.get(i + 1)).cloned();
+    let file = rest
+        .get(1)
+        .filter(|k| !k.starts_with("--"))
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow::anyhow!("Usage: staff import FILE.csv [--yes --codes-out FILE] [--hours N]"))?;
+    let yes = rest.iter().any(|a| a == "--yes");
+    let out = arg("--codes-out").map(PathBuf::from);
+    if rest.iter().any(|a| a == "--codes-out") && out.is_none() {
+        anyhow::bail!("--codes-out needs a file name");
+    }
+    // Méretkorlát olvasás előtt is (egy óriásfájl ne kerüljön a memóriába).
+    let mut data = Vec::new();
+    std::fs::File::open(&file)
+        .map_err(|e| anyhow::anyhow!("Cannot open {}: {e}", file.display()))?
+        .take(imp::MAX_CSV_BYTES as u64 + 1)
+        .read_to_end(&mut data)?;
+    let plan = imp::plan_import(dir, &data)?;
+    let mut problems: Vec<String> = plan.errors.iter().map(|e| e.to_string()).collect();
+    if let Some(o) = &out {
+        for p in [o.clone(), imp::partial_path(o)] {
+            if std::fs::symlink_metadata(&p).is_ok() {
+                problems.push(format!("{} already exists; it is not overwritten (choose another name)", p.display()));
+            }
+        }
+    }
+    if !problems.is_empty() {
+        eprintln!("{} problem(s) in {}; nothing was imported:", problems.len(), file.display());
+        for p in &problems {
+            eprintln!("  {p}");
+        }
+        std::process::exit(1);
+    }
+    println!(
+        "{}: {} employee(s) to add as members (existing: {}).",
+        file.display(),
+        plan.rows.len(),
+        plan.existing
+    );
+    println!(
+        "Codes: {} now (valid {hours} h){}.",
+        plan.with_code,
+        if plan.without_code() > 0 {
+            format!(
+                "; {} without a code, because at most 256 codes can be open at once:                  give them one later with `staff code NAME`",
+                plan.without_code()
+            )
+        } else {
+            String::new()
+        }
+    );
+    if !yes {
+        println!("Dry run: nothing was written. To import: add --yes --codes-out FILE");
+        return Ok(());
+    }
+    let out = out.ok_or_else(|| anyhow::anyhow!("--yes needs --codes-out FILE (the new file for the codes)"))?;
+    let r = imp::apply_import(dir, &data, hours.saturating_mul(3600), &out)?;
+    println!("Imported {} employee(s); {} code(s) written to {} (mode 0600).", r.added, r.with_code, r.codes_file.display());
+    println!(
+        "The file holds one-time enrolment codes: treat it like a list of passwords. Give each code only to its \
+         owner, then delete the file. New devices still need your approval for the company directory."
+    );
     Ok(())
 }
 

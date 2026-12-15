@@ -154,6 +154,13 @@ A program csak kérésre és egyszeri beleegyezés után keres frissítést. A j
 - A beléptető-kódot (`enroll`) csak annak a felhasználónak add át, akinek szól, egy bizalmas csatornán; a kód egyszer használatos és lejár.
 - Egy kiszivárgott meghívó feltöltő-tokenje a `Revoke` gombbal visszavonható.
 - Az `enroll` és a `delete-mailbox` parancsokat lehetőleg ne futtasd nagy terheléssel egy időben a futó szerverrel.
+- **CSV-import (`staff import`, vállalati mód):** a bemeneti CSV nem bizalmas (csak nevek), de **a kódfájl
+  (`--codes-out`) egyszer használatos beléptető-kódokat tartalmaz: kezeld úgy, mint egy jelszólistát.** A program
+  0600 joggal, új fájlként hozza létre (meglévőt nem ír felül); minden kódot csak a tulajdonosának adj át, egy
+  bizalmas csatornán, aztán töröld a fájlt. Ne tedd megosztott mappába, e-mailbe vagy verziókezelőbe (a `*.csv` a
+  `.gitignore`-ban van). A kód lejár (alap 72 óra), és csak a szerverhez ad hozzáférést; a cégkönyvtárba az eszköz csak
+  az admin jóváhagyásával kerül. A kimenet képletbefecskendezés ellen védett (`'` előtag a `=`, `+`, `-`, `@`, tab és
+  CR kezdetű mezők előtt). CSV-ből admin szerep nem adható.
 
 Köszönjük, hogy segítesz biztonságban tartani a projektet.
 
@@ -311,5 +318,12 @@ The app looks for updates only on request and after a one-time consent. The mani
 - Hand an enrollment code (`enroll`) only to the user it is meant for, over a confidential channel; it is single-use and expires.
 - The upload token of a leaked invite can be revoked with the `Revoke` button.
 - Avoid running `enroll` and `delete-mailbox` under heavy load while the server is running.
+- **CSV import (`staff import`, business mode):** the input CSV is not confidential (names only), but **the codes
+  file (`--codes-out`) holds one-time enrolment codes: treat it like a list of passwords.** The program creates it as
+  a new file with mode 0600 (it never overwrites one); hand each code only to its owner over a confidential channel,
+  then delete the file. Do not put it in a shared folder, an e-mail or version control (`*.csv` is in `.gitignore`).
+  A code expires (72 hours by default) and only gives access to the server; a device enters the company directory
+  only after an admin approves it. The output is protected against formula injection (a `'` before fields starting
+  with `=`, `+`, `-`, `@`, tab or CR). The admin role cannot be given from a CSV file.
 
 Thank you for helping keep the project secure.

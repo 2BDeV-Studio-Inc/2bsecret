@@ -151,8 +151,19 @@ Plan: `docs/PHASE3-PLAN.md`. Stop points: report after each part; permission mat
   (`staff_ui::groups_editor`). Fuzz `groups_doc`.
   3e-3 (server-side fan-out) POSTPONED 2026-12-15 (D1), NOT in 0.9.0: client-side repeated upload is enough; plan kept in
   `docs/PHASE3E3-FANOUT-PLAN.md` (variant B = hard links, later, based on measurements). Parallel client upload =
-  later, non-blocking. Next: 3f (CSV import) only after owner approval.
-Planned: 3f CSV import; later: parallel client upload, fan-out variant B; phase 4 hash-chained
+  later, non-blocking.
+  3f-1 DONE 2026-12-15 (branch `phase3e`): local CSV import, no network. `src/server_staff_import.rs`
+  (`server::staff::csv_import`), tests `src/server_staff_import_tests.rs`, fuzz `csv_import`. CLI `staff import FILE.csv
+  [--yes --codes-out FILE] [--hours N]`, dry run by default. Strict RFC 4180, UTF-8 (BOM, CRLF ok), comma only, one
+  column `name` (`role` refused: everyone member), 1 MiB / 1000 rows, names = `clean_name` + no invisible format chars,
+  duplicates case-insensitive in file and vs staff.json, MAX_STAFF checked first. Bad file writes nothing (codes file
+  not created). 50-row batches, each under `admin.lock`, all-or-nothing (enroll.json restored if staff.json fails),
+  re-checked per batch. f1 = (i): codes only up to the 256 open-code limit, the rest without code (status `no valid
+  code`, was `code expired`). Codes file `<F>.partial` (0600, create_new) written per batch, hard-linked to `<F>` only
+  on success; formula guard `'` + quotes for =,+,-,@,tab,CR. `CodeCtx` (load once, `make`) shared with
+  `create_enroll_code_locked`. `*.csv` in `.gitignore`. No new server state (no SCALING row).
+  Next: 3f-2 (remote import, `docs/PHASE3E-V8-PLAN.md` 8.3, f2 = 500 rows / 24 h + SCALING row) only after owner approval.
+Planned: 3f-2 remote CSV import; later: parallel client upload, fan-out variant B; phase 4 hash-chained
 metadata log, optional company recovery (Shamir), hardware keys/passkeys, root rotation tooling, packaging, threat model, SBOM.
 Recovery key for the company is OPTIONAL and must be visible in the UI when on (it breaks zero-trust).
 

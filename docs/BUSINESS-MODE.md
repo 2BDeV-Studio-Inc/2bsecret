@@ -28,6 +28,7 @@ Az admin felület és a parancssor ugyanazt a nyilvántartást kezeli, bármikor
 twobsecret-server --dir D staff list
 twobsecret-server --dir D staff add "Kiss Anna" [--hours 72]
 twobsecret-server --dir D staff code anna            # új eszköz
+twobsecret-server --dir D staff import dolgozok.csv  # tömeges felvétel (3f-1, lent); alapból csak ellenőriz
 twobsecret-server --dir D staff disable anna | enable anna
 twobsecret-server --dir D staff remove anna
 ```
@@ -753,3 +754,83 @@ fájlt (két fájl, nem egy vegyes). *Required* módban az előkulcs nélküli e
   előkulcs-lekérés helyett eszközönként kér.
 * 0.8.x kliens: a v8 fájlt nem nyitja meg (64-nél több címzett), lásd `SECURITY.md`. 64 címzettig a csoportos küldés
   is v6/v7 fájlt ír, csoportnév nélkül.
+
+---
+
+# 3. fázis, 3f-1: dolgozók felvétele CSV-fájlból (helyben)
+
+Kód: `src/server_staff_import.rs` (`server::staff::csv_import`), tesztek: `src/server_staff_import_tests.rs`,
+fuzz cél: `fuzz/fuzz_targets/csv_import.rs`. Csak helyben, a szerver adatkönyvtárán (CLI); hálózat nincs benne. A
+távoli import (`twobsecret-admin --server`, kötegelt művelet a kvótával) a 3f-2, külön jóváhagyásra
+(`docs/PHASE3E-V8-PLAN.md` 8.3).
+
+```
+twobsecret-server --dir D staff import dolgozok.csv                                # száraz futás (alap)
+twobsecret-server --dir D staff import dolgozok.csv --yes --codes-out kodok.csv [--hours 72]
+```
+
+## A bemenet
+
+* **Szigorú CSV (RFC 4180):** UTF-8, az elválasztó a vessző, idézőjeles mező `"…"`, benne az idézőjel `""`. A fájl
+  elején a BOM és a CRLF vagy LF sorvég elfogadott. Hiba: nem UTF-8 fájl (a sorszámmal), magányos CR, idézőjel egy
+  nem idézőjellel kezdődő mezőben, szöveg a záró idézőjel után, lezáratlan idézőjel, a fejléctől eltérő mezőszám.
+  A pontosvessző nem elválasztó (egy `name;group` fejléc ismeretlen oszlop).
+* **Egyetlen oszlop: `name`** (a fejléc kis- és nagybetűje nem számít). Minden más oszlop hiba. A **`role` oszlop
+  külön hibát ad**: CSV-ből mindenki `member` lesz; admint csak a `staff role NAME admin` tehet valakiből (magas
+  kockázatú, egyenként).
+* **Név:** ugyanaz a szabály, mint a `staff add`-nál (a szélek levágása után 1–64 karakter, nincs vezérlőkarakter),
+  és ezen felül **nincs láthatatlan formázó karakter** (irányváltó jelek, nulla szélességű jelek, lágy kötőjel). Üres
+  sor = üres név = hiba. Ismétlődés kis- és nagybetűre érzéketlenül: a fájlon belül (melyik sor ismétli melyiket) és a
+  meglévő dolgozókkal szemben.
+* **Korlátok:** legfeljebb **1 MiB** és **1000 adatsor**. Egy legális sor legfeljebb kb. 260 bájt (64 karakter × 4
+  bájt, idézőjelek, sorvég), 1000 sor tehát kb. 260 KiB: az 1 MiB a szóközzel kitöltött exportoknak is bőven elég,
+  és a memóriában tartás is olcsó. A sorkorlát a `MAX_STAFF` (500) kétszerese: egy túl nagy fájlnál az előnézet még
+  pontosan megmondja, hány sorral több, mint amennyi befér (és ilyenkor semmi nem jön létre). Egy nyers mező legfeljebb
+  1024 bájt. A CLI a fájlból is legfeljebb 1 MiB + 1 bájtot olvas be.
+
+## Száraz futás és írás
+
+* **Alapból száraz futás:** kiírja, hány dolgozót venne fel, hányan kapnának most kódot és hányan nem, és **minden
+  hibát sorszámmal** (a fizikai sor; a fejléc az 1.). Nem ír semmit. Valódi írás csak `--yes` és `--codes-out FÁJL`
+  együtt.
+* **A hibás fájl semmit nem ír**, részlegesen sem: az ellenőrzés a teljes fájlra fut, az írás előtt; a kódfájl sem
+  jön létre.
+* **Kötegek:** 50 soronként, kötegenként egy `admin.lock` alatt, a kötegen belül mindent vagy semmit (először az
+  `enroll.json`, aztán a `staff.json`; ha a második írás elbukik, az első visszaáll). A rövid kötegek miatt a futó
+  szerver beléptetései nem várnak sokat, és a 20 mp-es „megragadt zár” határt sem érjük el. Minden köteg előtt a
+  program újraellenőrzi a neveket és a létszámkorlátot, mert az előnézet óta valaki felvehetett egy dolgozót. Ha egy
+  későbbi köteg elbukik (ritka: párhuzamos változás vagy lemezhiba), a hiba megmondja, hány dolgozó jött létre (az
+  adott sor előttiek), és hogy a kódjaik a `.partial` fájlban vannak.
+* **Idempotencia:** ugyanaz a fájl másodszor „already exists” hibákat ad a sorszámokkal, és semmit nem ír. Nincs
+  ismétlődő dolgozó.
+* **256 nyitott kód (f1 = (i)):** egyszerre legfeljebb 256 fel nem használt kód lehet. Az import annyi kódot ad ki,
+  amennyi ebből még szabad (a lejártak nem számítanak); a többi dolgozó kód nélkül jön létre (állapota *no valid
+  code*), és később a `staff code NAME`-mel kap kódot, amikor a nyitott kódok elfogynak vagy lejárnak. Az előnézet ezt
+  előre kiírja.
+* A kódok érvényessége `--hours` (alap 72 óra, mint a `staff add`-nál). Jelszó nem kell az importhoz, és a program
+  semmilyen titkot nem vesz át a parancssorból.
+
+## A kódfájl
+
+* Új fájl **0600** joggal, `create_new` (O_EXCL): meglévő fájlt (szimbolikus linket sem) nem ír felül. Az import
+  előbb `<FÁJL>.partial` néven hozza létre, kötegenként azonnal beleírja a kódokat (`fsync`), és **csak a sikeres
+  import után** jelenik meg a végleges néven (hard link, ami szintén nem ír felül; utána a `.partial` törlődik).
+  Ha egy előző import `.partial` fájlja még ott van, az új import nem indul: nézd meg, és töröld.
+* Oszlopok: `name,code,expires_utc,note`. A kód nélküli dolgozó sorában a `note` mondja meg, mi a teendő.
+* **Képletbefecskendezés ellen:** minden `=`, `+`, `-`, `@`, tab vagy CR kezdetű mező elé `'` kerül, és a mező
+  idézőjelek közé (a fájlt valaki Excelben nyitja meg). Egy `=HYPERLINK(…)` nevű dolgozó a táblázatban szövegként
+  látszik. A többi mező RFC 4180 szerint idézett, ha vessző, idézőjel vagy sorvég van benne.
+* **A bemeneti CSV nem bizalmas** (csak nevek), **a kódfájl viszont igen**: úgy kell kezelni, mint egy jelszólistát.
+  Minden kódot csak a tulajdonosának adj át, egy megbízható csatornán, utána töröld a fájlt. A kód egyszer
+  használatos, lejár, és csak a szerverhez ad hozzáférést; a cégkönyvtárba az eszköz csak az admin jóváhagyása után
+  kerül. A `*.csv` és a `*.csv.partial` a `.gitignore`-ban van.
+
+## Ami nem része a 3f-1-nek
+
+* Távoli import (3f-2: `AdminStaffImport`, `admin-import-v1`, napló a kimenet mellett, 500 sor / 24 óra szerveroldali
+  korlát a `docs/SCALING.md`-ben) – külön jóváhagyásra.
+* Import a helyi admin panelen (`twobsecret-admin --dir`): a CLI-vel azonos függvényekre épülhet, ha kell.
+* `group` oszlop: a csoportokat a csoportszerkesztő vagy az `org groups …` kezeli.
+* A helyi importnak nincs kvótája és új szerveroldali állapota (a `staff.json` és az `enroll.json` a meglévő fájlok),
+  ezért nincs új sor a `docs/SCALING.md`-ben.
+

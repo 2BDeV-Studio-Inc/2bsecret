@@ -23,6 +23,10 @@ const STAFF_FILE: &str = "staff.json";
 const DISABLED_MARK: &str = "disabled";
 const LOCK_FILE: &str = "admin.lock";
 
+/// 3f-1: dolgozók felvétele CSV-fájlból (helyben, hálózat nélkül).
+#[path = "server_staff_import.rs"]
+pub mod csv_import;
+
 // ───────────────────────── Könyvtárzár ─────────────────────────
 
 /// Egyszerű, folyamatok közötti zár (`create_new` jelzőfájl). Az `enroll.json` és a
@@ -134,7 +138,7 @@ impl StaffView {
         } else if self.pending_until.is_some() {
             "waiting for enrolment"
         } else {
-            "code expired"
+            "no valid code"
         }
     }
 }
@@ -509,37 +513,57 @@ pub fn find_staff(dir: &Path, key: &str) -> Result<StaffView> {
 
 /// Kódkiadás a zár megtartásával (a hívó már megszerezte a `DirLock`-ot).
 pub(super) fn create_enroll_code_locked(dir: &Path, ttl_secs: u64, staff_id: Option<&str>) -> Result<String> {
-    let settings = load_settings(dir)?;
-    let pins = server_pins(dir)?;
-    let token = new_token();
-    let expires = code_expires(ttl_secs);
+    let ctx = CodeCtx::load(dir, staff_id.is_some())?;
     let mut ef = load_enroll(dir);
     ef.tokens.retain(|t| t.expires_unix > now_unix());
     let limit = if staff_id.is_some() { MAX_OPEN_STAFF_CODES } else { 32 };
     if ef.tokens.len() >= limit {
         return Err(anyhow!("Too many unused enrollment codes; wait for them to expire"));
     }
-    ef.tokens.push(EnrollRec {
-        hash_hex: hex_encode(&token_hash(&token)),
-        expires_unix: expires,
-        staff_id: staff_id.map(str::to_string),
-    });
+    let (rec, code) = ctx.make(ttl_secs, staff_id)?;
+    ef.tokens.push(rec);
     save_enroll(dir, &ef)?;
-    // Dolgozói kód vállalati szerveren: a cégkulcs ujjlenyomata is belekerül (a kliens ezt
-    // rögzíti). Sérült cégkulcs-fájlnál nem adunk ki kódot (fail closed).
-    let org_fp = match staff_id {
-        Some(_) => super::org::org_fingerprint(dir)?,
-        None => None,
-    };
-    ServerCode {
-        v: if org_fp.is_some() { 2 } else { 1 },
-        addr: settings.public_addr,
-        pins,
-        enroll_token_b64: encode_b64url(&token),
-        expires_unix: expires,
-        org_fp,
+    Ok(code)
+}
+
+/// A kódokhoz kellő szerveradatok, egyszer betöltve (a 3f-1 import kötegenként egyszer tölti be).
+pub(super) struct CodeCtx {
+    addr: String,
+    pins: Vec<String>,
+    org_fp: Option<String>,
+}
+
+impl CodeCtx {
+    /// Dolgozói kód vállalati szerveren: a cégkulcs ujjlenyomata is belekerül (a kliens ezt
+    /// rögzíti). Sérült cégkulcs-fájlnál nem adunk ki kódot (fail closed).
+    pub(super) fn load(dir: &Path, staff: bool) -> Result<CodeCtx> {
+        let settings = load_settings(dir)?;
+        let pins = server_pins(dir)?;
+        let org_fp = if staff { super::org::org_fingerprint(dir)? } else { None };
+        Ok(CodeCtx { addr: settings.public_addr, pins, org_fp })
     }
-    .encode()
+
+    /// Egy új kód és a hozzá tartozó `enroll.json`-rekord (a kód csak hash-ként kerül a lemezre).
+    pub(super) fn make(&self, ttl_secs: u64, staff_id: Option<&str>) -> Result<(EnrollRec, String)> {
+        let token = new_token();
+        let expires = code_expires(ttl_secs);
+        let org_fp = if staff_id.is_some() { self.org_fp.clone() } else { None };
+        let code = ServerCode {
+            v: if org_fp.is_some() { 2 } else { 1 },
+            addr: self.addr.clone(),
+            pins: self.pins.clone(),
+            enroll_token_b64: encode_b64url(&token),
+            expires_unix: expires,
+            org_fp,
+        }
+        .encode()?;
+        let rec = EnrollRec {
+            hash_hex: hex_encode(&token_hash(&token)),
+            expires_unix: expires,
+            staff_id: staff_id.map(str::to_string),
+        };
+        Ok((rec, code))
+    }
 }
 
 /// A szerver hívja a beléptetéskor (a `DirLock` megvan): szabad-e ehhez a dolgozóhoz újabb

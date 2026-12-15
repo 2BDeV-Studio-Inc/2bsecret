@@ -187,6 +187,10 @@ tagság a cégkönyvtárral összevetve, csoportmódosítás Ú szinten (távolr
 - A kliensben "My devices": saját eszközök listája, eszköz visszavonása (aláírva a többi eszközzel vagy admin jóváhagyással).
 - Admin panel: **CSV-import** (név oszlop) tömeges felvételhez; a kódokat tartalmazó exportfájl titkos: 0600 jogosultság, figyelmeztetés,
   a kódok lejárata rövid. A CSV-t soha ne commitold (`.gitignore`).
+  **[3f-1 KÉSZ 2026-12-15, `phase3e` ág: helyi import a CLI-ben]** `staff import FÁJL.csv [--yes --codes-out FÁJL] [--hours N]`,
+  szigorú RFC 4180, csak `name` oszlop (szerep nem), 1 MiB / 1000 sor, alapból száraz futás, hibás fájlnál semmi nem
+  íródik, 50 soros kötegek, legfeljebb 256 nyitott kód (f1 = (i)), 0600-s, felül nem író kódfájl, képlet elleni `'`.
+  Lásd `docs/BUSINESS-MODE.md`. Hátra: 3f-2 távoli import (jóváhagyásra); import a helyi panelen, ha kell.
 
 ### 3.7 Vállalati kliens felület
 Üdvözlő képernyő ("Név + egyszeri kód"), TOTP beállítás, PIN beállítás, címtár (keresés, csoportok), "Új fájl titkosítása" egyszerű folyamattal:
