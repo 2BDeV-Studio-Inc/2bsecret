@@ -172,6 +172,13 @@ directory…* gombot, és új (`v2`) kóddal csatlakozzon. Aki ezt a kockázatot
   a teljes könyvtárat elutasítja. Hiba esetén a kliens semmit nem változtat. **A szerver visszatarthatja a könyvtárat,
   de nem hamisíthatja.** A visszatartás ellen az elavulás-figyelmeztetés véd.
 * **Tagsági küldés:** a letiltott dolgozó jogai a szerveren azonnal megszűnnek, az újraaláírás előtt is.
+* **Visszavont címzett (2026-12-15):** akit az aláírt könyvtár visszavonási listája tartalmaz (letiltott vagy
+  eltávolított dolgozó, visszavont eszköz), és nincs érvényes tanúsítványa, az a küldésnél kimarad: nem kap
+  bejegyzést a fájlban (v6/v7/v8), és feltöltést sem. Ez akkor is így van, ha egy korábbi névjegylistából került
+  a címzettek közé. A küldési jelentés név és ok szerint mutatja („NOT sent to Nagy Béla (disabled)”), az eredeti
+  fájl ilyenkor nem törlődik, a választóban pedig nem jelölhető ki. Ha senki nem marad, semmi nem titkosítódik.
+  A helyben importált visszavonás (a címzett maga vonta vissza az identitását) ennél szigorúbb: a teljes küldés
+  hibával áll le, és a hiba megnevezi az identitást (`mailbox::org_withdrawn_fingerprints`, `ensure_none_revoked`).
 * **Zero-trust határ:** a [company] jelölés azt jelenti, hogy **a cég adminja** igazolta a kulcsot. Aki a céges
   adminban sem bízik meg, egyeztesse a biztonsági számot is (*[verified]*).
 * A könyvtár neveket tartalmaz: csak aktív dolgozó töltheti le, kívülálló postaláda nem.

@@ -891,6 +891,9 @@ pub struct SendReport {
     pub original_deleted: bool,
     /// Előre titkosság miatt kihagyott címzettek (nincs prekey, vagy nincs postaláda).
     pub skipped_no_prekey: Vec<String>,
+    /// Vállalati mód: a cégkönyvtár által visszavont (letiltott, eltávolított, visszavont eszközű)
+    /// címzettek, „név (ok)” alakban. Nem kaptak bejegyzést a fájlban, és nem kaptak feltöltést.
+    pub skipped_withdrawn: Vec<String>,
 }
 
 struct DirGuard(PathBuf);
@@ -993,6 +996,29 @@ pub fn send_via_server_opts_with(
         return Err(anyhow!(why));
     }
     let fs = policy.clamp_fs(fs);
+    // A cégkönyvtár által visszavont címzett (letiltott dolgozó, visszavont eszköz) nem kap
+    // bejegyzést: akkor sem, ha egy korábbi (elavult) névjegylistából került a címzettek közé.
+    let withdrawn = org_withdrawn_fingerprints(device_dir);
+    let mut skipped_withdrawn: Vec<String> = Vec::new();
+    let kept: Vec<Contact> = recipients
+        .iter()
+        .filter(|c| match withdrawn.get(&c.fingerprint) {
+            Some(reason) => {
+                skipped_withdrawn.push(format!("{} ({reason})", c.label));
+                false
+            }
+            None => true,
+        })
+        .cloned()
+        .collect();
+    if kept.is_empty() {
+        return Err(anyhow!(
+            "Nothing was sent: no selected recipient may receive files any more. Removed from the company \
+             directory: {}",
+            skipped_withdrawn.join(", ")
+        ));
+    }
+    let recipients: &[Contact] = &kept;
     let stage = device_dir.join("outbox").join(random_hex_id());
     fs::create_dir_all(&stage)?;
     #[cfg(unix)]
@@ -1172,7 +1198,8 @@ pub fn send_via_server_opts_with(
         }
     }
     let mut original_deleted = false;
-    if all_ok && delete_original {
+    // Ha valaki a cégkönyvtár miatt kimaradt, az eredeti megmarad (a küldő dönt róla).
+    if all_ok && delete_original && skipped_withdrawn.is_empty() {
         secure_delete_file(input)
             .with_context(|| "Delivery succeeded, but securely deleting the original file failed")?;
         original_deleted = true;
@@ -1183,6 +1210,7 @@ pub fn send_via_server_opts_with(
         local_copy,
         original_deleted,
         skipped_no_prekey,
+        skipped_withdrawn,
     })
 }
 
@@ -1981,6 +2009,24 @@ pub fn load_org_people(device_dir: &Path) -> Result<OrgPeople> {
     let mut people: Vec<OrgPerson> = by_staff.into_values().collect();
     people.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     Ok(OrgPeople { people, own_other_devices: own_other, stale: state.stale(now), issued_unix: v.body.issued_unix })
+}
+
+/// Vállalati mód: a cégkönyvtár (az utoljára elfogadott, újraellenőrzött pillanatkép) által visszavont
+/// identitások ujjlenyomata → ok (`disabled`, `removed`, `revoked`, `key-changed`, `superseded`).
+/// Csak az számít, akinek most nincs érvényes tanúsítványa (egy újra engedélyezett dolgozó új
+/// tanúsítványt kap, a régi sorszáma a listán marad). Vállalati mód nélkül, vagy ha nincs érvényes
+/// pillanatkép, üres: ilyenkor a névjegyek szabályai érvényesek.
+pub fn org_withdrawn_fingerprints(device_dir: &Path) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    let Ok(Some(state)) = load_org_state(device_dir) else { return out };
+    let Ok(Some(v)) = verify_cached_snapshot(device_dir, &state, now_secs()) else { return out };
+    let valid: std::collections::HashSet<&str> = v.certs.iter().map(|c| c.fingerprint.as_str()).collect();
+    for r in &v.body.revocations {
+        if !valid.contains(r.fingerprint.as_str()) {
+            out.entry(r.fingerprint.clone()).or_insert_with(|| r.reason.clone());
+        }
+    }
+    out
 }
 
 /// Név szerinti keresés (kis- és nagybetű nem számít, részszó is jó).
@@ -3703,6 +3749,104 @@ mod phase2_tests {
         generate_device_identity(&dev, PW).unwrap();
         let p = connect_with_server_code(&dev, &code).unwrap();
         (dev, p)
+    }
+
+    /// Letiltott dolgozó és visszavont eszköz egy 67 címzettesnek indított (v8) küldésben: egy korábbi, elavult
+    /// névjegylistából is a címzettek közé kerülhetnek, de bejegyzést nem kapnak, feltöltést sem, a
+    /// jelentés név és ok szerint mutatja őket, és az eredeti megmarad.
+    #[test]
+    fn withdrawn_company_recipients_get_no_v8_entry_with_real_keystore() {
+        use crate::server::org as sorg;
+        use crate::server::staff;
+        use crate::sharing::{decrypt_v6, SenderPolicy};
+        let _g = KEYSTORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !keystore_available() {
+            return;
+        }
+        let env = Env::new(|_| {});
+        let data = env.data.clone();
+        let root = tempfile::tempdir().unwrap();
+        sorg::init_org(&data, ORG_PW).unwrap();
+        let mut devs = Vec::new();
+        for name in ["Kiss Anna", "Nagy Béla", "Szabó Cili", "Tóth Dóra"] {
+            let (_, code) = staff::add_staff(&data, name, 3600).unwrap();
+            let (dev, p) = join(&env, root.path(), &name.replace(' ', "_"), &code);
+            let fp = submit_org_identity(&dev, PW).unwrap();
+            sorg::approve_device(&data, ORG_PW, &p.mailbox_id, &fp).unwrap();
+            devs.push((dev, p));
+        }
+        let (anna, bela, cili, dora) = (&devs[0].0, &devs[1].0, &devs[2].0, &devs[3].0);
+        sync_org_directory(anna).unwrap();
+        // Az elavult lista: Béla, Cili és Dóra még tagsági postaládával.
+        let stale_list = load_contacts(anna).unwrap();
+        assert_eq!(stale_list.len(), 3);
+        assert!(stale_list.iter().all(|c| c.mailbox.is_some()));
+        assert!(org_withdrawn_fingerprints(anna).is_empty());
+
+        // Béla letiltva, Dóra eszköze visszavonva; Anna szinkronizál.
+        let bela_id = staff::find_staff(&data, "Béla").unwrap().id;
+        staff::set_disabled(&data, &bela_id, true).unwrap();
+        sorg::publish_directory(&data, ORG_PW).unwrap();
+        sorg::revoke_device(&data, ORG_PW, &devs[3].1.mailbox_id).unwrap();
+        sync_org_directory(anna).unwrap();
+        let withdrawn = org_withdrawn_fingerprints(anna);
+        assert_eq!(withdrawn.get(&own_identity_fingerprint(bela).unwrap()).map(String::as_str), Some("disabled"));
+        assert_eq!(withdrawn.get(&own_identity_fingerprint(dora).unwrap()).map(String::as_str), Some("revoked"));
+        assert!(!withdrawn.contains_key(&own_identity_fingerprint(cili).unwrap()));
+
+        // 64 személyes névjegy postaláda nélkül + az elavult lista 3 kollégája = 67 címzett; a 2 visszavont
+        // kiszűrése után 65 marad, ez v8.
+        let mut to: Vec<Contact> = (0..64)
+            .map(|i| {
+                let (b, _) = fake_identity();
+                Contact {
+                    fingerprint: b.fingerprint().unwrap(),
+                    label: format!("friend {i}"),
+                    bundle: b,
+                    verified: false,
+                    added_unix: 0,
+                    mailbox: None,
+                    mailbox_unix: 0,
+                    org: None,
+                }
+            })
+            .collect();
+        to.extend(stale_list.iter().cloned());
+        let tmp = tempfile::tempdir().unwrap();
+        let input = tmp.path().join("budget.xlsx");
+        fs::write(&input, b"numbers for everyone").unwrap();
+        let rep = send_via_server_opts(&input, anna, PW, &to, false, "Anna", true, ForwardSecrecy::Off, &mut |_, _, _| {}, &nocancel())
+            .unwrap();
+        let mut skipped = rep.skipped_withdrawn.clone();
+        skipped.sort();
+        assert_eq!(skipped, ["Nagy Béla (disabled)", "Tóth Dóra (revoked)"], "{rep:?}");
+        assert_eq!(rep.deliveries.len(), 1, "only Cili gets an upload: {rep:?}");
+        assert!(rep.deliveries[0].result.is_ok() && rep.deliveries[0].contact_label.contains("Cili"));
+        assert_eq!(rep.without_mailbox.len(), 64);
+        assert!(input.exists() && !rep.original_deleted, "the original stays when a recipient was withdrawn");
+        assert_eq!(Inbox::open(cili).unwrap().list().unwrap().len(), 1);
+        assert_eq!(Inbox::open(dora).unwrap().list().unwrap().len(), 0);
+        // A megőrzött másolat v8, 65 bejegyzéssel: Béla és Dóra nincs benne.
+        let copy = rep.local_copy.clone().unwrap();
+        assert_eq!(crate::sharing::peek_file_version(&copy).unwrap(), 8);
+        // n (u16) a fejléc 14. bájtjánál; a fejléc a fájl 13. bájtjánál kezdődik (MAGIC 8 + verzió 1 + H 4).
+        let bytes = fs::read(&copy).unwrap();
+        assert_eq!(u16::from_be_bytes([bytes[13 + 14], bytes[13 + 15]]), 65);
+        for (who, dev) in [("Béla", bela), ("Dóra", dora)] {
+            let e = format!("{:#}", decrypt_v6(&copy, dev, PW, SenderPolicy::AcceptUnknown).unwrap_err());
+            assert!(e.contains("not addressed to this identity"), "{who}: {e}");
+        }
+        let o = decrypt_v6(&copy, cili, PW, SenderPolicy::AcceptUnknown).unwrap();
+        assert_eq!(fs::read(&o.path).unwrap(), b"numbers for everyone");
+
+        // Ha csak visszavont címzett maradna: semmi nem titkosítódik, és a hiba megnevezi őket.
+        let only: Vec<Contact> = stale_list.iter().filter(|c| c.label.contains("Béla")).cloned().collect();
+        let e = format!(
+            "{:#}",
+            send_via_server_opts(&input, anna, PW, &only, false, "Anna", false, ForwardSecrecy::Off, &mut |_, _, _| {}, &nocancel())
+                .unwrap_err()
+        );
+        assert!(e.contains("Nothing was sent") && e.contains("Nagy Béla (disabled)"), "{e}");
     }
 
     #[test]

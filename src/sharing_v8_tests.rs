@@ -1392,3 +1392,49 @@ fn prekey_vector_opens_once_and_the_prekey_is_erased() {
     assert!(format!("{err:#}").contains("one-time key is gone"), "{err:#}");
     only_input_left(&again);
 }
+
+#[test]
+fn locally_revoked_recipient_gets_no_entry_in_v8() {
+    // A címzett visszavonta a saját identitását, a küldő ezt importálta: a v8 út (65 címzett, tartós és
+    // előkulcsos is) semmit nem titkosít, nem marad kimenet, és a hiba megnevezi a visszavont identitást.
+    use crate::phase0_tests::{keystore_available, KEYSTORE_LOCK};
+    if !keystore_available() {
+        return; // a visszavonási lista pecsétje a kulcstárat használja
+    }
+    let _g = KEYSTORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let e = env();
+    let rev = e.dir().join("R.2brevoke");
+    super::export_revocation_with(&e.r_dev, Credential::Unlocked(&e.r), "laptop stolen", &rev).unwrap();
+    let (v, _) = super::import_revocation(&e.s_dev, &rev).unwrap();
+    let r_fp = e.r_bundle.fingerprint().unwrap();
+    assert_eq!(v.fingerprint, r_fp);
+    let f = fakes(64);
+    let input = e.input(2000);
+    let check = |res: Result<PathBuf>, out_dir: &Path| {
+        let msg = format!("{:#}", res.unwrap_err());
+        assert!(msg.contains("has been revoked by its owner") && msg.contains(&r_fp[..8]), "{msg}");
+        assert!(msg.contains("laptop stolen"), "the sender sees the owner's reason: {msg}");
+        assert_eq!(fs::read_dir(out_dir).unwrap().count(), 0, "no file, no entry for anybody");
+    };
+    // Tartós bejegyzések: a szokásos belépési pont (65 → v8) és a v8 író közvetlenül.
+    let mut contacts = fake_contacts(&f);
+    contacts.push(e.r_contact());
+    assert!(needs_v8(&e.s_dev, &contacts, false));
+    let out = e.dir();
+    check(
+        encrypt_for_contacts_to_with(&input, &e.s_dev, Credential::Unlocked(&e.s), &contacts, false, "S", false, true, Some(&out)),
+        &out,
+    );
+    let out = e.dir();
+    let r = V8Recipients { contacts: &contacts, include_self: false, prekeys: &[], group: None, directory_version: 0 };
+    check(encrypt_v8_with(&input, &e.s_dev, Credential::Unlocked(&e.s), &r, "S", false, true, Some(&out)), &out);
+    // Előkulcsos bejegyzések (65 → v8): a visszavont identitás előkulcsa sem kap bejegyzést.
+    let mut targets = fake_prekeys(&f);
+    targets.push(e.r_prekey());
+    let out = e.dir();
+    check(encrypt_forward_secret_with(&input, &e.s_dev, Credential::Unlocked(&e.s), &targets, "S", true, Some(&out)), &out);
+    // A visszavont címzett nélkül a küldés megy, és R-nek nincs bejegyzése.
+    let ok = e.enc(&input, &fake_contacts(&f), false, &[]).unwrap();
+    assert_eq!(parse(&fs::read(&ok).unwrap()).unwrap().n, 64);
+    assert!(e.dec_r(&ok).is_err());
+}

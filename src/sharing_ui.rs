@@ -541,9 +541,15 @@ impl App {
             } else if !c.verified {
                 label.push_str("  (not verified)");
             }
-            let revoked = self.revoked_fps.contains(&c.fingerprint);
+            let mut revoked = self.revoked_fps.contains(&c.fingerprint);
             if revoked {
                 label.push_str("  (REVOKED)");
+            } else if let Some(reason) = self.srv.org_withdrawn.get(&c.fingerprint) {
+                // A cégkönyvtár visszavonta (letiltott dolgozó, visszavont eszköz): nem jelölhető ki.
+                label.push_str(&format!("  (removed from the company directory: {reason})"));
+                revoked = true;
+            }
+            if revoked {
                 selected = false;
                 self.selected_contacts.remove(&c.fingerprint);
             }
@@ -601,6 +607,72 @@ impl App {
 mod tests {
     use super::*;
     use crate::phase0_tests::{keystore_available, KEYSTORE_LOCK};
+
+    /// Egy képkocka kirajzolása nagy képernyőn, és a ténylegesen kirajzolt szövegek összefűzve
+    /// (a kirajzolási tesztek ezzel ellenőrzik, hogy egy figyelmeztetés valóban megjelenik).
+    pub(crate) fn drawn_text(app: &mut App, draw: impl Fn(&mut App, &mut egui::Ui)) -> String {
+        fn collect(shape: &egui::Shape, out: &mut String) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    out.push_str(t.galley.text());
+                    out.push('\n');
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 20000.0))),
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| draw(app, ui));
+        });
+        let mut text = String::new();
+        for s in &out.shapes {
+            collect(&s.shape, &mut text);
+        }
+        text
+    }
+
+    /// Kulcstár nélküli névjegy a választó tesztjeihez (a bundle-t a választó nem dekódolja).
+    pub(crate) fn plain_contact(i: usize) -> Contact {
+        Contact {
+            fingerprint: format!("{i:064x}"),
+            label: format!("friend {i}"),
+            bundle: crate::sharing::PublicBundle {
+                x25519_b64: String::new(),
+                ml_kem_b64: String::new(),
+                ed25519_b64: String::new(),
+                ml_dsa_b64: String::new(),
+            },
+            verified: true,
+            added_unix: 0,
+            mailbox: None,
+            mailbox_unix: 0,
+            org: None,
+        }
+    }
+
+    /// A cégkönyvtár által visszavont névjegy a választóban látszik, okkal, és nem marad kijelölve.
+    #[test]
+    fn picker_marks_withdrawn_company_contacts() {
+        let mut app = App::default();
+        app.contacts = (0..3).map(plain_contact).collect();
+        app.contacts[1].org = Some("ab".repeat(32));
+        for c in &app.contacts {
+            app.selected_contacts.insert(c.fingerprint.clone());
+        }
+        let text = drawn_text(&mut app, |app, ui| app.contact_picker_ui(ui));
+        assert!(!text.contains("removed from the company directory"), "{text}");
+        let fp = app.contacts[1].fingerprint.clone();
+        app.srv.org_withdrawn.insert(fp.clone(), "disabled".into());
+        let text = drawn_text(&mut app, |app, ui| app.contact_picker_ui(ui));
+        assert!(text.contains("friend 1  (removed from the company directory: disabled)"), "{text}");
+        assert!(!app.selected_contacts.contains(&fp), "a withdrawn contact cannot stay selected");
+        assert_eq!(app.selected_contacts.len(), 2);
+    }
 
     fn run_frame(app: &mut App) {
         let ctx = egui::Context::default();

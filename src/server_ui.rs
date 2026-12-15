@@ -100,6 +100,8 @@ pub(crate) struct ServerUi {
     pub(crate) policy: crate::mailbox::EffectivePolicy,
     /// Melyik házirend-változat alapértékeit vettük már át (változat, szigorú-e).
     policy_applied: Option<(u64, bool)>,
+    /// A cégkönyvtár által visszavont identitások (ujjlenyomat → ok); a választóban nem jelölhetők ki.
+    pub(crate) org_withdrawn: std::collections::HashMap<String, String>,
 }
 
 impl ServerUi {
@@ -144,6 +146,7 @@ impl Default for ServerUi {
             totp_code: String::new(),
             policy: Default::default(),
             policy_applied: None,
+            org_withdrawn: Default::default(),
             totp_setup: None,
         }
     }
@@ -228,6 +231,7 @@ impl App {
         } else {
             OrgPeople::default()
         };
+        self.srv.org_withdrawn = crate::mailbox::org_withdrawn_fingerprints(&self.device_dir);
     }
 
     /// 3c: az érvényes házirend újraszámolása. Új házirend-változatnál az alapértékek átvétele
@@ -1310,6 +1314,12 @@ fn summarize_send(rep: &SendReport) -> String {
             } else {
                 ", or set forward secrecy to Preferred/Off"
             }
+        ));
+    }
+    if !rep.skipped_withdrawn.is_empty() {
+        parts.push(format!(
+            "NOT sent to {} (removed from the company directory; the file was not encrypted for them)",
+            rep.skipped_withdrawn.join(", ")
         ));
     }
     if let Some(p) = &rep.local_copy {
