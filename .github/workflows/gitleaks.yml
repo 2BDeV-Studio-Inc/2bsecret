@@ -1,7 +1,7 @@
 name: Secret scan (gitleaks)
 
-# A teljes git-történetet vizsgálja. Kivételek: a .gitleaks.toml csak a tests/fixtures/formats/ mappát engedi
-# (nyilvános tesztkulcsok, 3e-0), a .gitleaksignore pedig soronkénti ujjlenyomatokat tartalmaz.
+# A teljes git-történetet vizsgálja. Kivételek: a .gitleaks.toml csak a tests/fixtures/formats/[RS]/TEST-ONLY-*
+# fájlokat engedi (nyilvános tesztkulcsok, 3e-0), a .gitleaksignore pedig soronkénti ujjlenyomatokat tartalmaz.
 # Minden rögzítve van: a checkout commit-SHA-val, a gitleaks a konténer-image digestjével; helyben ugyanez a
 # docker-parancs fut a repó gyökeréből. A gitleaks-action-t szervezeti fióknál csak
 # licenckulccsal lehetne használni, ezért a CI közvetlenül a rögzített image-et futtatja.

@@ -1,4 +1,4 @@
-# gitleaks beállítás. Az alapszabályok érvényesek; egyetlen kivétel a 3e-0 tesztvektorok mappája.
+# gitleaks beállítás. Az alapszabályok érvényesek; egyetlen kivétel a 3e-0 tesztvektorok TEST-ONLY kulcsfájljai.
 title = "2BSecret gitleaks config"
 
 [extend]
@@ -6,8 +6,10 @@ useDefault = true
 
 # Az útvonal a repó gyökeréhez képest értendő: `gitleaks git .` és `gitleaks dir .` a gyökérből (CI: .github/workflows/gitleaks.yml).
 # Abszolút úttal (`dir /repo`) a minta NEM illeszkedik, és a fixture-ök is jelzést adnak.
+# Csak a `TEST-ONLY-` kezdetű fájlok kapnak engedélyt (2026-12-15): a mappa többi fájljában (identity.json, manifest,
+# .2brecip, README) és minden új fájlban egy titok továbbra is hibát ad.
 [allowlist]
-description = "Szándékosan nyilvános TESZTKULCSOK a rögzített v5/v6/v7 vektorokhoz (tests/fixtures/formats, 3e-0); valódi adatra soha."
+description = "Szándékosan nyilvános TESZTKULCSOK a rögzített v5/v6/v7 vektorokhoz (tests/fixtures/formats/*/TEST-ONLY-*, 3e-0); valódi adatra soha."
 paths = [
-  '''^tests/fixtures/formats/''',
+  '''^tests/fixtures/formats/[RS]/TEST-ONLY-[A-Z-]+\.(hex|json)$''',
 ]
