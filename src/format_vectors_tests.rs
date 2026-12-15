@@ -24,10 +24,10 @@ const IDENTITY_MARKER: &str = "TEST-VECTOR-ONLY: no wrapped key here; the raw te
 /// cseréje, ami a diffben látszik. Ne frissítsd a v8 (3e) munka közben.
 const PINNED: &[(&str, &str)] = &[
     // PINNED-BEGIN
-    ("R/TEST-ONLY-PREKEYS.json", "950ec889b73988db9d2b34c987300224fd7582e42acbd1ed2ea0e71fbae9ec4a"),
-    ("R/TEST-ONLY-SECRET.hex", "bc918f5944f525574802ec21efd7182cc7863cbeb72d2decce4b048c0312e296"),
+    ("R/TEST-ONLY-PREKEYS.json", "950ec889b73988db9d2b34c987300224fd7582e42acbd1ed2ea0e71fbae9ec4a"), // gitleaks:allow (fájl SHA-256-ja, nem titok)
+    ("R/TEST-ONLY-SECRET.hex", "bc918f5944f525574802ec21efd7182cc7863cbeb72d2decce4b048c0312e296"), // gitleaks:allow (fájl SHA-256-ja, nem titok)
     ("R/identity.json", "0a3e2bd720ba17f8b13f5a1faf104aff6e938f2b29e1fc83832eb45557a15b45"),
-    ("S/TEST-ONLY-SECRET.hex", "6a128c0a0d6e55bb249ad86a0536e43b3a93bcaffe624ee7757e37bfa8c77be6"),
+    ("S/TEST-ONLY-SECRET.hex", "6a128c0a0d6e55bb249ad86a0536e43b3a93bcaffe624ee7757e37bfa8c77be6"), // gitleaks:allow (fájl SHA-256-ja, nem titok)
     ("S/identity.json", "1c911f702543ace6bc3fa6ec1ea8b5f976a8054f08f828b3680e71df1de564aa"),
     ("manifest.json", "a2719ad7b3f42b04a4c578f64b534f0620daaa40a34641df5985c2872058b146"),
     ("v5-1.2brecip", "80225a9b682ec09b850508e46e265331124a5d4fb2c240085bd649374c8f4304"),

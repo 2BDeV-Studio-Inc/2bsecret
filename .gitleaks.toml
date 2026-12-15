@@ -4,6 +4,8 @@ title = "2BSecret gitleaks config"
 [extend]
 useDefault = true
 
+# Az útvonal a repó gyökeréhez képest értendő: `gitleaks git .` és `gitleaks dir .` a gyökérből (CI: .github/workflows/gitleaks.yml).
+# Abszolút úttal (`dir /repo`) a minta NEM illeszkedik, és a fixture-ök is jelzést adnak.
 [allowlist]
 description = "Szándékosan nyilvános TESZTKULCSOK a rögzített v5/v6/v7 vektorokhoz (tests/fixtures/formats, 3e-0); valódi adatra soha."
 paths = [

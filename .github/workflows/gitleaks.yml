@@ -1,0 +1,33 @@
+name: Secret scan (gitleaks)
+
+# A teljes git-történetet vizsgálja. Kivételek: a .gitleaks.toml csak a tests/fixtures/formats/ mappát engedi
+# (nyilvános tesztkulcsok, 3e-0), a .gitleaksignore pedig soronkénti ujjlenyomatokat tartalmaz.
+# Minden rögzítve van: a checkout commit-SHA-val, a gitleaks a konténer-image digestjével; helyben ugyanez a
+# docker-parancs fut a repó gyökeréből. A gitleaks-action-t szervezeti fióknál csak
+# licenckulccsal lehetne használni, ezért a CI közvetlenül a rögzített image-et futtatja.
+
+on:
+  push:
+    branches: [main, phase3e]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  gitleaks:
+    name: gitleaks (full history)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: gitleaks v8.28.0 (image pinned by digest)
+        run: |
+          docker run --rm --network none \
+            --user "$(id -u):$(id -g)" \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0='*' \
+            -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo \
+            ghcr.io/gitleaks/gitleaks@sha256:cdbb7c955abce02001a9f6c9f602fb195b7fadc1e812065883f695d1eeaba854 \
+            git . --config .gitleaks.toml --redact --no-banner --exit-code 1
