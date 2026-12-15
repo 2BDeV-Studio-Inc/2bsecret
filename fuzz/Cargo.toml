@@ -86,3 +86,10 @@ path = "fuzz_targets/admin_formats.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "groups_doc"
+path = "fuzz_targets/groups_doc.rs"
+test = false
+doc = false
+bench = false

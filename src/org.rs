@@ -24,6 +24,10 @@ use std::collections::HashSet;
 #[path = "org_policy.rs"]
 pub mod policy;
 
+// 3e-2: aláírt csoportlista (`OrgGroups v1`), külön dokumentum.
+#[path = "org_groups.rs"]
+pub mod groups;
+
 const ORG_KEY_FORMAT: &str = "2bsecret-org-key";
 const ORG_KEY_VERSION: u32 = 1;
 const SNAPSHOT_FORMAT: &str = "2bsecret-org-snapshot";
