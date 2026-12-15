@@ -563,6 +563,37 @@ kihagyottak, változatok, feltöltési mennyiség) és a címzett oldali „Csop
    egybejegyzéses fejléc belefér; a többbejegyzéses ágakat a proptestek és a módosítás-tesztek fedik.
 3. **3e-2:** a csoportlista (dokumentum, `groups-v1`, `GroupsGet`, `AdminPublishGroups`, `FetchPrekeys`), a küldés
    (eszközszám, feltöltési mennyiség, `max_file_mb`) és a felület. Megállás.
+   **KÉSZ 2026-12-15** (`phase3e` ág). Kód: `src/org_groups.rs` (`org::groups`: dokumentum, ellenőrzés, szerkesztés,
+   tesztek `src/org_groups_tests.rs`), `src/server_org.rs` (`groups.json`, `groups.version`, helyi és távoli
+   közzététel, újraaláírás a könyvtárral, a törölt dolgozók kihagyása), `src/server.rs` (`GroupsGet`, `FetchPrekeys`),
+   `src/server_admin.rs` (`AdminPublishGroups`, Ú), CLI `org groups …`, kliens `src/mailbox.rs` (`org.json` 3,
+   `sync_org_groups`, `resolve_group`, `send_to_group_with`, kötegelt előkulcs), felület (`server_ui.rs`: választó,
+   megerősítés, „Group: …” sor; `staff_ui.rs`: közös csoportszerkesztő; `remote_admin_ui.rs`,
+   `mailbox_remote_admin.rs`), fuzz-cél `groups_doc`, `docs/SCALING.md` sorok (`groups.json`, `groups.version`,
+   `FetchPrekeys`). Tesztek: a dokumentum korlátai (128/129 csoport és tag, ismétlődés, 1 MiB), aláírás, gyökér,
+   ismeretlen mező és formátum; szerver: helyi közzététel, újraaláírás, kihagyás, `GroupsGet`; `FetchPrekeys`
+   (kötegek, hiányzó, kvóta, szabályok); távoli közzététel (Ú, hamis, idegen tag, régi, vegyes, csempészett lista a
+   könyvtárral), a távoli panel végponttól végpontig; kliens kulcstárral: szinkron, hibák (visszalépés, azonos
+   változat más tartalommal, hamis aláírás, bejelentett változat eltérése), az utolsó érvényes megmarad, a soha
+   érvényest nem kapott eszköz nem küldhet csoportnak, elavulás, `org.json` 2 → 3, a 6.4 négy esete, `max_file_mb`
+   a titkosítás előtt, kötegelt előkulcs valódi küldésben; v8: 256 megy, 257 a valódi számokkal elutasítva (kimenet
+   és átmeneti fájl nélkül), a csoport-metaadat oda-vissza, 64 alatt v6 csoportnév nélkül; kirajzolás (választó,
+   megerősítés, 256 fölött nincs küldőgomb, jelölők, a helyi panel szerkesztője).
+   Fuzz (`groups_doc`, 331 s, `-rss_limit_mb=2048`, `-timeout=5`): 6,05 millió futás, nincs összeomlás és nincs
+   időtúllépés, memóriacsúcs 554 MB.
+   Eltérések, mind a felülvizsgálathoz:
+   * A v6 olvasó kimenete (`V6Outcome`) két új mezőt kapott (`group`, `directory_version`; v6/v7-nél `None` és 0).
+     A v5/v6/v7 kód logikája nem változott, csak a kimenet szerkezete.
+   * `sharing.rs`: `needs_v8` újraexportálva (`pub(crate)`), és új `encrypted_size_estimate` (felső becslés a
+     `max_file_mb` előzetes ellenőrzéséhez és a feltöltési mennyiséghez). Ez új kód a `sharing.rs`-ben, nem a v6-é.
+   * Előre-titkosság *Preferred* módban a csoportos küldés is két fájlt ír (előre-titkos és tartós kulcsos), nem egy
+     vegyes v8-at, ahogy az egyéni küldés. Mindkettő 64 fölött v8, a csoport-metaadattal.
+   * Ha egy tag kimaradt (letiltott, visszavont, nincs eszköze), az eredeti fájl biztonságos törlés mellett is
+     megmarad (a küldő dönt).
+   * A felület szövege angol (*Group: …, as stated by the sender*), mint az app többi része.
+   * A 6.4/3 újraküldési ajánlat: a küldés után a kliens helyben (hálózat nélkül) újra feloldja a csoportot, és csak
+     azokat nevezi meg, akiknek új eszköze került a körbe; gombot nem ad, a felhasználó újra küld.
+   * A csoportszerkesztő aláírás előtti összefoglalója új csoportnál a tagok nevét is kiírja (nem csak a számukat).
 4. **3e-3:** szerveroldali szétosztás (4e/2), a `docs/SCALING.md` sorával. Megállás.
 
 ---

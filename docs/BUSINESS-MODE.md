@@ -670,3 +670,86 @@ Minden módosítás után a panel frissít (három olvasó kérés), és 60 más
   önmagán; szerepkör; sebességkorlát a tömeges kilépés szövegével; házirend; a kulcs 5 perc után zárol; a szerverre
   visszakerült kulcs → letiltott; member eszközzel semmi.
 
+
+# 3. fázis, 3e-2: csoportok
+
+A dolgozók egy lépésben küldhetnek fájlt egy névvel ellátott csoportnak (pl. „Pénzügy”). A tervet a
+`docs/PHASE3E-V8-PLAN.md` 4d, 4e és 6. része írja le; itt a működés és a kezelés.
+
+## A csoportlista
+
+* `groups.json` a szerver adatkönyvtárában: a cégkulccsal aláírt dokumentum (tartomány `2BSecret-OrgGroups-v1`),
+  saját, **szigorúan növekvő** változattal; a `groups.version` a szerver felső vízjele. Legfeljebb 128 csoport,
+  csoportonként legfeljebb 128 tag (dolgozó-azonosító), a név legfeljebb 64 karakter, kis- és nagybetűre
+  érzéketlenül egyedi. Mérete legfeljebb 1 MiB.
+* A szerver minden könyvtár-újraaláíráskor (jóváhagyás, visszavonás, közzététel, házirend) a csoportlistát is újra
+  aláírja, változatlan tartalommal, új változatszámmal. A közben törölt dolgozók ekkor kikerülnek a tagok közül.
+* A csoport tagjai dolgozók, nem eszközök: a küldés a tag minden érvényes tanúsítványú eszközének megy.
+
+## Kezelés
+
+* Parancssor: `twobsecret-server --dir D org groups` (lista eszközszámmal), `org groups add NÉV`,
+  `org groups rename CSOPORT ÚJNÉV`, `org groups remove CSOPORT`, `org groups add-member CSOPORT DOLGOZÓ…`,
+  `org groups remove-member CSOPORT DOLGOZÓ…`. A
+  dolgozó névvel vagy azonosítóval adható meg. Aláírás előtt kiírja a változásokat és az eszközszámot, `y/N`
+  kérdést tesz fel (`--yes` nélkül), a jelszót bekéri (`--password-file`, `--org-key FILE` is).
+* Helyi panel (`twobsecret-admin --dir`), *Company groups*: lista „név: N tag, M eszköz” formában, szerkesztés
+  (felvétel, átnevezés, törlés, tag hozzáadása és elvétele), aláírás előtti összefoglaló a nevekkel, aláírás az
+  admin jelszóval.
+* Távoli panel (`twobsecret-admin --server`), *Company groups*: a lista gombra töltődik be (a közzététel bemenetével
+  együtt, ami a teljes könyvtárat is hozza), a panel a saját horgonnyal ellenőrzi. Aláírás csak a helyben feloldott
+  cégkulccsal, a közzététel (`AdminPublishGroups`) **magas kockázatú (Ú): minden kéréshez új TOTP-kód**. A hibás
+  kód a munkamenetet is lezárja, ahogy a 3d-3 többi Ú műveleténél.
+* Mindhárom figyelmeztet, ha egy csoport tagjainak 252-nél több eszköze van: a küldő saját eszközeivel együtt a
+  küldés átlépheti a 256 címzettes korlátot, és a program elutasítja.
+
+## Ellenőrzés (fail-closed)
+
+* A szerver csak olyan listát fogad el (helyben és távolról), amelynek minden tagja a `staff.json` dolgozója, és a
+  változata nagyobb a mostaninál. Távolról ezen felül: a cégkulccsal aláírt, egy óránál frissebb. A könyvtár távoli
+  újraaláírásával csak a mostani lista (a törölt dolgozók nélkül) mehet, más tartalom csak `AdminPublishGroups`-szal.
+* A kliens (`GroupsGet { since }`, képesség `groups-v1`) elutasítja a régebbit, az azonos változatút eltérő
+  tartalommal, az idegen kulccsal aláírtat, az ismeretlen mezőjűt és az ismeretlen formátumút. Ilyenkor az utolsó
+  érvényes lista marad, a hiba a Server fülön látszik. Ha még soha nem volt érvényes lista, **csoportnak nem lehet
+  küldeni**; egyéni küldés működik.
+* Elavulás (a könyvtár `max_age_secs` szerint): figyelmeztetés és megerősítés a küldés előtt, elutasítás nincs.
+* `org.json` `version 3` (új mezők: `groups_version`, `groups`, `groups_fault`), a pecsét alatt. A 2-es (és az 1-es)
+  állapotot a program betöltéskor átveszi. **Egyirányú**, mint a 3c-nél.
+
+## Küldés csoportnak
+
+A Files fülön (vállalati módban) a *Send to a company group* rész: csoport kiválasztása, majd *Send selected file to
+the … group…*. A program:
+
+1. szinkronizálja a könyvtárat, a házirendet és a csoportlistát (ha nem sikerül, a helyi állapottal megy tovább, és
+   ezt kiírja);
+2. **egyszer feloldja a címzettkört**: tagok → érvényes tanúsítványú eszközök, + a küldő többi eszköze,
+   ujjlenyomat szerint ismétlés nélkül, a helyben visszavont identitások nélkül. A letiltott, visszavont vagy
+   jóváhagyott eszköz nélküli tagot kihagyja, és név szerint, okkal kiírja;
+3. megerősítést kér: darabszám, kihagyott tagok, a csoportlista és a könyvtár változata, a teljes feltöltési
+   mennyiség (becsült fájlméret × postaládák száma). 1 GiB fölött és elavult listánál külön jelölőnégyzet kell. Ha
+   a cég fájlméret-korlátját (`max_file_mb`) a titkosított fájl átlépné, a küldés nem indul;
+4. **256 címzett fölött nem küld**: a hibaüzenet a valódi számokat mondja (tagok, eszközök, a saját eszközök, összesen)
+   és a legtöbb eszközzel rendelkező tagokat;
+5. egyszer titkosít (64 címzett fölött v8, a csoport nevével és a két változatszámmal a lezárt metaadatban), és
+   postaládánként feltölt. Az előkulcsokat egy kapcsolaton, kötegben kéri le (`FetchPrekeys`, legfeljebb 256).
+
+Ha közben új lista vagy könyvtár érkezik, az a folyamatban lévő küldést nem változtatja meg. Akit közben letiltottak,
+annak a feltöltése elbukik (a jelentésben hiba, a titkosított példány a forrás mellett marad); akit közben kivettek
+a csoportból, de aktív, megkapja; akit közben felvettek, nem kapja meg, és a jelentés név szerint felajánlja az
+újraküldést. Ha egy tag kimaradt, az eredeti fájl akkor sem törlődik, ha a biztonságos törlés be volt kapcsolva.
+
+A címzett a visszafejtés után a „Group: …” sort látja (*as stated by the sender*): a csoportnevet és a változatokat
+a feladó írta alá, a cég nem.
+
+## Előre-titkosság csoportnál
+
+*Preferred* módban az előkulccsal rendelkező eszközök előre-titkos fájlt kapnak, a többiek egy külön, tartós kulcsos
+fájlt (két fájl, nem egy vegyes). *Required* módban az előkulcs nélküli eszköz kimarad, és a jelentés kiírja.
+
+## Régebbi szerver és kliens
+
+* `groups-v1` nélküli szerver: a kliens nem kér csoportlistát, a csoportos küldés nem érhető el. A kötegelt
+  előkulcs-lekérés helyett eszközönként kér.
+* 0.8.x kliens: a v8 fájlt nem nyitja meg (64-nél több címzett), lásd `SECURITY.md`. 64 címzettig a csoportos küldés
+  is v6/v7 fájlt ír, csoportnév nélkül.

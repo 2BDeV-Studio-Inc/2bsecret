@@ -160,6 +160,10 @@ A gyökér által aláírt, a címtár-pillanatképben terjesztett beállításo
 a szerver kényszeríti, amit tud (kvóta, megőrzés, feltöltési jog). Dokumentáld: a házirend becsületes klienseket köt, nem DLP.
 
 ### 3.4 Csoportok
+**[KÉSZ: 3e-2 2026-12-15, `phase3e` ág]** Aláírt csoportlista (`groups.json`, szigorúan növekvő változat, fail-closed),
+tagság a cégkönyvtárral összevetve, csoportmódosítás Ú szinten (távolról új kód), v8 fájl 64 címzett fölött (legfeljebb
+256), kötegelt előkulcs-lekérés. Eltérés a lenti első ponttól: a tagság nem a pillanatképben, hanem külön aláírt
+dokumentumban van (mint a házirend). Részletek: `docs/BUSINESS-MODE.md` (3e-2), `docs/PHASE3E-V8-PLAN.md` 7.4.
 - Névvel ellátott csoport (pl. "Pénzügy"), tagjai dolgozók; a tagságot a gyökér írja alá a pillanatképben (a szerver nem módosíthatja).
 - Küldés csoportnak: a küldés pillanatában érvényes tagok minden érvényes eszközére. A v6 jelenleg legfeljebb 64 címzettet enged
   (5 eszköz/dolgozó mellett ez kb. 12 dolgozó). Teendő: **új v8 formátum** magasabb korláttal (javasolt 256 címzett), a fejlécméret-korlát

@@ -142,7 +142,14 @@ Plan: `docs/PHASE3-PLAN.md`. Stop points: report after each part; permission mat
   `encrypt_v8_with` forces v8 for any count; >256 = error with the number, no output. Reader: `decrypt_v6_with`
   dispatches version 8; header cap 371 536 exactly, alloc only after the formula matches. `forward_secret` comes
   from the header (all entries 0x02). Timing (i3-1005G1): 256 seal 34 ms, worst trial 28 ms, verify_prekey 75 ms.
-  f1 = (i), f2 = (i) decided 2026-12-15. Next: 3e-2 (groups) only after owner approval.
+  f1 = (i), f2 = (i) decided 2026-12-15.
+  3e-2 DONE 2026-12-15 (branch `phase3e`): `src/org_groups.rs` (`org::groups`), signed `groups.json` (domain
+  `2BSecret-OrgGroups-v1`, strictly increasing, `groups.version` high-water), re-signed with every directory re-sign
+  (removed staff pruned), members must be in `staff.json`; cap `groups-v1`, ops `GroupsGet { since }`, `FetchPrekeys`
+  (≤256, batch), `AdminPublishGroups` (Ú); CLI `org groups …`; client `org.json` v3, `resolve_group` once per send,
+  `send_to_group_with` (>256 refused with real numbers, `max_file_mb` before encrypting); group name in v8 is
+  sender-signed only. UI: Files tab group picker + confirmation; group editor shared by both admin panels
+  (`staff_ui::groups_editor`). Fuzz `groups_doc`. Next: 3e-3 (server-side fan-out) only after owner approval.
 Planned: groups (new v8 format, v6 caps at 64 recipients), CSV import; phase 4 hash-chained
 metadata log, optional company recovery (Shamir), hardware keys/passkeys, root rotation tooling, packaging, threat model, SBOM.
 Recovery key for the company is OPTIONAL and must be visible in the UI when on (it breaks zero-trust).
