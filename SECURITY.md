@@ -37,7 +37,7 @@ Az alábbi verziók kapnak jelenleg biztonsági frissítéseket. Javítás mindi
 | 0.3.0                     | ❌         |
 | Python alapú alkalmazás   | ❌         |
 
-A régebbi fájlformátumok (v3–v6) olvasása a jelenlegi kliensben megmarad, de a régebbi **kliensek** már nem kapnak javítást. A 0.7.x és régebbi kliensek a v7 (előre-titkos) fájlokat nem nyitják meg.
+A régebbi fájlformátumok (v3–v6) olvasása a jelenlegi kliensben megmarad, de a régebbi **kliensek** már nem kapnak javítást. A 0.7.x és régebbi kliensek a v7 (előre-titkos) fájlokat nem nyitják meg. **A 64-nél több címzettnek szóló fájlhoz (v8 formátum) 0.9.0 vagy újabb kell:** a 0.8.x kliens nem nyitja meg (hibát ad, kimenet nélkül), ezért a küldő felülete személyes módban 64 címzett fölött figyelmeztet.
 
 ## Sérülékenység jelentése
 
@@ -192,7 +192,7 @@ The following versions currently receive security updates. Fixes are made on the
 | 0.3.0                     | ❌         |
 | Python-based application  | ❌         |
 
-The current client keeps reading the older file formats (v3–v6), but older **clients** no longer receive fixes. Clients 0.7.x and older cannot open v7 (forward-secret) files.
+The current client keeps reading the older file formats (v3–v6), but older **clients** no longer receive fixes. Clients 0.7.x and older cannot open v7 (forward-secret) files. **Files for more than 64 recipients (format v8) need 0.9.0 or newer:** 0.8.x clients cannot open them (they show an error and write no output), so in personal mode the sender's app warns above 64 recipients.
 
 ## Vulnerability Reporting
 
