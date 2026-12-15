@@ -4,7 +4,7 @@ _English below!_
 
 A 2BSecret egy offline, címzetthez kötött (zero-trust) fájltitkosító: az egyik eszköz egy kiválasztott másik eszköznek titkosít egy fájlt, és csak az az eszköz tudja visszafejteni. Szerver nélkül, kézi fájlátadással is működik; ha kényelmesebb, a fájl egy **saját üzemeltetésű postaláda-szerveren** keresztül is eljuttatható, **előre-titkosággal** (a szerver csak átlátszatlan, titkosított bájtokat lát).
 
-> **Állapot:** 0.8.x (a legutóbbi kiadás: 0.8.5). A program belső átvilágításon és fuzzoláson átesett (lásd a [SECURITY.md](SECURITY.md) fájlt), de **külső, független biztonsági audit és formális protokollmodell még nincs.** Ne használd olyan helyzetben, ahol egy esetleges hiba életveszélyt vagy jogi következményt jelentene, amíg ez nem történt meg.
+> **Állapot:** 0.8.x (a legutóbbi kiadás: 0.8.6). A program belső átvilágításon és fuzzoláson átesett (lásd a [SECURITY.md](SECURITY.md) fájlt), de **külső, független biztonsági audit és formális protokollmodell még nincs.** Ne használd olyan helyzetben, ahol egy esetleges hiba életveszélyt vagy jogi következményt jelentene, amíg ez nem történt meg.
 
 **Letöltés:**
 
@@ -395,7 +395,7 @@ cargo test --release --locked
 * Az `ml-kem` és `ml-dsa` crate-ek állapotának folyamatos követése, `cargo audit` a kiadások előtt.
 
 ## 🛡️ Biztonsági bejelentés és licenc
-Biztonsági hibát **ne nyilvános issue-ban** jelents: lásd a [SECURITY.md](SECURITY.md) fájlt (e-mail: info@2bdevon.top, vagy GitHub privát advisory). Támogatott verzió: 0.8.4 és újabb (legutóbb 0.8.5). **A 0.8.2 és 0.8.3 kiadások frissítési aláíró kulcsa kiszivárgott, lásd a [SECURITY.md](SECURITY.md) fájlt; frissíts 0.8.5-re.**
+Biztonsági hibát **ne nyilvános issue-ban** jelents: lásd a [SECURITY.md](SECURITY.md) fájlt (e-mail: info@2bdevon.top, vagy GitHub privát advisory). Támogatott verzió: 0.8.4 és újabb (legutóbb 0.8.6). **A 0.8.2 és 0.8.3 kiadások frissítési aláíró kulcsa kiszivárgott, lásd a [SECURITY.md](SECURITY.md) fájlt; frissíts 0.8.5-re vagy újabbra.**
 
 Licenc: MIT (lásd a [LICENSE](LICENSE) fájlt), © 2026 2BDeV Studio Inc.
 
@@ -407,7 +407,7 @@ Licenc: MIT (lásd a [LICENSE](LICENSE) fájlt), © 2026 2BDeV Studio Inc.
 
 2BSecret is an offline, recipient-locked (zero-trust) file encryptor: one device encrypts a file for a chosen other device, and only that device can decrypt it. It works without any server, by handing files over manually; if that is more convenient, the file can also travel through a **self-hosted mailbox server**, with **forward secrecy** (the server only ever sees opaque, encrypted bytes).
 
-> **Status:** 0.8.x (latest release: 0.8.5). The program has been through an internal review and fuzzing (see [SECURITY.md](SECURITY.md)), but there is **no external, independent security audit and no formal protocol model yet.** Do not rely on it where a failure could endanger lives or carry legal consequences until that has happened.
+> **Status:** 0.8.x (latest release: 0.8.6). The program has been through an internal review and fuzzing (see [SECURITY.md](SECURITY.md)), but there is **no external, independent security audit and no formal protocol model yet.** Do not rely on it where a failure could endanger lives or carry legal consequences until that has happened.
 
 **Download:**
 
@@ -796,6 +796,6 @@ cargo test --release --locked
 * Keep tracking the state of the `ml-kem` and `ml-dsa` crates; run `cargo audit` before releases.
 
 ## 🛡️ Security reports and license
-Please **do not report security bugs in a public issue**: see [SECURITY.md](SECURITY.md) (email: info@2bdevon.top, or a GitHub private advisory). Supported versions: 0.8.4 and later (latest 0.8.5). **The update-signing key of the 0.8.2 and 0.8.3 releases leaked, see [SECURITY.md](SECURITY.md); please update to 0.8.5.**
+Please **do not report security bugs in a public issue**: see [SECURITY.md](SECURITY.md) (email: info@2bdevon.top, or a GitHub private advisory). Supported versions: 0.8.4 and later (latest 0.8.6). **The update-signing key of the 0.8.2 and 0.8.3 releases leaked, see [SECURITY.md](SECURITY.md); please update to 0.8.5 or newer.**
 
 License: MIT (see the [LICENSE](LICENSE) file), © 2026 2BDeV Studio Inc.
