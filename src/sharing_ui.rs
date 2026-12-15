@@ -15,6 +15,17 @@ enum UnknownChoice {
     Cancel,
 }
 
+/// 3e-2: a címzett oldali „Group: …” sor egy v8 fájlhoz, amely csoportnak ment. A név csak a küldő
+/// aláírt állítása (a fejlécben), a cég nem írta alá.
+pub(crate) fn group_line(out: &V6Outcome) -> Option<String> {
+    out.group.as_ref().map(|g| {
+        format!(
+            "Group: {} (as stated by the sender; group list version {}, directory version {})",
+            g.name, g.groups_version, out.directory_version
+        )
+    })
+}
+
 fn short_fp(fp: &str) -> String {
     format_fingerprint(&fp[..fp.len().min(16)])
 }
@@ -90,7 +101,7 @@ impl App {
         });
     }
 
-    /// A v6/v7 visszafejtés eredményének feldolgozása (a háttérművelet végén).
+    /// A v6/v7/v8 visszafejtés eredményének feldolgozása (a háttérművelet végén).
     pub(crate) fn finish_decrypt_v6(&mut self, res: Result<V6Outcome>) {
         match res {
             Ok(out) => {
@@ -107,6 +118,9 @@ impl App {
                     ),
                 };
                 self.status = format!("Decrypted to: {} | {}", out.path.display(), who);
+                if let Some(g) = group_line(&out) {
+                    self.status.push_str(&format!(" | {g}"));
+                }
                 if self.revoked_fps.contains(&out.sender.fingerprint) {
                     self.status.push_str(" | WARNING: the sender's key has been REVOKED by its owner — the file may come from a lost or compromised device");
                 }

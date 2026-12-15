@@ -1438,3 +1438,116 @@ fn locally_revoked_recipient_gets_no_entry_in_v8() {
     assert_eq!(parse(&fs::read(&ok).unwrap()).unwrap().n, 64);
     assert!(e.dec_r(&ok).is_err());
 }
+
+// ───────────────────────── 3e-2: csoportos küldés (4d) ─────────────────────────
+
+/// Egy feloldott csoport kézzel (a feloldást a `mailbox` tesztjei fedik): a tagok eszközei a
+/// megadott névjegyek, sorban `per_member` eszközönként.
+fn resolution(name: &str, contacts: Vec<Contact>, per_member: &[usize], own_other: usize) -> crate::mailbox::GroupResolution {
+    let members = per_member
+        .iter()
+        .enumerate()
+        .map(|(i, d)| crate::mailbox::GroupMember { name: format!("Tag {i:03}"), devices: *d })
+        .collect();
+    crate::mailbox::GroupResolution {
+        group: GroupRefV8 { id: random_hex_id(), name: name.to_string(), groups_version: 42 },
+        directory_version: 7,
+        members,
+        recipients: contacts,
+        own_other_devices: own_other,
+        skipped: vec!["Kiss Ádám (disabled)".to_string()],
+        sender_is_member: true,
+        stale: false,
+    }
+}
+
+#[test]
+fn group_send_256_goes_257_is_refused_with_the_real_numbers() {
+    let e = env();
+    let f = fakes(256);
+    let input = e.input(3000);
+    let send = |g: &crate::mailbox::GroupResolution, include_self: bool| {
+        crate::mailbox::send_to_group_with(
+            &input,
+            &e.s_dev,
+            Credential::Unlocked(&e.s),
+            g,
+            include_self,
+            "S",
+            true,
+            crate::mailbox::ForwardSecrecy::Off,
+            &mut |_, _, _| {},
+            &AtomicBool::new(false),
+        )
+    };
+    let copies = || {
+        fs::read_dir(input.parent().unwrap())
+            .unwrap()
+            .filter(|d| d.as_ref().unwrap().file_name().to_string_lossy().ends_with(".2brecip"))
+            .count()
+    };
+
+    // ── 257: semmi nem titkosítódik, nincs kimenet és nincs ideiglenes fájl ──
+    let g257 = resolution("Pénzügy", fake_contacts(&f), &[128, 128], 0);
+    let err = format!("{:#}", send(&g257, true).unwrap_err());
+    assert!(err.contains("257 recipients") && err.contains("at most 256") && err.contains("Nothing was sent"), "{err}");
+    assert!(err.contains("with your own copy that makes 257"), "{err}");
+    assert_eq!(copies(), 0);
+    let outbox = e.s_dev.join("outbox");
+    assert!(!outbox.exists() || fs::read_dir(&outbox).unwrap().next().is_none(), "no staged file");
+    assert!(input.exists(), "the original stays");
+
+    // ── 256 (255 tag-eszköz + a saját példány): megy, v8, a csoport és a változatok a metaadatban ──
+    let g256 = resolution("Pénzügy", fake_contacts(&f[..255]), &[128, 127], 0);
+    assert!(g256.too_many(true).is_none());
+    let rep = send(&g256, true).unwrap();
+    // postaláda nélküli címzettek: a helyi másolat marad, az eredeti nem törlődik (kihagyott tag is van)
+    assert_eq!(rep.without_mailbox.len(), 255);
+    assert!(!rep.original_deleted && input.exists());
+    assert_eq!(rep.skipped_members, vec!["Kiss Ádám (disabled)".to_string()]);
+    assert_eq!(rep.group.as_ref().map(|(g, d)| (g.name.as_str(), g.groups_version, *d)), Some(("Pénzügy", 42, 7)));
+    let copy = rep.local_copy.unwrap();
+    let h = parse(&fs::read(&copy).unwrap()).unwrap();
+    assert_eq!(h.n, 256);
+    let out = e.dec_s(&copy).unwrap();
+    assert_eq!(out.group.as_ref().map(|g| (g.name.as_str(), g.id.as_str(), g.groups_version)), Some(("Pénzügy", g256.group.id.as_str(), 42)));
+    assert_eq!(out.directory_version, 7);
+    assert!(!out.forward_secret);
+    fs::remove_file(&copy).unwrap();
+
+    // ── 64 címzett alatt v6: a csoport neve nem kerül a fájlba (döntés c), a 0.8.x is olvassa ──
+    let small = resolution("Jog", vec![e.r_contact()], &[1], 0);
+    let rep = send(&small, true).unwrap();
+    let copy = rep.local_copy.unwrap();
+    assert_eq!(peek_file_version(&copy).unwrap(), 6, "v6 below 65 recipients");
+    let out = e.dec_r(&copy).unwrap();
+    assert_eq!((out.group, out.directory_version), (None, 0));
+    fs::remove_file(&copy).unwrap();
+
+    // ── üres csoport: nem küld ──
+    let empty = resolution("Üres", vec![], &[], 0);
+    assert!(format!("{:#}", send(&empty, false).unwrap_err()).contains("no member of the Üres group"));
+}
+
+#[test]
+fn group_too_many_text_names_the_numbers_and_the_top_members() {
+    // 4d: „A Pénzügy csoport 61 tagjának 271 eszköze van, a te másik 3 eszközöddel együtt 274 címzett.”
+    let mut per: Vec<usize> = vec![5; 27];
+    per.extend(vec![4; 34]);
+    assert_eq!((per.len(), per.iter().sum::<usize>()), (61, 271));
+    let g = resolution("Pénzügy", vec![fv::contact_for("x", fv::fake_owner().0); 274], &per, 3);
+    let t = g.too_many(false).unwrap();
+    assert!(
+        t.starts_with(
+            "The Pénzügy group's 61 member(s) have 271 device(s); with your 3 other device(s) that makes 274 recipients. \
+             One file can go to at most 256 recipients. Nothing was sent."
+        ),
+        "{t}"
+    );
+    assert!(t.contains("Members with the most devices: Tag 000 (5), Tag 001 (5), Tag 002 (5)"), "{t}");
+    // a saját példánnyal egy több
+    assert!(g.too_many(true).unwrap().contains("and your own copy that makes 275 recipients"));
+    // 256 pontosan: nincs hiba
+    let ok = resolution("Kicsi", vec![fv::contact_for("x", fv::fake_owner().0); 256], &[256], 0);
+    assert!(ok.too_many(false).is_none() && ok.too_many(true).is_some());
+}

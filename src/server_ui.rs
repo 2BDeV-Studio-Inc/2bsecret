@@ -8,6 +8,7 @@ use crate::mailbox::{
     revoke_issued_token, send_via_server_opts_with, submit_org_identity_with, sync_org_directory, ForwardSecrecy,
     Inbox, IssuedToken, OrgState, OrgSyncReport, SendReport, ServerProfile, PIN_FROM_SERVER,
     is_totp_required, totp_enroll_begin, totp_enroll_finish, totp_status, totp_verify, TotpState,
+    load_org_groups, org_group_summaries, resolve_group, send_to_group_with, GroupResolution, GroupSummary, OrgGroupsView,
 };
 use crate::proto::{is_hex_id, FileInfo, TokenInfo};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,7 +55,26 @@ enum TaskResult {
     TotpSetup(std::result::Result<(Zeroizing<String>, Zeroizing<String>), String>),
     /// A kód elfogadva (beállítás vagy belépés): a munkamenet lejárata.
     TotpDone(std::result::Result<u64, String>),
+    /// 3e-2: a csoport címzettköre a küldés előtt (szinkron után), és a szinkron hibája, ha volt.
+    GroupResolved(std::result::Result<(GroupResolution, Option<String>), String>),
 }
+
+/// 3e-2: a csoportos küldés megerősítése (6.4/3): a rögzített címzettkör, és amit a felhasználó
+/// kifejezetten elfogadott.
+pub(crate) struct GroupConfirm {
+    pub(crate) res: GroupResolution,
+    /// A küldés előtti szinkron hibája (a helyi, esetleg elavult állapottal oldottuk fel).
+    pub(crate) sync_error: Option<String>,
+    /// A kijelölt fájl mérete a feloldáskor.
+    pub(crate) file_len: u64,
+    /// Elavult könyvtár vagy csoportlista mellett: „mégis küldöm”.
+    pub(crate) stale_ok: bool,
+    /// 1 GiB fölötti teljes feltöltésnél: „igen, feltöltöm”.
+    pub(crate) big_ok: bool,
+}
+
+/// 1 GiB fölött a teljes feltöltés külön megerősítést kér (4e/3).
+pub(crate) const BIG_UPLOAD_BYTES: u64 = 1 << 30;
 
 /// Ennyi időnként frissül magától a cégkönyvtár (a „nincs változás” válasz olcsó).
 const ORG_AUTO_SYNC: Duration = Duration::from_secs(15 * 60);
@@ -102,6 +122,28 @@ pub(crate) struct ServerUi {
     policy_applied: Option<(u64, bool)>,
     /// A cégkönyvtár által visszavont identitások (ujjlenyomat → ok); a választóban nem jelölhetők ki.
     pub(crate) org_withdrawn: std::collections::HashMap<String, String>,
+    /// 3e-2: a cég csoportjai (az utoljára elfogadott lista) és az összesítésük a választóhoz.
+    pub(crate) org_groups: OrgGroupsView,
+    pub(crate) group_summaries: Vec<GroupSummary>,
+    /// 3e-2: a kiválasztott csoport azonosítója.
+    pub(crate) selected_group: Option<String>,
+    /// 3e-2: a küldés előtti megerősítés (feloldott címzettkör).
+    pub(crate) group_confirm: Option<GroupConfirm>,
+    /// 3e-2: a folyamatban lévő csoportos küldés rögzített címzettjei (csoport, ujjlenyomatok): a
+    /// jelentés ehhez képest nevezi meg az időközben felvett tagokat (6.4/3).
+    pub(crate) group_sent: Option<(String, std::collections::HashSet<String>)>,
+}
+
+/// 6.4/3: akik a küldés feloldása óta kerültek a csoportba (új eszköz a friss feloldásban), név
+/// szerint, ismétlés nélkül. Ők nem kapták meg a fájlt.
+pub(crate) fn added_since(fixed: &std::collections::HashSet<String>, fresh: &GroupResolution) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for c in &fresh.recipients {
+        if !fixed.contains(&c.fingerprint) && !out.contains(&c.label) {
+            out.push(c.label.clone());
+        }
+    }
+    out
 }
 
 impl ServerUi {
@@ -152,6 +194,11 @@ impl Default for ServerUi {
             policy: Default::default(),
             policy_applied: None,
             org_withdrawn: Default::default(),
+            org_groups: Default::default(),
+            group_summaries: Vec::new(),
+            selected_group: None,
+            group_confirm: None,
+            group_sent: None,
             totp_setup: None,
         }
     }
@@ -237,6 +284,17 @@ impl App {
             OrgPeople::default()
         };
         self.srv.org_withdrawn = crate::mailbox::org_withdrawn_fingerprints(&self.device_dir);
+        self.srv.org_groups = load_org_groups(&self.device_dir);
+        self.srv.group_summaries = if self.srv.org_groups.available {
+            org_group_summaries(&self.device_dir)
+        } else {
+            Vec::new()
+        };
+        if let Some(g) = &self.srv.selected_group {
+            if !self.srv.org_groups.groups.iter().any(|x| &x.id == g) {
+                self.srv.selected_group = None;
+            }
+        }
     }
 
     /// 3c: az érvényes házirend újraszámolása. Új házirend-változatnál az alapértékek átvétele
@@ -437,6 +495,202 @@ impl App {
         }
     }
 
+    /// 3e-2: csoportnak küldés (vállalati mód). A választó minden csoport mellett mutatja a mostani
+    /// tag- és eszközszámot; a küldés előtt a kliens szinkronizál, feloldja a címzettkört, és a
+    /// megerősítés a pontos számokat mutatja (4d, 4e, 6.4).
+    pub(crate) fn org_group_send_ui(&mut self, ui: &mut egui::Ui) {
+        if self.srv.company_mode() {
+            self.group_picker_ui(ui);
+        }
+    }
+
+    /// A csoportválasztó és a megerősítés (a vállalati mód ellenőrzése nélkül; a tesztek ezt rajzolják).
+    pub(crate) fn group_picker_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new("Send to a company group").strong());
+        let view = self.srv.org_groups.clone();
+        if !view.available {
+            ui.colored_label(
+                WARN,
+                "No valid company group list on this device yet, so you cannot send to a group. Sending to \
+                 individual colleagues works.",
+            );
+            if let Some(f) = &view.fault {
+                ui.colored_label(BAD, format!("Last group list problem: {f}"));
+            }
+            return;
+        }
+        if let Some(f) = &view.fault {
+            ui.colored_label(WARN, format!("The last group list from the server was rejected ({f}); the last valid list (version {}) is used.", view.version));
+        }
+        if view.stale {
+            ui.colored_label(WARN, "The company group list is out of date (ask the administrator to re-sign it). You will be asked to confirm.");
+        }
+        if self.srv.group_summaries.is_empty() {
+            ui.weak("Your company has no groups yet.");
+            return;
+        }
+        let mut pick = None;
+        for g in self.srv.group_summaries.clone() {
+            ui.horizontal(|ui| {
+                let chosen = self.srv.selected_group.as_deref() == Some(g.id.as_str());
+                if ui.radio(chosen, "").clicked() {
+                    pick = Some(g.id.clone());
+                }
+                ui.label(format!("{}: {} member(s), {} device(s)", g.name, g.members, g.devices));
+            });
+        }
+        if let Some(id) = pick {
+            self.srv.selected_group = Some(id);
+            self.srv.group_confirm = None;
+        }
+        let Some(gid) = self.srv.selected_group.clone() else { return };
+        let name = self.srv.group_summaries.iter().find(|g| g.id == gid).map(|g| g.name.clone()).unwrap_or_default();
+        ui.horizontal(|ui| {
+            let enabled = self.srv.busy.is_none() && self.srv.group_confirm.is_none();
+            if ui.add_enabled(enabled, egui::Button::new(format!("Send selected file to the {name} group…"))).clicked() {
+                self.start_group_prepare(&ctx, &gid);
+            }
+            if ui.small_button("Clear group").clicked() {
+                self.srv.selected_group = None;
+                self.srv.group_confirm = None;
+            }
+        });
+        self.group_confirm_ui(ui);
+    }
+
+    /// 3e-2: a megerősítés: darabszám, kihagyott tagok, a csoportlista és a könyvtár változata, a
+    /// teljes feltöltési mennyiség; 256 fölött hiba (küldés nincs), 1 GiB fölött és elavult állapotnál
+    /// külön jelölő.
+    pub(crate) fn group_confirm_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let include_self = self.include_self;
+        let fs_label = self.srv.forward_secrecy;
+        let max_mb = self.srv.policy.settings.as_ref().map(|s| s.max_file_mb);
+        let Some(c) = self.srv.group_confirm.as_mut() else { return };
+        let mut cancel = false;
+        let mut send = false;
+        ui.group(|ui| {
+            let r = &c.res;
+            ui.label(egui::RichText::new(format!("Send to the {} group", r.group.name)).strong());
+            let total = r.total(include_self);
+            ui.label(format!(
+                "{} member(s) with {} device(s){}{}: {total} recipient(s).",
+                r.members.len(),
+                r.member_devices(),
+                if r.own_other_devices > 0 { format!(" + your {} other device(s)", r.own_other_devices) } else { String::new() },
+                if include_self { " + your own copy" } else { "" },
+            ));
+            if !r.skipped.is_empty() {
+                ui.colored_label(WARN, format!("Skipped (they get nothing): {}", r.skipped.join(", ")));
+            }
+            ui.weak(format!(
+                "Group list version {}, company directory version {}. Changes after this moment do not change this send.",
+                r.group.groups_version, r.directory_version
+            ));
+            if let Some(e) = &c.sync_error {
+                ui.colored_label(WARN, format!("Could not refresh from the server before resolving ({e}); the local lists were used."));
+            }
+            if let Some(why) = r.too_many(include_self) {
+                ui.colored_label(BAD, why);
+                if ui.button("Close").clicked() {
+                    cancel = true;
+                }
+                return;
+            }
+            let per_file = crate::encrypted_size_estimate(c.file_len, total);
+            let mailboxes = r.recipients.len() as u64;
+            let upload = per_file.saturating_mul(mailboxes);
+            ui.label(format!(
+                "Upload: about {} in total ({} × {}). The server stores a copy per mailbox.",
+                human_size(upload),
+                mailboxes,
+                human_size(per_file)
+            ));
+            if let Some(mb) = max_mb {
+                if per_file > mb.saturating_mul(1024 * 1024) {
+                    ui.colored_label(BAD, format!("The encrypted file would be larger than your company's limit of {mb} MB per file: it cannot be sent."));
+                    if ui.button("Close").clicked() {
+                        cancel = true;
+                    }
+                    return;
+                }
+            }
+            if total > crate::MAX_RECIPIENTS {
+                ui.weak("More than 64 recipients: the file uses the v8 format (every recipient needs 2BSecret 0.9.0 or newer) and carries the group name.");
+            }
+            if fs_label == ForwardSecrecy::Preferred {
+                ui.weak("Forward secrecy: Preferred. Colleagues without a one-time key get a separate, non-forward-secret file.");
+            }
+            if r.stale {
+                ui.colored_label(WARN, "The company directory or group list is older than your company allows: a recent change may be missing.");
+                ui.checkbox(&mut c.stale_ok, "I understand, send anyway");
+            }
+            let big = upload > BIG_UPLOAD_BYTES;
+            if big {
+                ui.colored_label(WARN, format!("This uploads {} in total.", human_size(upload)));
+                ui.checkbox(&mut c.big_ok, format!("Yes, upload {}", human_size(upload)));
+            }
+            let ready = (!r.stale || c.stale_ok) && (!big || c.big_ok);
+            ui.horizontal(|ui| {
+                if ui.add_enabled(ready, egui::Button::new(format!("Send to {total} recipient(s)"))).clicked() {
+                    send = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if cancel {
+            self.srv.group_confirm = None;
+        }
+        if send {
+            self.start_group_send(&ctx);
+        }
+    }
+
+    /// 6.4/1–2: szinkron (könyvtár, házirend, csoportlista), aztán a címzettkör feloldása, egyszer.
+    fn start_group_prepare(&mut self, ctx: &egui::Context, group_id: &str) {
+        if self.selected_file.is_none() {
+            self.status = "Select a file first.".to_string();
+            return;
+        }
+        if !self.has_credential() {
+            self.status = "Unlock first: PIN or master password (it signs the file).".to_string();
+            return;
+        }
+        let dir = self.device_dir.clone();
+        let gid = group_id.to_string();
+        self.spawn_task(ctx, "Checking the group…", move |_, _| {
+            let sync_error = sync_org_directory(&dir).err().map(|e| format!("{e:#}"));
+            TaskResult::GroupResolved(resolve_group(&dir, &gid).map(|r| (r, sync_error)).map_err(|e| format!("{e:#}")))
+        });
+    }
+
+    /// 6.4/4: titkosítás egyszer, a rögzített címzettkörnek.
+    fn start_group_send(&mut self, ctx: &egui::Context) {
+        let Some(c) = self.srv.group_confirm.take() else { return };
+        let Some(path) = self.selected_file.clone() else {
+            self.status = "Select a file first.".to_string();
+            return;
+        };
+        let _ = save_display_name(&self.device_dir, &self.display_name);
+        let dir = self.device_dir.clone();
+        let cred = self.op_credential();
+        let (name, include_self, delete, fs_policy) =
+            (self.display_name.clone(), self.include_self, self.securely_delete_original, self.srv.forward_secrecy);
+        let res = c.res;
+        self.srv.group_sent =
+            Some((res.group.id.clone(), res.recipients.iter().map(|c| c.fingerprint.clone()).collect()));
+        self.spawn_task(ctx, "Sending to the group…", move |prog, cancel| {
+            TaskResult::Sent(
+                send_to_group_with(&path, &dir, cred.as_cred(), &res, include_self, &name, delete, fs_policy, &mut |_, a, b| prog(a, b), cancel)
+                    .map_err(|e| format!("{e:#}")),
+            )
+        });
+    }
+
     fn start_receive(&mut self, ctx: &egui::Context, info: FileInfo) {
         if !self.has_credential() {
             self.status = "Unlock first: PIN or master password (it opens the received file).".to_string();
@@ -609,7 +863,33 @@ impl App {
             TaskResult::Deleted(Err(e)) => self.status = format!("Delete error: {e}"),
             TaskResult::Sent(Ok(rep)) => {
                 self.status = summarize_send(&rep);
+                if let (Some((g, _)), Some((gid, fixed))) = (&rep.group, self.srv.group_sent.take()) {
+                    // helyi feloldás (hálózat nélkül), a közben érkezett lista és könyvtár szerint
+                    if g.id == gid {
+                        if let Ok(fresh) = resolve_group(&self.device_dir, &gid) {
+                            let added = added_since(&fixed, &fresh);
+                            if !added.is_empty() {
+                                self.status.push_str(&format!(
+                                    " | Added to the {} group meanwhile, did NOT get this file: {}. Send again to reach them.",
+                                    g.name,
+                                    added.join(", ")
+                                ));
+                            }
+                        }
+                    }
+                }
                 self.refresh_sharing_state();
+            }
+            TaskResult::GroupResolved(Ok((res, sync_error))) => {
+                let file_len = self.selected_file.as_ref().and_then(|p| fs::metadata(p).ok()).map(|m| m.len()).unwrap_or(0);
+                self.status = format!("Check the recipients of the {} group below, then confirm.", res.group.name);
+                self.srv.group_confirm = Some(GroupConfirm { res, sync_error, file_len, stale_ok: false, big_ok: false });
+                self.refresh_server_state();
+            }
+            TaskResult::GroupResolved(Err(e)) => {
+                self.srv.group_confirm = None;
+                self.status = format!("Group send: {e}");
+                self.refresh_server_state();
             }
             TaskResult::Sent(Err(e)) => self.status = format!("Send error: {e}"),
             TaskResult::Invited(Ok(path)) => {
@@ -658,6 +938,11 @@ impl App {
                     Ok(p) if p.changed => self.status.push_str(&format!(" Company policy updated (version {}).", p.version)),
                     Ok(_) => {}
                     Err(e) => self.status.push_str(&format!(" COMPANY POLICY PROBLEM: {e}")),
+                }
+                match &r.groups {
+                    Ok(g) if g.changed => self.status.push_str(&format!(" Company groups updated (version {}).", g.version)),
+                    Ok(_) => {}
+                    Err(e) => self.status.push_str(&format!(" COMPANY GROUP LIST PROBLEM: {e}")),
                 }
                 self.refresh_server_state();
                 self.refresh_sharing_state();
@@ -1298,6 +1583,9 @@ impl App {
 
 fn summarize_send(rep: &SendReport) -> String {
     let mut parts: Vec<String> = Vec::new();
+    if let Some((g, d)) = &rep.group {
+        parts.push(format!("group {} (group list version {}, directory version {d})", g.name, g.groups_version));
+    }
     for d in &rep.deliveries {
         match &d.result {
             Ok(_) if d.forward_secret => {
@@ -1327,6 +1615,13 @@ fn summarize_send(rep: &SendReport) -> String {
             rep.skipped_withdrawn.join(", ")
         ));
     }
+    if !rep.skipped_members.is_empty() {
+        parts.push(format!(
+            "skipped group member(s): {} (the file was not encrypted for them)",
+            rep.skipped_members.join(", ")
+        ));
+    }
+
     if let Some(p) = &rep.local_copy {
         parts.push(format!("encrypted copy kept at {}", p.display()));
     }
@@ -1369,6 +1664,9 @@ fn receive_one(
                 None
             };
             let mut summary = sender_summary(&out.sender);
+            if let Some(g) = crate::sharing_ui::group_line(&out) {
+                summary.push_str(&format!(" | {g}"));
+            }
             if out.forward_secret {
                 if out.key_erased {
                     summary.push_str(
@@ -1566,6 +1864,119 @@ mod tests {
         assert_eq!(human_size(1536), "1.5 KiB");
         assert_eq!(human_size(5 << 20), "5.0 MiB");
         assert_eq!(ago(0).contains("days ago"), true);
+    }
+
+    /// 3e-2: a csoportválasztó („név: N tag, M eszköz”), a lista hiánya és hibája, a megerősítés
+    /// számai (kihagyott tag, változatok, feltöltés), a 256 fölötti elutasítás küldőgomb nélkül, és
+    /// a megerősítést kérő jelölők (elavult, 1 GiB fölött). A címzett oldali „Group: …” sor.
+    #[test]
+    fn group_picker_and_confirmation_are_drawn_with_the_real_numbers() {
+        use crate::mailbox::{GroupMember, GroupResolution, GroupSummary, OrgGroupsView};
+        use crate::sharing_ui::tests::{drawn_text, plain_contact};
+        let root = tempfile::tempdir().unwrap();
+        let mut app = App::default();
+        app.device_dir = root.path().join("dev");
+        let draw = |app: &mut App| drawn_text(app, |app, ui| app.group_picker_ui(ui));
+
+        // nincs érvényes lista
+        app.srv.org_groups = OrgGroupsView { fault: Some("signature check failed".into()), ..Default::default() };
+        let t = draw(&mut app);
+        assert!(t.contains("No valid company group list"), "{t}");
+        assert!(t.contains("signature check failed"), "{t}");
+        assert!(!t.contains("Send selected file to the"), "{t}");
+
+        // van lista: a választó a számokkal
+        let g = |id: &str, name: &str| crate::org::groups::OrgGroup { id: id.into(), name: name.into(), members: vec![] };
+        app.srv.org_groups = OrgGroupsView {
+            available: true,
+            version: 9,
+            groups: vec![g(&"a1".repeat(16), "Pénzügy"), g(&"b2".repeat(16), "Jog")],
+            ..Default::default()
+        };
+        app.srv.group_summaries = vec![
+            GroupSummary { id: "a1".repeat(16), name: "Pénzügy".into(), members: 61, devices: 271 },
+            GroupSummary { id: "b2".repeat(16), name: "Jog".into(), members: 3, devices: 4 },
+        ];
+        let t = draw(&mut app);
+        assert!(t.contains("Pénzügy: 61 member(s), 271 device(s)") && t.contains("Jog: 3 member(s), 4 device(s)"), "{t}");
+        assert!(!t.contains("Send selected file to the"), "no group chosen yet");
+        app.srv.selected_group = Some("b2".repeat(16));
+        assert!(draw(&mut app).contains("Send selected file to the Jog group…"));
+        app.srv.org_groups.stale = true;
+        app.srv.org_groups.fault = Some("older than the version already accepted".into());
+        let t = draw(&mut app);
+        assert!(t.contains("out of date") && t.contains("(version 9) is used"), "{t}");
+
+        // megerősítés
+        let res = |devs: &[usize], stale: bool| GroupResolution {
+            group: crate::sharing::GroupRefV8 { id: "b2".repeat(16), name: "Jog".into(), groups_version: 9 },
+            directory_version: 31,
+            members: devs.iter().enumerate().map(|(i, d)| GroupMember { name: format!("Tag {i}"), devices: *d }).collect(),
+            recipients: (0..devs.iter().sum::<usize>() + 1).map(plain_contact).collect(),
+            own_other_devices: 1,
+            skipped: vec!["Tóth Dóra (disabled)".into()],
+            sender_is_member: true,
+            stale,
+        };
+        app.include_self = true;
+        app.srv.group_confirm = Some(GroupConfirm { res: res(&[2, 1, 1], false), sync_error: None, file_len: 10 << 20, stale_ok: false, big_ok: false });
+        let t = draw(&mut app);
+        assert!(t.contains("3 member(s) with 4 device(s) + your 1 other device(s) + your own copy: 6 recipient(s)."), "{t}");
+        assert!(t.contains("Skipped (they get nothing): Tóth Dóra (disabled)"), "{t}");
+        assert!(t.contains("Group list version 9, company directory version 31"), "{t}");
+        let per = crate::encrypted_size_estimate(10 << 20, 6);
+        assert!(t.contains(&format!("({} × {})", 5, human_size(per))), "{t}");
+        assert!(t.contains("Send to 6 recipient(s)") && !t.contains("I understand") && !t.contains("Yes, upload"), "{t}");
+
+        // elavult + 1 GiB fölött: két jelölő
+        app.srv.group_confirm = Some(GroupConfirm { res: res(&[2, 2, 1], true), sync_error: Some("connection refused".into()), file_len: 300 << 20, stale_ok: false, big_ok: false });
+        let t = draw(&mut app);
+        assert!(t.contains("I understand, send anyway") && t.contains("Yes, upload"), "{t}");
+        assert!(t.contains("connection refused"), "{t}");
+
+        // 256 fölött: a valódi számok, küldőgomb nincs
+        app.srv.group_confirm = Some(GroupConfirm { res: res(&[128, 128], false), sync_error: None, file_len: 1, stale_ok: false, big_ok: false });
+        let t = draw(&mut app);
+        assert!(t.contains("make") && t.contains("258 recipients") && t.contains("at most 256"), "{t}");
+        assert!(!t.contains("Send to 258"), "{t}");
+
+        // 6.4/3: a jelentés csak az időközben felvett tagokat nevezi meg
+        let fixed: std::collections::HashSet<String> = res(&[2, 1], false).recipients.iter().map(|c| c.fingerprint.clone()).collect();
+        assert!(added_since(&fixed, &res(&[2, 1], false)).is_empty());
+        let mut grown = res(&[2, 1], false);
+        let mut e1 = plain_contact(900);
+        e1.label = "Varga Erik".into();
+        let mut e2 = plain_contact(901);
+        e2.label = "Varga Erik".into();
+        grown.recipients.extend([e1, e2]);
+        grown.recipients.remove(0); // akit közben kivettek: nem számít
+        assert_eq!(added_since(&fixed, &grown), vec!["Varga Erik".to_string()]);
+
+        // címzett oldal
+        let mut out = crate::sharing::V6Outcome {
+            path: root.path().join("x"),
+            original_name: "x".into(),
+            file_len: 0,
+            created_unix: 0,
+            sender: crate::sharing::SenderInfo {
+                fingerprint: "00".repeat(32),
+                claimed_name: "S".into(),
+                bundle: plain_contact(0).bundle,
+                contact_label: None,
+                verified: false,
+            },
+            forward_secret: false,
+            key_erased: true,
+            group: None,
+            directory_version: 0,
+        };
+        assert!(crate::sharing_ui::group_line(&out).is_none());
+        out.group = Some(crate::sharing::GroupRefV8 { id: "b2".repeat(16), name: "Jog".into(), groups_version: 9 });
+        out.directory_version = 31;
+        assert_eq!(
+            crate::sharing_ui::group_line(&out).unwrap(),
+            "Group: Jog (as stated by the sender; group list version 9, directory version 31)"
+        );
     }
 }
 

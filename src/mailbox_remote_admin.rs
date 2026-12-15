@@ -236,6 +236,26 @@ impl RemoteAdmin {
         crate::org::policy::verify_policy(json.as_bytes(), &anchor, now_secs()).map(Some)
     }
 
+    /// 3e-2: a szerveren lévő csoportlista a saját horgonnyal ellenőrizve (a szerver adata nem
+    /// megbízható). `None`: nincs lista. Hiba: a lista nem ellenőrizhető (sérült vagy hamis).
+    pub fn verified_groups(&self, inputs: &AdminPublishInputs) -> Result<Option<crate::org::groups::VerifiedGroups>> {
+        let Some(b64) = &inputs.groups_b64 else { return Ok(None) };
+        let bytes = crate::proto::decode_b64url(b64, crate::org::groups::MAX_GROUPS_BYTES)
+            .map_err(|_| anyhow!("The group list from the server is damaged"))?;
+        let org_id = self
+            .org_id
+            .clone()
+            .or_else(|| {
+                // a könyvtár szervezete (a könyvtárat is a saját gyökerünkkel ellenőrizzük)
+                let dir = crate::proto::decode_b64url(inputs.directory_b64.as_deref()?, crate::org::MAX_DIRECTORY_BYTES).ok()?;
+                let anchor = TrustAnchor { org_id: None, roots: self.org_roots.clone() };
+                crate::org::verify_snapshot(&dir, &anchor, now_secs()).ok().map(|v| v.body.org_id)
+            })
+            .unwrap_or_else(|| self.org_fp.clone());
+        let anchor = TrustAnchor { org_id: Some(org_id), roots: self.org_roots.clone() };
+        crate::org::groups::verify_groups(&bytes, &anchor, now_secs()).map(Some)
+    }
+
     // ── alacsony kockázat (S: 5 percen belüli kód a munkamenetben) ──
 
     pub fn staff_add(&self, request_id: &str, name: &str, hours: u32) -> Result<AdminCodeBody> {
@@ -337,6 +357,28 @@ impl RemoteAdmin {
         let inputs = self.publish_inputs()?;
         let mode = if new_policy.is_some() { sorg::DirectoryMode::IfPublished } else { sorg::DirectoryMode::Always };
         sorg::build_publication(signer, &inputs, now_secs(), mode, new_policy, true)
+    }
+
+    /// 3e-2: az új csoportlista aláírása helyben (semmi nem megy el). A tagoknak a szerver mostani
+    /// dolgozói közül kell lenniük (a szerver is ellenőrzi).
+    pub fn plan_groups(&self, signer: &OrgSigner, inputs: &AdminPublishInputs, groups: Vec<crate::org::groups::OrgGroup>) -> Result<sorg::Publication> {
+        if !self.is_own_root(&signer.fingerprint) {
+            return Err(anyhow!("The organisation key does not match the pinned organisation"));
+        }
+        sorg::build_groups_publication(signer, inputs, now_secs(), groups)
+    }
+
+    /// 3e-2: az aláírt csoportlista közzététele. Ú: új kód kell (csoportmódosítás = magas kockázat).
+    pub fn publish_groups(&self, request_id: &str, p: &sorg::Publication, code: &str) -> Result<AdminPublishedBody> {
+        if p.groups.is_none() || p.directory.is_some() || p.policy.is_some() {
+            return Err(anyhow!("Internal error: a group publication carries only the group list"));
+        }
+        let body = serde_json::to_vec(&p.signed_docs())?;
+        if body.len() as u64 > MAX_ADMIN_DOCS_BODY {
+            return Err(anyhow!("The signed documents are too large"));
+        }
+        let totp_code = norm_code(code)?;
+        self.mutate(Request::AdminPublishGroups { request_id: request_id.into(), totp_code }, &body, MAX_ADMIN_BODY)
     }
 
     /// Az aláírt könyvtár (vagy házirend) közzététele. Ú: új kód kell.

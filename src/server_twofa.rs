@@ -174,7 +174,9 @@ pub(super) fn needs_step_up(req: &Request) -> bool {
         | Request::DirSnapshot { .. }
         | Request::DirGet { .. }
         | Request::OrgInfo {}
-        | Request::PolicyGet { .. } => true,
+        | Request::PolicyGet { .. }
+        | Request::GroupsGet { .. }
+        | Request::FetchPrekeys { .. } => true,
         // Tagsági feltöltés: a feladó a saját belépésével küld.
         Request::FetchPrekey { token_b64, .. }
         | Request::UploadBegin { token_b64, .. }

@@ -1013,6 +1013,8 @@ pub(crate) fn decrypt_v8_with(
         // A jelzés a kész fejlécből számolódik: csak akkor előre-titkos, ha MINDEN bejegyzés előkulcsos.
         forward_secret: header.all_prekey(),
         key_erased,
+        group: meta.group,
+        directory_version: meta.directory_version,
     })
 }
 

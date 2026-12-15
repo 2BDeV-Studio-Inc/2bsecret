@@ -769,6 +769,7 @@ impl App {
                 ui.colored_label(WARN, "Not connected to a server (Server tab). You can still encrypt to a file below and send that file any way you like.");
             }
             self.server_send_ui(ui);
+            self.org_group_send_ui(ui);
             ui.add_space(6.0);
             ui.label(egui::RichText::new("Or: encrypt to a file").strong());
             ui.weak("Creates a .2brecip file next to the original that you can send any way you like. It is not forward-secret.");

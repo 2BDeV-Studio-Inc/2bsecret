@@ -10,8 +10,9 @@
 use crate::server::{self, org, staff, twofa};
 use eframe::egui;
 use crate::org::RevokedCert;
+use crate::org::groups::{self as gr, GroupEdit, OrgGroup};
 use crate::org::policy::{FsPolicy, PolicySettings, UnknownSender, UnlockMin};
-use org::{DeviceState, DeviceView, DirectoryInfo, PolicyInfo};
+use org::{DeviceState, DeviceView, DirectoryInfo, GroupsInfo, PolicyInfo};
 use staff::StaffView;
 use zeroize::Zeroizing;
 use std::path::PathBuf;
@@ -70,6 +71,155 @@ pub struct AdminApp {
     org_key_file: String,
     remote: Option<server::admin::RemoteStatus>,
     confirm_role: Option<StaffView>,
+    // ── 3e-2: csoportok ──
+    groups_info: Result<Option<GroupsInfo>, String>,
+    /// Szerkesztés alatt álló csoportlista (`None`: nem szerkesztünk).
+    groups_draft: Option<GroupsDraft>,
+    /// Aláírás előtti összefoglaló (a változások listája).
+    confirm_groups: Option<Vec<String>>,
+}
+
+/// 3e-2: egy dolgozó a csoportszerkesztőhöz (a helyi és a távoli panel közös formája).
+#[derive(Clone, Debug)]
+pub(crate) struct StaffRef {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) disabled: bool,
+}
+
+/// 3e-2: a szerkesztett csoportlista és a szerkesztő mezői.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct GroupsDraft {
+    pub(crate) groups: Vec<OrgGroup>,
+    /// Az aláírt (kiinduló) lista: az összefoglaló ehhez képest mutatja a változást.
+    pub(crate) base: Vec<OrgGroup>,
+    pub(crate) new_group: String,
+    pub(crate) rename_to: String,
+    /// A kijelölt csoport azonosítója (tagok, átnevezés, törlés).
+    pub(crate) selected: Option<String>,
+    pub(crate) error: Option<String>,
+}
+
+impl GroupsDraft {
+    pub(crate) fn new(groups: Vec<OrgGroup>) -> GroupsDraft {
+        GroupsDraft { base: groups.clone(), groups, ..Default::default() }
+    }
+
+    fn apply(&mut self, edit: GroupEdit) {
+        match gr::apply_group_edit(&mut self.groups, &edit) {
+            Ok(new_id) => {
+                self.error = None;
+                if let Some(id) = new_id {
+                    self.selected = Some(id);
+                    self.new_group.clear();
+                }
+                if matches!(edit, GroupEdit::Remove { .. }) {
+                    self.selected = None;
+                }
+                if matches!(edit, GroupEdit::Rename { .. }) {
+                    self.rename_to.clear();
+                }
+            }
+            Err(e) => self.error = Some(format!("{e:#}")),
+        }
+    }
+
+    /// A változások a kiinduló listához képest, nevekkel.
+    pub(crate) fn changes(&self, staff: &[StaffRef]) -> Vec<String> {
+        let name_of = |id: &str| staff.iter().find(|s| s.id == id).map(|s| s.name.clone()).unwrap_or_else(|| format!("unknown {id}"));
+        gr::describe_changes(&self.base, &self.groups, &name_of)
+    }
+}
+
+/// 3e-2: a csoportszerkesztő (a helyi és a távoli panel közös része). `devices_of`: a csoport
+/// tagjainak jóváhagyott eszközei a mostani adatok szerint. A tagok csak a dolgozók közül
+/// választhatók; a lista minden lépés után érvényes marad (`apply_group_edit`).
+pub(crate) fn groups_editor(ui: &mut egui::Ui, d: &mut GroupsDraft, staff: &[StaffRef], devices_of: &dyn Fn(&OrgGroup) -> usize) {
+    let amber = egui::Color32::from_rgb(190, 130, 20);
+    let red = egui::Color32::from_rgb(200, 60, 60);
+    let name_of = |id: &str| staff.iter().find(|s| s.id == id).map(|s| s.name.clone()).unwrap_or_else(|| format!("unknown {id}"));
+    if d.groups.is_empty() {
+        ui.label("No groups yet.");
+    }
+    let mut pick = None;
+    for g in &d.groups {
+        let n = devices_of(g);
+        ui.horizontal(|ui| {
+            let chosen = d.selected.as_deref() == Some(g.id.as_str());
+            if ui.selectable_label(chosen, format!("{}: {} member(s), {} device(s)", g.name, g.members.len(), n)).clicked() {
+                pick = Some(g.id.clone());
+            }
+            if n > gr::GROUP_DEVICE_WARN {
+                ui.colored_label(
+                    amber,
+                    format!("over {}: with the sender's own devices a send may exceed 256 recipients and be refused", gr::GROUP_DEVICE_WARN),
+                );
+            }
+        });
+    }
+    if let Some(id) = pick {
+        d.selected = if d.selected.as_deref() == Some(id.as_str()) { None } else { Some(id) };
+        d.rename_to.clear();
+    }
+    ui.horizontal(|ui| {
+        ui.label("New group:");
+        ui.add(egui::TextEdit::singleline(&mut d.new_group).desired_width(180.0));
+        if ui.add_enabled(!d.new_group.trim().is_empty(), egui::Button::new("Add group")).clicked() {
+            let name = d.new_group.clone();
+            d.apply(GroupEdit::Add { name });
+        }
+    });
+    let mut edit = None;
+    if let Some(g) = d.selected.as_ref().and_then(|id| d.groups.iter().find(|g| &g.id == id)).cloned() {
+        ui.group(|ui| {
+            ui.strong(format!("Group {}", g.name));
+            ui.horizontal(|ui| {
+                ui.label("Rename to:");
+                ui.add(egui::TextEdit::singleline(&mut d.rename_to).desired_width(180.0));
+                if ui.add_enabled(!d.rename_to.trim().is_empty(), egui::Button::new("Rename")).clicked() {
+                    edit = Some(GroupEdit::Rename { group: g.id.clone(), name: d.rename_to.clone() });
+                }
+                if ui.button("Delete group").clicked() {
+                    edit = Some(GroupEdit::Remove { group: g.id.clone() });
+                }
+            });
+            ui.label(format!("Members ({}):", g.members.len()));
+            for m in &g.members {
+                ui.horizontal(|ui| {
+                    ui.label(name_of(m));
+                    if staff.iter().any(|s| &s.id == m && s.disabled) {
+                        ui.weak("(disabled: gets nothing)");
+                    }
+                    if ui.small_button("Remove").clicked() {
+                        edit = Some(GroupEdit::RemoveMembers { group: g.id.clone(), members: vec![m.clone()] });
+                    }
+                });
+            }
+            let others: Vec<&StaffRef> = staff.iter().filter(|s| !g.members.contains(&s.id)).collect();
+            if !others.is_empty() {
+                ui.label("Add an employee:");
+                ui.horizontal_wrapped(|ui| {
+                    for s in others {
+                        if ui.small_button(format!("+ {}", s.name)).clicked() {
+                            edit = Some(GroupEdit::AddMembers { group: g.id.clone(), members: vec![s.id.clone()] });
+                        }
+                    }
+                });
+            }
+        });
+    }
+    if let Some(e) = edit {
+        d.apply(e);
+    }
+    if let Some(e) = &d.error {
+        ui.colored_label(red, e);
+    }
+}
+
+/// 3e-2: a csoport tagjainak jóváhagyott, érvényes tanúsítványú eszközei (a letiltott dolgozó
+/// eszköze `Disabled` állapotú, így kimarad).
+fn approved_devices_in(devices: &[DeviceView], g: &OrgGroup) -> usize {
+    devices.iter().filter(|d| d.state == DeviceState::Approved && d.cert.is_some() && g.members.contains(&d.staff_id)).count()
 }
 
 /// A kulcsforrás: a kiexportált fájl, vagy (ha `None`) a szerver adatkönyvtára.
@@ -196,6 +346,9 @@ impl AdminApp {
             org_key_file: String::new(),
             remote: None,
             confirm_role: None,
+            groups_info: Ok(None),
+            groups_draft: None,
+            confirm_groups: None,
         };
         a.refresh();
         a
@@ -218,6 +371,7 @@ impl AdminApp {
         self.revocations = org::list_revocations(&self.dir).unwrap_or_default();
         self.totp_required = twofa::is_required(&self.dir);
         self.policy_info = org::policy_info(&self.dir).map_err(|e| format!("{e:#}"));
+        self.groups_info = org::groups_info(&self.dir).map_err(|e| format!("{e:#}"));
         self.twofa = self.staff.iter().map(|s| (s.id.clone(), twofa::state_of(&self.dir, &s.id))).collect();
         self.key_on_server = org::key_on_server(&self.dir);
         self.remote = server::admin::remote_status(&self.dir).ok();
@@ -347,6 +501,106 @@ impl AdminApp {
             Err(e) => self.err(e),
         }
         self.refresh();
+    }
+
+    fn staff_refs(&self) -> Vec<StaffRef> {
+        self.staff.iter().map(|s| StaffRef { id: s.id.clone(), name: s.name.clone(), disabled: s.disabled }).collect()
+    }
+
+    /// A csoport tagjainak jóváhagyott, érvényes tanúsítványú eszközei (letiltott dolgozó nélkül).
+    fn group_devices(&self, g: &OrgGroup) -> usize {
+        approved_devices_in(&self.devices, g)
+    }
+
+    fn sign_groups(&mut self) {
+        let Some(draft) = self.groups_draft.clone() else { return };
+        let kp = self.key_path();
+        match org::publish_groups_with(&self.dir, key_src(&kp), self.org_pw.as_bytes(), draft.groups) {
+            Ok(info) => {
+                self.org_pw_used = Some(Instant::now());
+                self.groups_draft = None;
+                self.confirm_groups = None;
+                self.ok(format!(
+                    "Group list version {} signed: {} group(s). Employees' apps pick it up at their next sync (every 15 minutes).",
+                    info.version,
+                    info.groups.len()
+                ));
+            }
+            Err(e) => self.err(e),
+        }
+        self.refresh();
+    }
+
+    /// 3e-2: a csoportok része (a házirend alatt). Minden állapotban kirajzolható.
+    fn groups_ui(&mut self, ui: &mut egui::Ui) {
+        let red = egui::Color32::from_rgb(200, 60, 60);
+        ui.strong("Company groups");
+        ui.small(
+            "Signed with the organisation key. Colleagues send a file to a group in one step; the app resolves \
+             the members from the signed directory. Changing a group is a high-risk action.",
+        );
+        let current = match &self.groups_info {
+            Err(e) => {
+                ui.colored_label(
+                    red,
+                    format!("groups.json is INVALID: {e}. Apps keep their last valid list; sign a new one."),
+                );
+                Vec::new()
+            }
+            Ok(None) => Vec::new(),
+            Ok(Some(g)) => {
+                let age_days = now_unix().saturating_sub(g.issued_unix) / 86_400;
+                if g.stale {
+                    ui.colored_label(red, format!("Group list version {} is {age_days} day(s) old: apps warn. Re-sign the directory.", g.version));
+                } else {
+                    ui.label(format!("Group list version {}, signed {age_days} day(s) ago.", g.version));
+                }
+                g.groups.clone()
+            }
+        };
+        let staff = self.staff_refs();
+        if self.groups_draft.is_none() {
+            for g in &current {
+                ui.label(format!("{}: {} member(s), {} device(s)", g.name, g.members.len(), self.group_devices(g)));
+            }
+            if current.is_empty() {
+                ui.label("No groups.");
+            }
+            if ui.button("Edit groups…").clicked() {
+                self.groups_draft = Some(GroupsDraft::new(current));
+            }
+            return;
+        }
+        let devices: Vec<DeviceView> = self.devices.clone();
+        let devices_of = |g: &OrgGroup| approved_devices_in(&devices, g);
+        let Some(d) = self.groups_draft.as_mut() else { return };
+        groups_editor(ui, d, &staff, &devices_of);
+        let changes = d.changes(&staff);
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!changes.is_empty(), egui::Button::new("Review changes…")).clicked() {
+                self.confirm_groups = Some(changes.clone());
+            }
+            if ui.button("Cancel").clicked() {
+                self.groups_draft = None;
+                self.confirm_groups = None;
+            }
+        });
+        if let Some(changes) = self.confirm_groups.clone() {
+            ui.group(|ui| {
+                ui.strong("This changes who receives group sends:");
+                for c in &changes {
+                    ui.monospace(format!("• {c}"));
+                }
+                ui.small("Signing uses the organisation key for the group list only. Files already sent are not affected.");
+                ui.horizontal(|ui| {
+                    ui.label("Admin password:");
+                    ui.add(egui::TextEdit::singleline(&mut *self.org_pw).password(true).desired_width(180.0));
+                    if ui.add_enabled(self.can_sign(), egui::Button::new("Sign group list")).clicked() {
+                        self.sign_groups();
+                    }
+                });
+            });
+        }
     }
 
     /// 3c: a házirend része (a cégkönyvtár alatt). Minden állapotban kirajzolható.
@@ -882,6 +1136,8 @@ impl AdminApp {
             if matches!(self.org_fp, Ok(Some(_))) {
                 ui.separator();
                 self.policy_ui(ui);
+                ui.separator();
+                self.groups_ui(ui);
             }
         });
 
@@ -1276,6 +1532,109 @@ mod tests {
         frame(&mut app);
         app.forget_org_password();
         assert!(app.org_pw.is_empty());
+        frame(&mut app);
+    }
+
+    /// A kirajzolt szövegek (egy egész panel, nagy képernyőn).
+    fn drawn(draw: impl FnOnce(&mut egui::Ui)) -> String {
+        fn collect(shape: &egui::Shape, out: &mut String) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    out.push_str(t.galley.text());
+                    out.push('\n');
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 20000.0))),
+            ..Default::default()
+        };
+        let mut draw = Some(draw);
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| (draw.take().unwrap())(ui));
+        });
+        let mut text = String::new();
+        for s in &out.shapes {
+            collect(&s.shape, &mut text);
+        }
+        text
+    }
+
+    /// 3e-2: a helyi panel csoportszerkesztője: lista eszközszámmal, szerkesztés (felvétel,
+    /// átnevezés, tagok, törlés), a 252 fölötti figyelmeztetés, az aláírás előtti összefoglaló, és
+    /// az aláírás a cégkulccsal (változat, a kiadott lista egyezik a szerkesztettel).
+    #[test]
+    fn admin_groups_editor_signs_the_reviewed_list() {
+        let d = tempfile::tempdir().unwrap();
+        let data = d.path().join("srv");
+        server::init(&data, "127.0.0.1:0", "127.0.0.1:7443", None).unwrap();
+        let pw = "Correct-Horse-Battery-Staple-91";
+        org::init_org(&data, pw.as_bytes()).unwrap();
+        let (anna, _) = staff::add_staff(&data, "Kiss Anna", 3600).unwrap();
+        let (bela, _) = staff::add_staff(&data, "Nagy Béla", 3600).unwrap();
+        let mut app = AdminApp::new(data.clone());
+        frame(&mut app);
+        assert!(matches!(app.groups_info, Ok(None)));
+        let t = drawn(|ui| app.groups_ui(ui));
+        assert!(t.contains("Company groups") && t.contains("No groups.") && t.contains("Edit groups…"), "{t}");
+
+        app.groups_draft = Some(GroupsDraft::new(Vec::new()));
+        let dr = app.groups_draft.as_mut().unwrap();
+        dr.new_group = "Pénzügy".into();
+        dr.apply(GroupEdit::Add { name: dr.new_group.clone() });
+        let gid = dr.selected.clone().expect("the new group is selected");
+        dr.apply(GroupEdit::AddMembers { group: gid.clone(), members: vec![anna.id.clone(), bela.id.clone()] });
+        dr.apply(GroupEdit::Add { name: "pénzügy".into() });
+        assert!(dr.error.as_deref().unwrap_or("").contains("Two groups are named"), "{:?}", dr.error);
+        assert_eq!(dr.groups.len(), 1, "a rejected edit leaves the list unchanged");
+        dr.rename_to = "Pénzügy és számvitel".into();
+        dr.apply(GroupEdit::Rename { group: gid.clone(), name: dr.rename_to.clone() });
+        assert!(dr.error.is_none());
+        let t = drawn(|ui| app.groups_ui(ui));
+        assert!(t.contains("Pénzügy és számvitel: 2 member(s), 0 device(s)"), "{t}");
+        assert!(t.contains("Members (2):") && t.contains("Kiss Anna") && t.contains("Nagy Béla"), "{t}");
+        assert!(!t.contains("over 252"), "{t}");
+
+        // a 252 fölötti figyelmeztetés a közös szerkesztőben
+        let refs: Vec<StaffRef> = app.staff_refs();
+        let mut big = GroupsDraft::new(vec![OrgGroup { id: "ab".repeat(16), name: "Mind".into(), members: vec![anna.id.clone()] }]);
+        let t = drawn(|ui| groups_editor(ui, &mut big, &refs, &|_| 253));
+        assert!(t.contains("Mind: 1 member(s), 253 device(s)") && t.contains("over 252"), "{t}");
+
+        // összefoglaló és aláírás
+        app.confirm_groups = Some(app.groups_draft.as_ref().unwrap().changes(&refs));
+        let ch = app.confirm_groups.clone().unwrap();
+        assert!(ch.iter().any(|c| c.contains("Pénzügy és számvitel")), "{ch:?}");
+        assert!(ch.iter().any(|c| c.contains("Kiss Anna")) && ch.iter().any(|c| c.contains("Nagy Béla")), "{ch:?}");
+        let t = drawn(|ui| app.groups_ui(ui));
+        assert!(t.contains("This changes who receives group sends") && t.contains("Sign group list"), "{t}");
+        app.sign_groups();
+        assert!(matches!(app.status, Some((false, _))), "no password yet: {:?}", app.status);
+        assert!(app.groups_draft.is_some());
+        *app.org_pw = pw.into();
+        app.sign_groups();
+        assert!(matches!(app.status, Some((true, _))), "{:?}", app.status);
+        assert!(app.groups_draft.is_none() && app.confirm_groups.is_none());
+        let info = app.groups_info.clone().unwrap().unwrap();
+        assert_eq!(info.groups.len(), 1);
+        assert_eq!((info.groups[0].name.as_str(), info.groups[0].members.len()), ("Pénzügy és számvitel", 2));
+        let t = drawn(|ui| app.groups_ui(ui));
+        assert!(t.contains(&format!("Group list version {}", info.version)), "{t}");
+
+        // szerkesztés: törlés → üres lista is aláírható; sérült fájl: hibaüzenet
+        let mut dr = GroupsDraft::new(info.groups.clone());
+        dr.apply(GroupEdit::Remove { group: gid });
+        assert!(dr.groups.is_empty() && dr.selected.is_none());
+        app.groups_draft = Some(dr);
+        app.sign_groups();
+        assert!(matches!(app.groups_info, Ok(Some(ref g)) if g.groups.is_empty()));
+        std::fs::write(data.join("groups.json"), b"{broken").unwrap();
+        app.refresh();
+        assert!(app.groups_info.is_err());
+        assert!(drawn(|ui| app.groups_ui(ui)).contains("groups.json is INVALID"));
         frame(&mut app);
     }
 }

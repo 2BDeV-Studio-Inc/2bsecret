@@ -129,6 +129,18 @@ pub enum Request {
     /// Az admin gépén aláírt új házirend (és a vele újraaláírt könyvtár) közzététele. A test:
     /// `AdminSignedDocs` JSON. Ú. Ha üzenet törlődne miatta, `delete_expired = true` kell.
     AdminPublishPolicy { request_id: String, delete_expired: bool, totp_code: String },
+    // ── 3e-2: csoportok (képesség: `groups-v1`) ──
+    /// Az aláírt csoportlista (`org::groups`), mint a `PolicyGet`: ha a kiadott változat nem nagyobb,
+    /// mint `since`, a válasz test nélküli (`groups_version` = a kiadott változat). Tulajdonosi belépés,
+    /// aktív dolgozó.
+    GroupsGet { since: u64 },
+    /// Kötegelt előkulcs-kérés kollégák postaládáiból egy kapcsolaton (legfeljebb
+    /// [`MAX_FETCH_PREKEYS`]). Csak tagsági (a belépett aktív dolgozó küld aktív dolgozóknak); a test
+    /// `FetchPrekeysBody` JSON, a hiányzókat külön listában adja vissza. Új szerveroldali állapot nincs.
+    FetchPrekeys { mailbox_ids: Vec<String> },
+    /// Az admin gépén aláírt új csoportlista közzététele (a test: `AdminSignedDocs` JSON, csak
+    /// `groups_b64`). Ú: azt változtatja meg, ki kap adatot egy csoportos küldésben.
+    AdminPublishGroups { request_id: String, totp_code: String },
 }
 
 /// Tagsági feltöltés jelzése: üres token a feltöltői kérésekben. Ilyenkor a szerver a
@@ -188,6 +200,9 @@ pub struct Response {
     /// `PolicyGet`: a kiadott házirend változatszáma (csak abban a válaszban; a régi kliensek nem hívják).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_version: Option<u64>,
+    /// 3e-2 `GroupsGet`: a kiadott csoportlista változatszáma (csak abban a válaszban).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups_version: Option<u64>,
 }
 
 /// TOTP-állapot és -eredmény. A titok csak a `TotpEnrollBegin` válaszában van.
@@ -235,8 +250,10 @@ pub const CAP_TOTP: &str = "totp-v1";
 pub const CAP_POLICY: &str = "policy-v1";
 /// Képesség: távoli admin (3d: `Admin*` műveletek).
 pub const CAP_ADMIN: &str = "admin-v1";
+/// Képesség: csoportok (3e-2: `GroupsGet`, `FetchPrekeys`, `AdminPublishGroups`).
+pub const CAP_GROUPS: &str = "groups-v1";
 /// Amit ez a szerver a `Ping` válaszában bejelent. Új műveletcsoport = új képesség (a meglévők nem változnak).
-pub const SERVER_CAPS: &[&str] = &[CAP_ORG, CAP_TOTP, CAP_POLICY, CAP_ADMIN];
+pub const SERVER_CAPS: &[&str] = &[CAP_ORG, CAP_TOTP, CAP_POLICY, CAP_ADMIN, CAP_GROUPS];
 
 // Hibakódok (a válaszban és a kliens hibaüzeneteiben).
 pub const E_UNAUTHORIZED: &str = "unauthorized";
@@ -406,6 +423,25 @@ pub struct AdminPublishInputs {
     /// A valaha kiadott legnagyobb házirend-változat.
     pub policy_high_water: u64,
     pub devices: Vec<AdminInputDevice>,
+    /// 3e-2: a kiadott, aláírt csoportlista (base64url), ha van.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups_b64: Option<String>,
+    /// 3e-2: a valaha kiadott legnagyobb csoportlista-változat.
+    #[serde(default)]
+    pub groups_high_water: u64,
+    /// 3e-2: a `staff.json` minden dolgozója (azonosító, név, letiltva), az eszköz nélküliek is: a
+    /// csoporttagok ezek közül valók, és a törölt dolgozó az újraaláíráskor kimarad a csoportokból.
+    #[serde(default)]
+    pub staff: Vec<AdminInputStaff>,
+}
+
+/// 3e-2: egy dolgozó a csoportokhoz.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AdminInputStaff {
+    pub id: String,
+    pub name: String,
+    pub disabled: bool,
 }
 
 /// 3d-2: az admin gépén aláírt dokumentumok (`AdminPublishDirectory` / `AdminPublishPolicy` teste).
@@ -414,6 +450,9 @@ pub struct AdminPublishInputs {
 pub struct AdminSignedDocs {
     pub directory_b64: Option<String>,
     pub policy_b64: Option<String>,
+    /// 3e-2: csoportlista (a könyvtár újraaláírásával együtt, vagy egyedül az `AdminPublishGroups`-ban).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups_b64: Option<String>,
 }
 
 /// 3d-2: a közzététel eredménye.
@@ -422,6 +461,38 @@ pub struct AdminSignedDocs {
 pub struct AdminPublishedBody {
     pub directory_version: Option<u64>,
     pub policy_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups_version: Option<u64>,
+}
+
+/// 3e-2: egy `FetchPrekeys` legfeljebb ennyi postaládát kérdez (a v8 fájl 256 bejegyzése).
+pub const MAX_FETCH_PREKEYS: usize = 256;
+/// 3e-2: a `FetchPrekeys` válasz testének felső korlátja (256 × 16 KiB).
+pub const MAX_FETCH_PREKEYS_BODY: u64 = (MAX_FETCH_PREKEYS as u64) * 16 * 1024;
+
+/// 3e-2: egy kiadott előkulcs (a kliens a címzett identitásával ellenőrzi az aláírását).
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct FetchedPrekey {
+    pub mailbox_id: String,
+    pub prekey: PrekeyPublic,
+}
+
+/// 3e-2: egy postaláda, ahonnan nem jött előkulcs. `reason`: `none` (elfogyott), `quota` (a napi
+/// korlát), `unknown` (nem aktív dolgozó postaládája).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MissingPrekey {
+    pub mailbox_id: String,
+    pub reason: String,
+}
+
+/// 3e-2: a `FetchPrekeys` választeste.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[serde(deny_unknown_fields)]
+pub struct FetchPrekeysBody {
+    pub prekeys: Vec<FetchedPrekey>,
+    pub missing: Vec<MissingPrekey>,
 }
 
 /// 3d-2: egy kiadott csatlakozási kód (`AdminStaffAdd`, `AdminStaffCode`). A kód csak ebben a

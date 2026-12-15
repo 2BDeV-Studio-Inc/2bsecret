@@ -45,6 +45,8 @@ Jelmagyarázat a „Több példánynál” oszlophoz:
 | `directory.json` | admin (aláírás) | aláírt címtár-pillanatkép, tanúsítványok, visszavonási lista | közös, csak olvasott (fájlbélyeg szerint újraolvasva) |
 | `policy.json` | admin (aláírás) | aláírt cégházirend | közös, csak olvasott (`PolicyCache`, fájlbélyeg szerint) |
 | `policy.version` | admin | a házirend legmagasabb látott változata (visszagörgetés ellen) | közös, írt (csak admin) |
+| `groups.json` (3e-2) | admin (aláírás: CLI `org groups`, helyi panel, távolról `AdminPublishGroups`) | aláírt csoportlista (csoport → tagok `staff_id`-jai); a könyvtár minden újraaláírásával újraaláírva | közös, csak olvasott a futó szerver számára (a `GroupsGet` minden kérésnél a fájlból olvas, gyorsítótár nincs); a távoli közzététel `admin.lock` alatt írja, mint a `policy.json`-t |
+| `groups.version` (3e-2) | admin, `AdminPublishGroups` | a csoportlista legmagasabb kiadott változata (visszagörgetés ellen) | közös, írt (csak admin úton, `admin.lock` alatt); több példánynál ugyanaz a zár-feltétel, mint a `staff.json`-nál |
 | `remote-admin` | admin (`admin remote on|off`) | távoli admin mód jelölője | közös, csak olvasott |
 | `admin-counters.json` | szerver | névtelen darabszám admin műveletenként (napló helyett, a 4. fázisig) | közös, írt; a számok több példánynál összeadódhatnak elveszett írással (nem biztonsági adat) |
 
@@ -62,6 +64,7 @@ Jelmagyarázat a „Több példánynál” oszlophoz:
 | `admin.counters` (mutex) | a számlálófájl írásainak sorosítása | csak egy példányon sorosít |
 | `admin.idem` (3d-2) | idempotencia: (admin, `request_id`) → a kérés lenyomata és a kész válasz, 10 percig, legfeljebb 1024 bejegyzés; a csatlakozási kódot tartalmazó választ is tartja (memóriában, lejáratig) | **csak egy példány**: másik példányon egy újraküldött kérés újra lefutna (pl. második kód). Több példánynál közös tár kell (titkosítva, a kódok miatt), vagy ragadós munkamenet adminonként |
 | `admin.destructive` (3d-2) | sebességkorlát: letiltás + törlés időpontjai adminonként (5 / óra) és összesen (10 / 24 óra); újraindításkor nullázódik | **csak egy példány**: több példánynál a korlát a példányszámmal szorzódik; közös számláló kell (5.2) |
+| `FetchPrekeys` (3e-2) | kötegelt előkulcs-kiadás egy kapcsolaton; **nem hoz új állapotot**: postaládánként ugyanazt a `prekeys/` mappát és tagsági kvótát (`mailbox.json`) használja, mint a `FetchPrekey`, a `lock` alatt | mint a `prekeys/` sor: a felhasználás nem futhat két példányon egyszerre |
 | kapcsolatonkénti `Session` | bejelentkezés, TOTP-munkamenet (`step_up`, `step_up_staff`, 3d-2: `fresh_until`), kihívás, TLS-exporter | a kapcsolathoz kötött (egy TLS-kapcsolat egy példányon fut), helyes |
 
 ## Mi kellene több példányhoz (5. fázis, vázlat)
@@ -75,5 +78,5 @@ Jelmagyarázat a „Több példánynál” oszlophoz:
 4. **TOTP-jegyek:** vagy sticky munkamenet, vagy közös tár (csak hash, mint most a memóriában).
 5. **TLS-kulcs:** minden példány ugyanazt a tanúsítványt és kulcsot használja (SPKI-pinelés), és ugyanabból
    származik a TOTP-titkok kulcsa; a kulcsváltás a 4. fázis root/TLS-rotációjával együtt tervezendő.
-6. **Ami nem változik:** a kliens protokollja (`2bsp/1`), az aláírt dokumentumok (könyvtár, házirend, később csoportok)
+6. **Ami nem változik:** a kliens protokollja (`2bsp/1`), az aláírt dokumentumok (könyvtár, házirend, csoportlista)
    és a cégkulcs helye. Ezek már most is úgy készültek, hogy a szerver csak tárol és visszaad.

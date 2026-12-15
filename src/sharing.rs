@@ -68,6 +68,7 @@ pub use prekey::*;
 #[path = "sharing_v8.rs"]
 mod v8;
 pub use v8::{encrypt_v8_with, fuzz_parse_v8_header, GroupRefV8, V8Recipients, MAX_RECIPIENTS_V8};
+pub(crate) use v8::needs_v8;
 
 // ───────────────────────── Aláíró kulcsok ─────────────────────────
 
@@ -1600,6 +1601,18 @@ pub fn padded_length(len: u64) -> u64 {
     len.saturating_add(mask) & !mask
 }
 
+/// 3e-2: a titkosított fájl méretének felső becslése (párnázás, darabonkénti hitelesítő címke, a
+/// legnagyobb metaadat, a címzett-bejegyzések és az aláírás). A küldő ezzel veti össze a házirend
+/// `max_file_mb` értékét a titkosítás ELŐTT, és ezzel mutatja a teljes feltöltési mennyiséget. A fejlécre
+/// a v6 JSON-fejlécét is lefedő keretet számol (metaadat ≤ 96 KiB, bejegyzésenként ≤ 2 KiB): legfeljebb kb.
+/// 0,3 MB-tal több a valóságosnál, kevesebb soha.
+pub fn encrypted_size_estimate(file_len: u64, recipients: usize) -> u64 {
+    let padded = padded_length(file_len);
+    let chunks = chunks_for(padded);
+    let header = 96 * 1024 + (recipients.max(1) as u64) * 2048;
+    padded.saturating_add(chunks.saturating_mul(AEAD_TAG_LEN as u64)).saturating_add(header).saturating_add(8 * 1024)
+}
+
 fn chunks_for(padded_len: u64) -> u64 {
     (padded_len + CHUNK_SIZE as u64 - 1) / CHUNK_SIZE as u64
 }
@@ -2501,6 +2514,10 @@ pub struct V6Outcome {
     /// Előre-titkos fájlnál: a felhasznált egyszer használatos kulcs törölve lett-e.
     /// Ha hamis, a törlés nem sikerült, és a felhasználót figyelmeztetni kell.
     pub key_erased: bool,
+    /// 3e-2: a v8 fájl csoport-hivatkozása (tájékoztató: a feladó aláírta, a cég nem). v6/v7: `None`.
+    pub group: Option<GroupRefV8>,
+    /// 3e-2: a feladó által használt cégkönyvtár-változat (v8; v6/v7 és cég nélkül 0).
+    pub directory_version: u64,
 }
 
 /// v6 fájl visszafejtése és a feladó ellenőrzése.
@@ -2721,6 +2738,8 @@ pub fn decrypt_v6_with(
         sender,
         forward_secret,
         key_erased,
+        group: None,
+        directory_version: 0,
     })
 }
 

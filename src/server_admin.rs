@@ -208,6 +208,7 @@ fn op_name(req: &Request) -> &'static str {
         Request::Admin2faReset { .. } => "totp_reset",
         Request::AdminPublishDirectory { .. } => "publish_directory",
         Request::AdminPublishPolicy { .. } => "publish_policy",
+        Request::AdminPublishGroups { .. } => "publish_groups",
         _ => "other",
     }
 }
@@ -220,7 +221,8 @@ fn level_of(req: &Request) -> Level {
         | Request::AdminStaffSetRole { .. }
         | Request::Admin2faReset { .. }
         | Request::AdminPublishDirectory { .. }
-        | Request::AdminPublishPolicy { .. } => Level::NewCode,
+        | Request::AdminPublishPolicy { .. }
+        | Request::AdminPublishGroups { .. } => Level::NewCode,
         _ => Level::Session,
     }
 }
@@ -233,7 +235,8 @@ fn totp_code_of(req: &Request) -> &str {
         | Request::AdminStaffSetRole { totp_code, .. }
         | Request::Admin2faReset { totp_code, .. }
         | Request::AdminPublishDirectory { totp_code, .. }
-        | Request::AdminPublishPolicy { totp_code, .. } => totp_code,
+        | Request::AdminPublishPolicy { totp_code, .. }
+        | Request::AdminPublishGroups { totp_code, .. } => totp_code,
         _ => "",
     }
 }
@@ -250,7 +253,8 @@ fn idem_key(req: &Request, body: &[u8]) -> Option<(String, [u8; 32])> {
         | Request::AdminStaffSetRole { request_id, .. }
         | Request::Admin2faReset { request_id, .. }
         | Request::AdminPublishDirectory { request_id, .. }
-        | Request::AdminPublishPolicy { request_id, .. } => request_id.clone(),
+        | Request::AdminPublishPolicy { request_id, .. }
+        | Request::AdminPublishGroups { request_id, .. } => request_id.clone(),
         _ => return None,
     };
     let mut v = serde_json::to_value(req).ok()?;
@@ -553,6 +557,7 @@ impl ServerState {
             Request::AdminPublishPolicy { delete_expired, .. } => {
                 self.op_admin_publish(body, org::RemoteDocKind::Policy { delete_expired })
             }
+            Request::AdminPublishGroups { .. } => self.op_admin_publish(body, org::RemoteDocKind::Groups),
             _ => reply(Response::err(E_BAD_REQUEST)),
         }
     }

@@ -475,6 +475,7 @@ fn org_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
             );
         }
         "policy" => policy_cmd(dir, &rest[1..])?,
+        "groups" => groups_cmd(dir, &rest[1..])?,
         "publish" => {
             print_signing_scope(dir);
             let key_file = org_key_file(rest);
@@ -483,7 +484,7 @@ fn org_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
             println!("Directory re-signed: version {}, {} device(s), {} revoked certificate(s).", info.version, info.entries, info.revocations);
         }
         "key" => key_cmd(dir, &rest[1..])?,
-        _ => println!("Usage: org init | status | devices | certs | approve NAME --fingerprint FP | revoke DEVICE | publish | policy [show|set KEY=VALUE...] | key export|remove-from-server|passwd  [--password-file FILE] [--org-key FILE]"),
+        _ => println!("Usage: org init | status | devices | certs | approve NAME --fingerprint FP | revoke DEVICE | publish | policy [show|set KEY=VALUE...] | groups [list|add|rename|remove|add-member|remove-member] | key export|remove-from-server|passwd  [--password-file FILE] [--org-key FILE]"),
     }
     Ok(())
 }
@@ -632,17 +633,186 @@ fn directory_hint(dir: &std::path::Path) {
 /// Mit ír alá a cégkulcs egy könyvtár-újraaláírásnál (3c: a házirendet is, ha van érvényes).
 fn print_signing_scope(dir: &std::path::Path) {
     use twobsecret::server::org;
+    let mut also: Vec<&str> = Vec::new();
+    let mut invalid: Vec<&str> = Vec::new();
     match org::policy_info(dir) {
-        Ok(Some(_)) => println!(
-            "This signs with the organisation key: the directory AND the company policy (re-signed unchanged, \
-             so that clients do not see it as out of date)."
-        ),
-        Ok(None) => println!("This signs with the organisation key: the directory."),
-        Err(_) => println!(
-            "This signs with the organisation key: the directory. The company policy is INVALID and is not \
-             re-signed; sign a new one with `org policy set`."
-        ),
+        Ok(Some(_)) => also.push("the company policy"),
+        Ok(None) => {}
+        Err(_) => invalid.push("The company policy is INVALID and is not re-signed; sign a new one with `org policy set`."),
     }
+    match org::groups_info(dir) {
+        Ok(Some(_)) => also.push("the group list"),
+        Ok(None) => {}
+        Err(_) => invalid.push("The group list is INVALID and is not re-signed; change a group to sign a new one."),
+    }
+    if also.is_empty() {
+        println!("This signs with the organisation key: the directory.");
+    } else {
+        println!(
+            "This signs with the organisation key: the directory AND {} (re-signed unchanged, so that clients \
+             do not see it as out of date{}).",
+            also.join(" and "),
+            if also.contains(&"the group list") { "; removed employees leave their groups" } else { "" }
+        );
+    }
+    for line in invalid {
+        println!("{line}");
+    }
+}
+
+/// A pozicionális argumentumok (a `--kapcsolók` és értékeik nélkül).
+fn positional(rest: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut skip_next = false;
+    for a in rest {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if a == "--password-file" || a == "--org-key" {
+            skip_next = true;
+            continue;
+        }
+        if a.starts_with("--") {
+            continue;
+        }
+        out.push(a.clone());
+    }
+    out
+}
+
+/// 3e-2: a cég csoportjai (aláírt csoportlista). Minden módosítás azonnal aláír és közzétesz.
+fn groups_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
+    use twobsecret::org::groups::{self as gr, GroupEdit, OrgGroup};
+    use twobsecret::server::{org, staff};
+    let args = positional(rest);
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    let staff_list = staff::list_staff(dir)?;
+    let name_of = |id: &str| {
+        staff_list
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| if s.disabled { format!("{} (disabled)", s.name) } else { s.name.clone() })
+            .unwrap_or_else(|| format!("removed employee {}", &id[..8.min(id.len())]))
+    };
+    let current = match org::groups_info(dir) {
+        Ok(c) => c,
+        Err(e) if sub == "list" => return Err(e),
+        // Érvénytelen kiadott lista: új lista az üresből (a régit nem lehet ellenőrizni).
+        Err(e) => {
+            println!("WARNING: {e:#}. Starting from an empty group list.");
+            None
+        }
+    };
+    let inputs = org::publish_inputs(dir)?;
+    let print_groups = |groups: &[OrgGroup]| {
+        for g in groups {
+            let devices = org::group_device_count(&inputs, g);
+            println!("  {}  {}: {} member(s), {} device(s)", g.id, g.name, g.members.len(), devices);
+            for m in &g.members {
+                println!("      {}", name_of(m));
+            }
+            if devices > gr::GROUP_DEVICE_WARN {
+                println!(
+                    "    WARNING: {devices} devices. One file can go to at most 256 devices including the sender's                      other devices (up to 4); a send to this group may be refused. Split the group."
+                );
+            }
+        }
+    };
+    if sub == "list" {
+        match &current {
+            None => println!("No group list yet. Create a group with `org groups add NAME`."),
+            Some(c) => {
+                println!(
+                    "Group list version {}, signed {}{}",
+                    c.version,
+                    fmt_time(c.issued_unix),
+                    if c.stale { "  [STALE: clients warn; run `org publish`]" } else { "" }
+                );
+                print_groups(&c.groups);
+            }
+        }
+        return Ok(());
+    }
+    if org::org_fingerprint(dir)?.is_none() {
+        anyhow::bail!("This server has no organisation key yet (run `org init` first)");
+    }
+    // Dolgozó név (kis- és nagybetű nem számít) vagy azonosító szerint.
+    let member = |key: &str| -> anyhow::Result<String> {
+        let hits: Vec<_> = staff_list
+            .iter()
+            .filter(|s| s.id == key || s.name.to_lowercase() == key.to_lowercase())
+            .collect();
+        match hits.as_slice() {
+            [one] => Ok(one.id.clone()),
+            [] => anyhow::bail!("No employee \"{key}\""),
+            _ => anyhow::bail!("More than one employee matches \"{key}\"; use the id"),
+        }
+    };
+    let need = |n: usize| -> anyhow::Result<()> {
+        if args.len() < n {
+            anyhow::bail!("Missing argument. Usage: org groups add NAME | rename GROUP NEW_NAME | remove GROUP | add-member GROUP EMPLOYEE... | remove-member GROUP EMPLOYEE...");
+        }
+        Ok(())
+    };
+    let edit = match sub {
+        "add" => {
+            need(2)?;
+            GroupEdit::Add { name: args[1..].join(" ") }
+        }
+        "rename" => {
+            need(3)?;
+            GroupEdit::Rename { group: args[1].clone(), name: args[2..].join(" ") }
+        }
+        "remove" => {
+            need(2)?;
+            GroupEdit::Remove { group: args[1].clone() }
+        }
+        "add-member" | "remove-member" => {
+            need(3)?;
+            let members = args[2..].iter().map(|k| member(k)).collect::<anyhow::Result<Vec<_>>>()?;
+            if sub == "add-member" {
+                GroupEdit::AddMembers { group: args[1].clone(), members }
+            } else {
+                GroupEdit::RemoveMembers { group: args[1].clone(), members }
+            }
+        }
+        _ => {
+            println!("Usage: org groups [list] | add NAME | rename GROUP NEW_NAME | remove GROUP | add-member GROUP EMPLOYEE... | remove-member GROUP EMPLOYEE...  [--yes] [--password-file FILE] [--org-key FILE]");
+            return Ok(());
+        }
+    };
+    let old = current.as_ref().map(|c| c.groups.clone()).unwrap_or_default();
+    let mut next = old.clone();
+    gr::apply_group_edit(&mut next, &edit)?;
+    let changes = gr::describe_changes(&old, &next, &|m: &str| name_of(m));
+    if changes.is_empty() {
+        println!("No change; nothing was signed.");
+        return Ok(());
+    }
+    println!("Group list changes (this changes who receives files sent to these groups):");
+    for c in &changes {
+        println!("  {c}");
+    }
+    let touched: Vec<OrgGroup> = next.iter().filter(|g| !old.contains(g)).cloned().collect();
+    print_groups(&touched);
+    println!("This signs with the organisation key: the group list only.");
+    if !rest.iter().any(|a| a == "--yes") {
+        use std::io::Write;
+        print!("Sign this group list? [y/N] ");
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        if !matches!(line.trim(), "y" | "Y" | "yes") {
+            println!("Cancelled; nothing was signed.");
+            return Ok(());
+        }
+    }
+    let key_file = org_key_file(rest);
+    let pw = org_password(rest, "Organisation (admin) password: ")?;
+    let info = org::publish_groups_with(dir, key_source(&key_file), pw.as_bytes(), next)?;
+    println!("Group list signed: version {}. Clients pick it up at their next sync (every 15 minutes).", info.version);
+    Ok(())
 }
 
 /// Melyik oldal kényszeríti a házirend mezőjét (a dokumentációval egyezően).
