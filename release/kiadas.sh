@@ -20,6 +20,8 @@
 #   --key FÁJL       másik kiadási kulcs (alap: ~/release.key vagy RELEASE_KEY)
 #   --notes FÁJL     másik újdonság-fájl (alap: notes.txt)
 #   --windows-exe F  Windowson fordított twobsecret.exe is kerüljön a jegyzékbe
+#   --old-glibc      a bináris és a .deb Debian 12 konténerben épül (release/build-old-glibc.sh,
+#                    glibc <= 2.36); docker vagy podman kell. Alapból a hoston épül, mint eddig.
 #   -h, --help       ez a súgó
 set -euo pipefail
 
@@ -27,7 +29,7 @@ SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]
 ROOT="$(cd "$(dirname "$SELF")/.." && pwd)"
 cd "$ROOT"
 
-SKIP_TESTS=0; UPLOAD=0; FORCE=0; PRUNE=0; NO_TRANSITION=0
+SKIP_TESTS=0; UPLOAD=0; FORCE=0; PRUNE=0; NO_TRANSITION=0; OLD_GLIBC=0
 KEY="${RELEASE_KEY:-$HOME/release.key}"
 OLD_KEY="${RELEASE_OLD_KEY:-$HOME/release-old.key}"
 NOTES="$ROOT/notes.txt"; WIN_EXE=""
@@ -38,10 +40,11 @@ while [ $# -gt 0 ]; do
     --force) FORCE=1; shift ;;
     --prune) PRUNE=1; shift ;;
     --no-transition) NO_TRANSITION=1; shift ;;
+    --old-glibc) OLD_GLIBC=1; shift ;;
     --key) KEY="$2"; shift 2 ;;
     --notes) NOTES="$2"; shift 2 ;;
     --windows-exe) WIN_EXE="$2"; shift 2 ;;
-    -h|--help) sed -n '2,23p' "$SELF"; exit 0 ;;
+    -h|--help) sed -n '2,25p' "$SELF"; exit 0 ;;
     *) echo "Ismeretlen kapcsoló: $1 (súgó: bash release/kiadas.sh --help)" >&2; exit 2 ;;
   esac
 done
@@ -100,8 +103,14 @@ if [ "$PRUNE" = 1 ] && [ -d "$ROOT/release-out" ]; then
   done
 fi
 
+if [ "$OLD_GLIBC" = 1 ]; then
+  say "B0. Build Debian 12 konténerben (glibc <= 2.36)"
+  bash "$ROOT/release/build-old-glibc.sh" || die "A konténeres build vagy a glibc-ellenőrzés nem sikerült."
+fi
+
 say "B. Teszt, build, csomag, aláírás (release.sh)"
 ARGS=(--key "$KEY" --notes "$NOTES")
+[ "$OLD_GLIBC" = 0 ] || ARGS+=(--prebuilt "$ROOT/target/old-glibc/dist")
 [ "${#TRANS[@]}" -eq 0 ] || ARGS+=("${TRANS[@]}")
 [ "$SKIP_TESTS" = 0 ] || ARGS+=(--skip-tests)
 [ -z "$WIN_EXE" ] || ARGS+=(--windows-exe "$WIN_EXE")
@@ -120,13 +129,11 @@ echo "$LIST" | grep -qi 'mime'                && ok "MIME-leírás a csomagban" 
 echo "$LIST" | grep -Eq 'icons?/|\.png$|\.svg$' && ok "ikon a csomagban" || warn "nincs ikon a csomagban"
 DEPS="$(dpkg-deb -f "$DEB" Depends)"
 echo "$DEPS" | grep -Eq 'libxkbcommon([^0-9a-z]|$)' && { warn "Hibás függőségnév: libxkbcommon (helyesen libxkbcommon0)"; bad=1; }
-maxc="$(echo "$DEPS" | grep -o 'libc6 (>= [0-9.]*)' | grep -o '[0-9]\+\.[0-9]\+' | sort -t. -k1,1n -k2,2n | tail -1)"
-if [ -n "$maxc" ]; then
-  case "$maxc" in
-    2.[0-9]|2.[0-2][0-9]|2.3[0-6]) ok "glibc-követelmény: $maxc" ;;
-    *) warn "A csomag glibc >= $maxc-t kér: csak nagyon új rendszeren települ. Régebbi rendszeren (pl. Debian 12 konténer) építve széleskörűbb lenne." ;;
-  esac
-fi
+# glibc-igény: a csomag ELF-fájljainak tényleges GLIBC_x.y szimbólumai (objdump -T) és a Depends.
+# 2.36 fölött HIBA: az önfrissítő ezt a binárist tenné a régebbi gépekre is.
+bash "$ROOT/release/build-old-glibc.sh" --check-only "$DEB" \
+  || die "A csomag glibc-igénye 2.36 fölött van. Építsd Debian 12 konténerben: bash release/kiadas.sh --old-glibc
+  (a most létrejött $OUT mappa nincs feltöltve; a következő futás újraépíti)."
 [ "$bad" = 0 ] || warn "A csomagban hibák vannak (fent). A kiadást fel tudod tölteni, de érdemes előbb javítani és újra futtatni."
 
 ver_out="$("$OUT/twobsecret" --version 2>/dev/null || true)"
