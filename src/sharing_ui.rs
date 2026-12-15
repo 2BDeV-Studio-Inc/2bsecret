@@ -563,6 +563,40 @@ impl App {
         }
     }
 
+    /// A kijelölt címzettek száma, ahogy a fájlba kerülnek: a saját identitás nélkül, plusz a saját
+    /// példány, ha kérik.
+    pub(crate) fn selected_recipient_count(&self) -> usize {
+        let own = self.own_fingerprint.as_deref();
+        self.selected_contacts.iter().filter(|f| Some(f.as_str()) != own).count() + usize::from(self.include_self)
+    }
+
+    /// 64-nél több címzettnél a fájl v8 lesz, amit csak a 0.9.0 és újabb olvas. A cégkönyvtárból jövő
+    /// kollégák eszközei mind 0.9.0 vagy újabbak (a könyvtárba csak az kerül, aki a 0.9.0 identitás-igénylésével
+    /// jelentkezett), ezért csak akkor figyelmeztet, ha van a kijelöltek között könyvtáron kívüli névjegy.
+    /// Személyes módban (nincs cégkönyvtár) ez mindig így van.
+    pub(crate) fn v8_warning_text(recipients: usize, outside_directory: bool) -> Option<String> {
+        (outside_directory && recipients > crate::sharing::MAX_RECIPIENTS).then(|| {
+            format!(
+                "{recipients} recipients (more than {max}): the file will use the newer v8 format. Every recipient \
+                 needs 2BSecret 0.9.0 or newer to open it; older versions show an error and cannot open the file. \
+                 Ask them to update first, or send to groups of at most {max} (that keeps the older format).",
+                max = crate::sharing::MAX_RECIPIENTS
+            )
+        })
+    }
+
+    /// A v8-figyelmeztetés a küldés és a fájlba titkosítás gombjai előtt (a Fájlok fülön).
+    pub(crate) fn v8_recipient_warning_ui(&self, ui: &mut egui::Ui) {
+        let outside = !self.srv.company_mode()
+            || self
+                .contacts
+                .iter()
+                .any(|c| c.org.is_none() && self.selected_contacts.contains(&c.fingerprint));
+        if let Some(text) = Self::v8_warning_text(self.selected_recipient_count(), outside) {
+            ui.colored_label(WARN, text);
+        }
+    }
+
     /// Titkosítás a kijelölt névjegyeknek (fájlba, szerver nélkül).
     pub(crate) fn encrypt_contacts_ui(&mut self, ui: &mut egui::Ui) {
         let contacts = self.contacts.clone();
@@ -604,7 +638,7 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::phase0_tests::{keystore_available, KEYSTORE_LOCK};
 

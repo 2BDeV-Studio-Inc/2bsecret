@@ -105,6 +105,11 @@ pub(crate) struct ServerUi {
 }
 
 impl ServerUi {
+    /// Vállalati mód: van elfogadott cég-horgony (`org.json`).
+    pub(crate) fn company_mode(&self) -> bool {
+        self.org_state.is_some()
+    }
+
     pub(crate) fn forward_secrecy_is_required(&self) -> bool {
         self.forward_secrecy == ForwardSecrecy::Required
     }

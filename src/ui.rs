@@ -747,6 +747,7 @@ impl App {
         card(ui, "2. Send or encrypt for contacts", |ui| {
             ui.label("Tick who should be able to open the file:");
             self.contact_picker_ui(ui);
+            self.v8_recipient_warning_ui(ui);
             ui.add_space(4.0);
             let connected = self.srv_connected();
             let any = !self.selected_contacts.is_empty();
@@ -1325,6 +1326,52 @@ mod tests {
         assert!(!ct_eq(b"abc", b"abd"));
         assert!(!ct_eq(b"abc", b"ab"));
         assert!(ct_eq(b"", b""));
+    }
+
+    /// Személyes módban 64-nél több címzettnél a Fájlok fülön, a küldés gombjai előtt megjelenik, hogy
+    /// minden címzettnek 0.9.0 vagy újabb kell; 64-ig, és ha minden címzett a cégkönyvtárból jön, nem.
+    /// Kulcstár nem kell.
+    #[test]
+    fn files_tab_warns_about_v8_above_64_recipients_in_personal_mode() {
+        use crate::sharing_ui::tests::{drawn_text, plain_contact};
+        let root = tempfile::tempdir().unwrap();
+        let mut app = App::default();
+        app.device_dir = root.path().join("dev");
+        app.contacts = (0..70).map(plain_contact).collect();
+        let select = |app: &mut App, n: usize| {
+            app.selected_contacts = app.contacts.iter().take(n).map(|c| c.fingerprint.clone()).collect();
+        };
+        let warned = |app: &mut App| {
+            let text = drawn_text(app, |app, ui| app.files_tab(ui));
+            assert!(text.contains("Send selected file to selected contacts"), "the Files tab was drawn");
+            let pos = text.find("needs 2BSecret 0.9.0 or newer");
+            if let Some(p) = pos {
+                // a figyelmeztetés a küldés gombja előtt áll
+                assert!(p < text.find("Send selected file to selected contacts").unwrap());
+            }
+            pos.is_some()
+        };
+        app.include_self = false;
+        select(&mut app, 64);
+        assert!(!warned(&mut app), "64 recipients: v6, no warning");
+        select(&mut app, 65);
+        assert!(warned(&mut app), "65 recipients: v8 warning");
+        let text = drawn_text(&mut app, |app, ui| app.files_tab(ui));
+        assert!(text.contains("65 recipients (more than 64)"), "{text}");
+        // 64 kijelölt + saját példány = 65
+        select(&mut app, 64);
+        app.include_self = true;
+        assert!(warned(&mut app));
+        // a saját ujjlenyomat kijelölve nem számít külön címzettnek
+        app.include_self = false;
+        select(&mut app, 65);
+        app.own_fingerprint = Some(app.contacts[0].fingerprint.clone());
+        assert!(!warned(&mut app));
+        app.own_fingerprint = None;
+        // csak cégkönyvtárbeli címzettek: nincs figyelmeztetés (a könyvtárban csak 0.9.0+ eszköz van);
+        // egy könyvtáron kívüli névjegy is elég a figyelmeztetéshez
+        assert!(App::v8_warning_text(200, false).is_none());
+        assert!(App::v8_warning_text(65, true).is_some() && App::v8_warning_text(64, true).is_none());
     }
 
     #[test]
