@@ -29,11 +29,13 @@ COMMANDS:
         Add an employee and print their one-time enrolment code (default 72 h).
   staff code NAME|ID [--hours N]
         New one-time code for an existing employee (additional device).
-  staff import FILE.csv [--yes --codes-out FILE] [--hours N]
+  staff import FILE.csv [--yes --codes-out FILE] [--skip-existing] [--hours N]
         Add many employees from a CSV file (UTF-8, one column: name). Without --yes
         it only checks the file and shows what would happen. Everyone is a member.
         At most 256 open codes exist; the rest get a code later with `staff code`.
         The codes go to a new file (mode 0600, never overwritten): keep it secret.
+        --skip-existing: names that already exist are skipped (and listed), e.g. to
+        finish an import that stopped half-way. Never the default.
   staff totp require on|off
         Require two-factor login (authenticator app code) for employees (business
         mode, 3a). The session lasts 12 hours and ends when the app is closed.
@@ -286,12 +288,14 @@ fn staff_import(dir: &std::path::Path, rest: &[String], hours: u64) -> anyhow::R
     use std::io::Read;
     use twobsecret::server::staff::csv_import as imp;
     let arg = |flag: &str| rest.iter().position(|a| a == flag).and_then(|i| rest.get(i + 1)).cloned();
+    let usage = "Usage: staff import FILE.csv [--yes --codes-out FILE] [--skip-existing] [--hours N]";
     let file = rest
         .get(1)
         .filter(|k| !k.starts_with("--"))
         .map(PathBuf::from)
-        .ok_or_else(|| anyhow::anyhow!("Usage: staff import FILE.csv [--yes --codes-out FILE] [--hours N]"))?;
+        .ok_or_else(|| anyhow::anyhow!("{usage}"))?;
     let yes = rest.iter().any(|a| a == "--yes");
+    let skip_existing = rest.iter().any(|a| a == "--skip-existing");
     let out = arg("--codes-out").map(PathBuf::from);
     if rest.iter().any(|a| a == "--codes-out") && out.is_none() {
         anyhow::bail!("--codes-out needs a file name");
@@ -302,13 +306,23 @@ fn staff_import(dir: &std::path::Path, rest: &[String], hours: u64) -> anyhow::R
         .map_err(|e| anyhow::anyhow!("Cannot open {}: {e}", file.display()))?
         .take(imp::MAX_CSV_BYTES as u64 + 1)
         .read_to_end(&mut data)?;
-    let plan = imp::plan_import(dir, &data)?;
+    let plan = imp::plan_import(dir, &data, skip_existing)?;
     let mut problems: Vec<String> = plan.errors.iter().map(|e| e.to_string()).collect();
+    if problems.iter().any(|p| p.contains("already exists")) {
+        problems.push(
+            "If an earlier import of this file stopped half-way, import the rest with --skip-existing \
+             (the employees that already exist are then skipped and listed)."
+                .into(),
+        );
+    }
     if let Some(o) = &out {
-        for p in [o.clone(), imp::partial_path(o)] {
-            if std::fs::symlink_metadata(&p).is_ok() {
-                problems.push(format!("{} already exists; it is not overwritten (choose another name)", p.display()));
-            }
+        if std::fs::symlink_metadata(o).is_ok() {
+            problems.push(format!("{} already exists; it is not overwritten (choose another name)", o.display()));
+        }
+        match imp::interrupted_import(o) {
+            Some(Ok(names)) => problems.push(imp::interrupted_import_message(o, &names)),
+            Some(Err(e)) => problems.push(format!("{e:#}; it is not overwritten (choose another name)")),
+            None => {}
         }
     }
     if !problems.is_empty() {
@@ -318,18 +332,29 @@ fn staff_import(dir: &std::path::Path, rest: &[String], hours: u64) -> anyhow::R
         }
         std::process::exit(1);
     }
+    if !plan.skipped.is_empty() {
+        println!("Skipped, because they already exist (--skip-existing), {} row(s):", plan.skipped.len());
+        for s in &plan.skipped {
+            println!("  {s}");
+        }
+    }
     println!(
         "{}: {} employee(s) to add as members (existing: {}).",
         file.display(),
         plan.rows.len(),
         plan.existing
     );
+    if plan.rows.is_empty() {
+        println!("Nothing to import.");
+        return Ok(());
+    }
     println!(
         "Codes: {} now (valid {hours} h){}.",
         plan.with_code,
         if plan.without_code() > 0 {
             format!(
-                "; {} without a code, because at most 256 codes can be open at once:                  give them one later with `staff code NAME`",
+                "; {} without a code, because at most 256 codes can be open at once: \
+                 give them one later with `staff code NAME`",
                 plan.without_code()
             )
         } else {
@@ -341,8 +366,11 @@ fn staff_import(dir: &std::path::Path, rest: &[String], hours: u64) -> anyhow::R
         return Ok(());
     }
     let out = out.ok_or_else(|| anyhow::anyhow!("--yes needs --codes-out FILE (the new file for the codes)"))?;
-    let r = imp::apply_import(dir, &data, hours.saturating_mul(3600), &out)?;
+    let r = imp::apply_import(dir, &data, hours.saturating_mul(3600), &out, skip_existing)?;
     println!("Imported {} employee(s); {} code(s) written to {} (mode 0600).", r.added, r.with_code, r.codes_file.display());
+    if !r.skipped.is_empty() {
+        println!("{} row(s) were skipped because they already existed (listed above).", r.skipped.len());
+    }
     println!(
         "The file holds one-time enrolment codes: treat it like a list of passwords. Give each code only to its \
          owner, then delete the file. New devices still need your approval for the company directory."

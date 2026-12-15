@@ -205,6 +205,45 @@ fn name_key(name: &str) -> String {
     name.to_lowercase()
 }
 
+/// A nevek közös ellenőrzése (a CSV-import és a távoli import, 3f-2a, ugyanezt futtatja): minden név a
+/// [`import_name`] szabálya szerint, és nincs ismétlődés kis- és nagybetűre érzéketlenül. A sorszám a hívóé
+/// (CSV-ben a fizikai sor, egy távoli kötegben a sor 1-től számolt helye).
+pub fn check_names<'a>(raw: impl IntoIterator<Item = (usize, &'a str)>) -> (Vec<(usize, String)>, Vec<CsvError>) {
+    let mut errors = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut rows = Vec::new();
+    for (line, field) in raw {
+        match import_name(field) {
+            Err(e) => errors.push(err(line, e)),
+            Ok(name) => match seen.get(&name_key(&name)) {
+                Some(first) => errors.push(err(
+                    line,
+                    format!("\"{name}\" is a duplicate of line {first} (names are compared ignoring case)"),
+                )),
+                None => {
+                    seen.insert(name_key(&name), line);
+                    rows.push((line, name));
+                }
+            },
+        }
+    }
+    (rows, errors)
+}
+
+/// Egy távoli importköteg neveinek ellenőrzése a szerveren (ugyanaz a kód, mint a CSV-nél). Az üres és a
+/// [`BATCH_ROWS`]-nál hosszabb köteg is hiba.
+pub fn check_batch_names(names: &[String]) -> std::result::Result<Vec<(usize, String)>, Vec<CsvError>> {
+    if names.is_empty() || names.len() > BATCH_ROWS {
+        return Err(vec![err(0, format!("a batch has 1-{BATCH_ROWS} names"))]);
+    }
+    let (rows, errors) = check_names(names.iter().enumerate().map(|(i, n)| (i + 1, n.as_str())));
+    if errors.is_empty() {
+        Ok(rows)
+    } else {
+        Err(errors)
+    }
+}
+
 /// A fájl ellenőrzése önmagában (a meglévő dolgozók nélkül): fejléc, nevek, ismétlődés a fájlon belül.
 /// Vissza: a (sor, név) párok, vagy az összes hiba sorszámmal.
 pub fn parse_staff_csv(data: &[u8]) -> std::result::Result<Vec<(usize, String)>, Vec<CsvError>> {
@@ -238,23 +277,8 @@ pub fn parse_staff_csv(data: &[u8]) -> std::result::Result<Vec<(usize, String)>,
     if recs.len() == 1 {
         errors.push(err(0, "The file has no employees (only the header)"));
     }
-    let mut seen: HashMap<String, usize> = HashMap::new();
-    let mut rows = Vec::new();
-    for r in &recs[1..] {
-        match import_name(&r.fields[col]) {
-            Err(e) => errors.push(err(r.line, e)),
-            Ok(name) => match seen.get(&name_key(&name)) {
-                Some(first) => errors.push(err(
-                    r.line,
-                    format!("\"{name}\" is a duplicate of line {first} (names are compared ignoring case)"),
-                )),
-                None => {
-                    seen.insert(name_key(&name), r.line);
-                    rows.push((r.line, name));
-                }
-            },
-        }
-    }
+    let (rows, name_errors) = check_names(recs[1..].iter().map(|r| (r.line, r.fields[col].as_str())));
+    errors.extend(name_errors);
     if errors.is_empty() {
         Ok(rows)
     } else {
@@ -264,6 +288,26 @@ pub fn parse_staff_csv(data: &[u8]) -> std::result::Result<Vec<(usize, String)>,
 
 // ───────────────────────── Előnézet (száraz futás) ─────────────────────────
 
+/// Egy sor, amit a `--skip-existing` kihagy, mert ilyen nevű dolgozó már van; az állapotával együtt kiírjuk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkippedRow {
+    pub line: usize,
+    /// A név, ahogy a nyilvántartásban van.
+    pub name: String,
+    /// A dolgozó állapota (`StaffView::status`): `active`, `waiting for enrolment`, `no valid code`, `disabled`.
+    pub status: &'static str,
+}
+
+impl std::fmt::Display for SkippedRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "line {}: {} ({})", self.line, self.name, self.status)?;
+        if self.status == "no valid code" {
+            write!(f, ": give them a code with `staff code`")?;
+        }
+        Ok(())
+    }
+}
+
 /// Az import előnézete a mostani állapothoz képest. Írni csak hibátlan tervvel lehet.
 #[derive(Clone, Debug)]
 pub struct ImportPlan {
@@ -271,6 +315,8 @@ pub struct ImportPlan {
     pub rows: Vec<(usize, String)>,
     /// Minden hiba sorszámmal (üres = az import elvégezhető).
     pub errors: Vec<CsvError>,
+    /// `--skip-existing`: a kihagyott, már meglévő dolgozók (mindig kiírjuk őket, csendes kihagyás nincs).
+    pub skipped: Vec<SkippedRow>,
     /// Ennyien kapnának most kódot (a 256 nyitott kódból még szabad hely).
     pub with_code: usize,
     /// A meglévő dolgozók száma.
@@ -289,44 +335,47 @@ fn free_code_slots(ef: &EnrollFile) -> usize {
     MAX_OPEN_STAFF_CODES.saturating_sub(ef.tokens.iter().filter(|t| t.expires_unix > now).count())
 }
 
-/// Ütközés a meglévő dolgozókkal és a `MAX_STAFF` korlát.
-fn check_against(sf: &StaffFile, rows: &[(usize, String)], already_planned: usize) -> Vec<CsvError> {
-    let mut errors = Vec::new();
-    let have: HashMap<String, &str> = sf.staff.iter().map(|s| (name_key(&s.name), s.name.as_str())).collect();
-    for (line, name) in rows {
-        if let Some(old) = have.get(&name_key(name)) {
-            errors.push(err(*line, format!("an employee named \"{old}\" already exists")));
-        }
-    }
-    let total = sf.staff.len() + already_planned + rows.len();
-    if total > MAX_STAFF {
-        errors.push(err(
-            0,
-            format!(
-                "Too many employees: {} existing + {} in the file = {total}, the limit is {MAX_STAFF} \
-                 ({} too many)",
-                sf.staff.len(),
-                already_planned + rows.len(),
-                total - MAX_STAFF
-            ),
-        ));
-    }
-    errors
+/// A létszámkorlát hibája (`total` = meglévők + felveendők).
+fn too_many(existing: usize, adding: usize) -> CsvError {
+    let total = existing + adding;
+    err(
+        0,
+        format!(
+            "Too many employees: {existing} existing + {adding} in the file = {total}, the limit is {MAX_STAFF} \
+             ({} too many)",
+            total - MAX_STAFF
+        ),
+    )
 }
 
-/// Száraz futás: mit csinálna az import. Nem ír semmit.
-pub fn plan_import(dir: &Path, data: &[u8]) -> Result<ImportPlan> {
+/// Száraz futás: mit csinálna az import. Nem ír semmit. `skip_existing`: a már meglévő nevű sorok nem hibák,
+/// hanem kihagyottak (a [`ImportPlan::skipped`] listában, az állapotukkal); csak kifejezett kapcsolóval.
+pub fn plan_import(dir: &Path, data: &[u8], skip_existing: bool) -> Result<ImportPlan> {
     let sf = load_staff(dir);
     let ef = load_enroll(dir);
-    let (rows, errors) = match parse_staff_csv(data) {
-        Ok(rows) => {
-            let e = check_against(&sf, &rows, 0);
-            (rows, e)
+    let mut plan = ImportPlan { rows: Vec::new(), errors: Vec::new(), skipped: Vec::new(), with_code: 0, existing: sf.staff.len() };
+    let rows = match parse_staff_csv(data) {
+        Ok(rows) => rows,
+        Err(e) => {
+            plan.errors = e;
+            return Ok(plan);
         }
-        Err(e) => (Vec::new(), e),
     };
-    let with_code = if errors.is_empty() { rows.len().min(free_code_slots(&ef)) } else { 0 };
-    Ok(ImportPlan { rows, errors, with_code, existing: sf.staff.len() })
+    let views: HashMap<String, StaffView> = list_staff(dir)?.into_iter().map(|v| (name_key(&v.name), v)).collect();
+    for (line, name) in rows {
+        match views.get(&name_key(&name)) {
+            Some(v) if skip_existing => plan.skipped.push(SkippedRow { line, name: v.name.clone(), status: v.status() }),
+            Some(v) => plan.errors.push(err(line, format!("an employee named \"{}\" already exists", v.name))),
+            None => plan.rows.push((line, name)),
+        }
+    }
+    if sf.staff.len() + plan.rows.len() > MAX_STAFF {
+        plan.errors.push(too_many(sf.staff.len(), plan.rows.len()));
+    }
+    if plan.errors.is_empty() {
+        plan.with_code = plan.rows.len().min(free_code_slots(&ef));
+    }
+    Ok(plan)
 }
 
 // ───────────────────────── Kimenet ─────────────────────────
@@ -418,31 +467,98 @@ fn publish_codes(partial: &Path, out: &Path) -> Result<()> {
 
 // ───────────────────────── Írás ─────────────────────────
 
+/// Egy félbemaradt import kódfájlja (`<out>.partial`): a benne lévő nevek (a kódokat nem adja vissza).
+/// `None`: nincs ilyen fájl.
+pub fn interrupted_import(out: &Path) -> Option<Result<Vec<String>>> {
+    let partial = partial_path(out);
+    fs::symlink_metadata(&partial).ok()?;
+    Some((|| {
+        let data = fs::read(&partial)?;
+        let recs = parse_csv(&data).map_err(|e| anyhow!("{} is not a codes file: {e}", partial.display()))?;
+        if recs.first().map(|r| r.fields.join(",")) != Some(OUT_HEADER.to_string()) {
+            return Err(anyhow!("{} is not a codes file of an import", partial.display()));
+        }
+        Ok(recs[1..]
+            .iter()
+            .map(|r| {
+                let n = &r.fields[0];
+                // a képlet elleni előtag levétele (a kimenet csak veszélyes kezdőkarakter elé tesz `'`-t)
+                match n.strip_prefix('\'') {
+                    Some(rest) if rest.starts_with(['=', '+', '-', '@', '\t', '\r']) => rest.to_string(),
+                    _ => n.clone(),
+                }
+            })
+            .collect())
+    })())
+}
+
+/// Szöveg egy félbemaradt importról: hány dolgozó és kik vannak a `.partial` fájlban, és mi a teendő.
+pub fn interrupted_import_message(out: &Path, names: &[String]) -> String {
+    format!(
+        "A previous import into {out} stopped before it finished: {partial} holds the codes of {n} employee(s): {list}.\n\
+         Keep that file secret, and keep it: rename it (e.g. to a name ending in -part1.csv). Then import the rest \
+         with the same CSV file, --skip-existing and a new --codes-out file; the employees already added are skipped \
+         and listed by name.",
+        out = out.display(),
+        partial = partial_path(out).display(),
+        n = names.len(),
+        list = names.join(", ")
+    )
+}
+
 /// A sikeres import eredménye.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImportOutcome {
     pub added: usize,
     pub with_code: usize,
     pub codes_file: PathBuf,
+    /// `--skip-existing`: a kihagyott sorok (a hívó kiírja őket).
+    pub skipped: Vec<SkippedRow>,
 }
 
-/// Egy felvett dolgozó a köteg után: név, és ha kapott, a kód a lejáratával.
-type Added = (String, Option<(String, u64)>);
+/// Egy felvett dolgozó a köteg után.
+#[derive(Clone, Debug)]
+pub struct AddedStaff {
+    pub line: usize,
+    pub id: String,
+    pub name: String,
+    /// A kód és a lejárata, ha kapott.
+    pub code: Option<(String, u64)>,
+}
 
-/// Egy köteg felvétele egy `admin.lock` alatt, mindent vagy semmit. Vissza: soronként a név és a kód.
-fn apply_batch(dir: &Path, batch: &[(usize, String)], ttl_secs: u64) -> Result<Vec<Added>> {
+/// Miért nem ment át egy köteg (semmi nem íródott). Név nincs benne: a szerver ebből hibakódot ad.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchRefusal {
+    /// Ezen a soron lévő név már létezik (az ellenőrzés óta vették fel).
+    Exists { line: usize },
+    /// A `MAX_STAFF` korlát.
+    Full,
+}
+
+/// Egy köteg felvétele egy `admin.lock` alatt, mindent vagy semmit. A kötegben legfeljebb `max_codes` kód
+/// születik (a 256 nyitott kódon belül; a távoli import futásonkénti korlátja is ide jön). A visszautasítás és
+/// a hibák szövege nem tartalmaz nevet (a szerver naplójába sem kerülhet).
+pub(crate) fn apply_batch(
+    dir: &Path,
+    batch: &[(usize, String)],
+    ttl_secs: u64,
+    max_codes: usize,
+) -> Result<std::result::Result<Vec<AddedStaff>, BatchRefusal>> {
     let _l = DirLock::acquire(dir)?;
     let mut sf = load_staff(dir);
     let mut ef = load_enroll(dir);
-    let errors = check_against(&sf, batch, 0);
-    if let Some(e) = errors.first() {
-        return Err(anyhow!("The data changed since the check: {e}"));
+    let have: std::collections::HashSet<String> = sf.staff.iter().map(|s| name_key(&s.name)).collect();
+    if let Some((line, _)) = batch.iter().find(|(_, n)| have.contains(&name_key(n))) {
+        return Ok(Err(BatchRefusal::Exists { line: *line }));
+    }
+    if sf.staff.len() + batch.len() > MAX_STAFF {
+        return Ok(Err(BatchRefusal::Full));
     }
     ef.tokens.retain(|t| t.expires_unix > now_unix());
-    let mut free = free_code_slots(&ef);
+    let mut free = free_code_slots(&ef).min(max_codes);
     let ctx = if free > 0 { Some(CodeCtx::load(dir, true)?) } else { None };
     let mut out = Vec::with_capacity(batch.len());
-    for (_, name) in batch {
+    for (line, name) in batch {
         let id = random_hex_id();
         let code = match (&ctx, free) {
             (Some(ctx), 1..) => {
@@ -455,7 +571,7 @@ fn apply_batch(dir: &Path, batch: &[(usize, String)], ttl_secs: u64) -> Result<V
             _ => None,
         };
         sf.staff.push(StaffRec {
-            id,
+            id: id.clone(),
             name: name.clone(),
             created_unix: now_unix(),
             disabled: false,
@@ -463,7 +579,7 @@ fn apply_batch(dir: &Path, batch: &[(usize, String)], ttl_secs: u64) -> Result<V
             approved: Vec::new(),
             role: member_role(),
         });
-        out.push((name.clone(), code));
+        out.push(AddedStaff { line: *line, id, name: name.clone(), code });
     }
     // Mindent vagy semmit: előbb a kódok, aztán a dolgozók; ha a második írás elbukik, a régi enroll.json visszaáll.
     let enroll_path = dir.join("enroll.json");
@@ -479,77 +595,128 @@ fn apply_batch(dir: &Path, batch: &[(usize, String)], ttl_secs: u64) -> Result<V
             Err(r) => anyhow!("Cannot write staff.json: {e}; restoring enroll.json also failed: {r}"),
         });
     }
-    Ok(out)
+    Ok(Ok(out))
+}
+
+/// A kódfájl sorai egy kötegből.
+fn codes_lines(done: &[AddedStaff]) -> String {
+    let mut text = String::new();
+    for a in done {
+        match &a.code {
+            Some((c, exp)) => text.push_str(&csv_out_line(&[&a.name, c, &utc_string(*exp), ""])),
+            None => text.push_str(&csv_out_line(&[
+                &a.name,
+                "",
+                "",
+                "no code yet (256 open codes): issue one later with `staff code`",
+            ])),
+        }
+    }
+    text
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tesztekhez: az import ennél a kötegnél (0-tól) megszakad, mintha a köteg elbukott volna.
+    pub(super) static STOP_BEFORE_BATCH: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// Valódi import (`--yes`). A teljes fájlt újraellenőrzi; hibánál semmit nem ír, a kódfájlt sem hozza létre.
 /// Kötegenként ír, a kódok azonnal a `<out>.partial` fájlba kerülnek (0600); siker után a fájl `out` néven
-/// jelenik meg. Ha egy későbbi köteg elbukik, a hiba megmondja, hány dolgozó jött létre, és hol vannak a kódjaik.
-pub fn apply_import(dir: &Path, data: &[u8], ttl_secs: u64, out: &Path) -> Result<ImportOutcome> {
-    let plan = plan_import(dir, data)?;
+/// jelenik meg. Ha egy későbbi köteg elbukik, a hiba név szerint megmondja, kik jöttek létre, hol vannak a
+/// kódjaik, és hogyan importálható a maradék (`skip_existing`, csak kifejezett kapcsolóval).
+pub fn apply_import(dir: &Path, data: &[u8], ttl_secs: u64, out: &Path, skip_existing: bool) -> Result<ImportOutcome> {
+    let plan = plan_import(dir, data, skip_existing)?;
     if !plan.errors.is_empty() {
         let list: Vec<String> = plan.errors.iter().take(20).map(|e| e.to_string()).collect();
         let more = plan.errors.len().saturating_sub(20);
+        let hint = if plan.errors.iter().any(|e| e.msg.contains("already exists")) {
+            "\n(If an earlier import of this file stopped half-way, import the rest with --skip-existing.)"
+        } else {
+            ""
+        };
         return Err(anyhow!(
-            "Nothing was imported; fix the file first:\n  {}{}",
+            "Nothing was imported; fix the file first:\n  {}{}{hint}",
             list.join("\n  "),
             if more > 0 { format!("\n  … and {more} more") } else { String::new() }
         ));
     }
+    if plan.rows.is_empty() {
+        return Err(anyhow!("Nothing to import: every employee in the file already exists (see the skipped list)."));
+    }
     if fs::symlink_metadata(out).is_ok() {
         return Err(anyhow!("{} already exists; it is not overwritten (choose another name)", out.display()));
+    }
+    if let Some(prev) = interrupted_import(out) {
+        let names = prev?;
+        return Err(anyhow!("{}", interrupted_import_message(out, &names)));
     }
     let partial = partial_path(out);
     let mut f = create_private(&partial)?;
     append_synced(&mut f, &format!("{OUT_HEADER}\r\n"))?;
-    let mut added = 0usize;
-    let mut with_code = 0usize;
-    for batch in plan.rows.chunks(BATCH_ROWS) {
-        let done = match apply_batch(dir, batch, ttl_secs) {
-            Ok(d) => d,
-            Err(e) => {
-                let first = batch[0].0;
-                if added == 0 {
-                    drop(f);
-                    let _ = fs::remove_file(&partial);
-                    return Err(anyhow!("{e:#}\nNothing was imported."));
+    let mut added: Vec<AddedStaff> = Vec::new();
+    for (i, batch) in plan.rows.chunks(BATCH_ROWS).enumerate() {
+        let result = {
+            #[cfg(test)]
+            {
+                if STOP_BEFORE_BATCH.with(|c| c.get()) == Some(i) {
+                    Err(anyhow!("simulated interruption"))
+                } else {
+                    apply_batch(dir, batch, ttl_secs, usize::MAX)
                 }
-                return Err(anyhow!(
-                    "{e:#}\nThe import stopped at line {first}: {added} employees (the lines before it) were added; \
-                     their codes are in {} (keep it secret). Remove those lines from the file before running it again.",
-                    partial.display()
-                ));
+            }
+            #[cfg(not(test))]
+            {
+                let _ = i;
+                apply_batch(dir, batch, ttl_secs, usize::MAX)
             }
         };
-        let mut text = String::new();
-        for (name, code) in &done {
-            match code {
-                Some((c, exp)) => {
-                    with_code += 1;
-                    text.push_str(&csv_out_line(&[name, c, &utc_string(*exp), ""]));
+        let reason = match result {
+            Ok(Ok(done)) => {
+                let text = codes_lines(&done);
+                added.extend(done);
+                if let Err(e) = append_synced(&mut f, &text) {
+                    let last = &added[added.len() - batch.len()..];
+                    let names: Vec<&str> = last.iter().filter(|a| a.code.is_some()).map(|a| a.name.as_str()).collect();
+                    return Err(anyhow!(
+                        "{} employees were added, but the codes of the last batch could not be written to {}: {e}. \
+                         Issue new codes with `staff code` for: {}",
+                        added.len(),
+                        partial.display(),
+                        names.join(", ")
+                    ));
                 }
-                None => text.push_str(&csv_out_line(&[
-                    name,
-                    "",
-                    "",
-                    "no code yet (256 open codes): issue one later with `staff code`",
-                ])),
+                continue;
             }
+            Ok(Err(BatchRefusal::Exists { line })) => {
+                format!("line {line}: an employee with this name was added since the check")
+            }
+            Ok(Err(BatchRefusal::Full)) => format!("the limit of {MAX_STAFF} employees was reached since the check"),
+            Err(e) => format!("{e:#}"),
+        };
+        let first = batch[0].0;
+        if added.is_empty() {
+            drop(f);
+            let _ = fs::remove_file(&partial);
+            return Err(anyhow!("{reason}\nNothing was imported."));
         }
-        added += done.len();
-        if let Err(e) = append_synced(&mut f, &text) {
-            let names: Vec<&str> = done.iter().filter(|d| d.1.is_some()).map(|d| d.0.as_str()).collect();
-            return Err(anyhow!(
-                "{added} employees were added, but the codes of the last batch could not be written to {}: {e}. \
-                 Issue new codes with `staff code` for: {}",
-                partial.display(),
-                names.join(", ")
-            ));
-        }
+        let names: Vec<&str> = added.iter().map(|a| a.name.as_str()).collect();
+        return Err(anyhow!(
+            "{reason}\nThe import stopped at line {first}. Added before the stop (lines {}-{}, {} employees): {}.\n\
+             Their codes are in {} (keep it secret, and keep it: rename it, e.g. to a name ending in -part1.csv).\n\
+             To import the rest: run the same file again with --skip-existing and a new --codes-out file; the \
+             employees already added are skipped and listed by name.",
+            added[0].line,
+            added[added.len() - 1].line,
+            added.len(),
+            names.join(", "),
+            partial.display()
+        ));
     }
     drop(f);
     publish_codes(&partial, out)?;
-    Ok(ImportOutcome { added, with_code, codes_file: out.to_path_buf() })
+    let with_code = added.iter().filter(|a| a.code.is_some()).count();
+    Ok(ImportOutcome { added: added.len(), with_code, codes_file: out.to_path_buf(), skipped: plan.skipped })
 }
 
 #[cfg(test)]

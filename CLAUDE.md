@@ -162,6 +162,10 @@ Plan: `docs/PHASE3-PLAN.md`. Stop points: report after each part; permission mat
   code`, was `code expired`). Codes file `<F>.partial` (0600, create_new) written per batch, hard-linked to `<F>` only
   on success; formula guard `'` + quotes for =,+,-,@,tab,CR. `CodeCtx` (load once, `make`) shared with
   `create_enroll_code_locked`. `*.csv` in `.gitignore`. No new server state (no SCALING row).
+  Resume (2026-12-15): a stopped import lists the added rows BY NAME + the `.partial` path; a leftover `.partial` of
+  the same `--codes-out` is reported by name at the next run (never overwritten); `--skip-existing` (never default)
+  skips existing names and always lists them with line + status (`SkippedRow`). Names checked by one function
+  `check_names` (CSV and remote batches). `apply_batch` returns `BatchRefusal` (no names: safe for the server log).
   Next: 3f-2 (remote import, `docs/PHASE3E-V8-PLAN.md` 8.3, f2 = 500 rows / 24 h + SCALING row) only after owner approval.
 Planned: 3f-2 remote CSV import; later: parallel client upload, fan-out variant B; phase 4 hash-chained
 metadata log, optional company recovery (Shamir), hardware keys/passkeys, root rotation tooling, packaging, threat model, SBOM.

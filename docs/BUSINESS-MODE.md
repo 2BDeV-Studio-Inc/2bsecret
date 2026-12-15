@@ -767,6 +767,7 @@ távoli import (`twobsecret-admin --server`, kötegelt művelet a kvótával) a 
 ```
 twobsecret-server --dir D staff import dolgozok.csv                                # száraz futás (alap)
 twobsecret-server --dir D staff import dolgozok.csv --yes --codes-out kodok.csv [--hours 72]
+twobsecret-server --dir D staff import dolgozok.csv --skip-existing --yes --codes-out kodok-2.csv   # a maradék
 ```
 
 ## A bemenet
@@ -803,6 +804,26 @@ twobsecret-server --dir D staff import dolgozok.csv --yes --codes-out kodok.csv 
   adott sor előttiek), és hogy a kódjaik a `.partial` fájlban vannak.
 * **Idempotencia:** ugyanaz a fájl másodszor „already exists” hibákat ad a sorszámokkal, és semmit nem ír. Nincs
   ismétlődő dolgozó.
+
+## Ha az import félbemaradt
+
+Ha egy köteg elbukik (párhuzamos változás, lemezhiba), az import megáll, és a hibaüzenet:
+
+* **név szerint** felsorolja, kik jöttek létre (a sorszámokkal: „Added before the stop (lines 2-151, 150
+  employees): …”), és hogy a kódjaik a `<FÁJL>.partial` fájlban vannak (0600; titkos, és meg kell tartani);
+* megmondja a folytatást: a fájlt nevezd át (pl. `kodok-part1.csv`), majd ugyanazt a CSV-t futtasd újra
+  **`--skip-existing`**-gel és egy új `--codes-out` fájllal.
+
+Ha a program meg sem tudta írni az üzenetet (áramszünet, leállított folyamat), a **következő indítás** mondja meg:
+ugyanazzal a `--codes-out`-tal a száraz futás és az írás is felismeri a megmaradt `.partial` fájlt, és név szerint
+kiírja, kiknek a kódja van benne (a kódokat nem). Felülírni soha nem írja felül.
+
+Ugyanaz a fájl kapcsoló nélkül a meglévő neveket továbbra is **hibának** veszi (sorszámmal), semmit nem ír, és a
+`--skip-existing`-et javasolja. A **`--skip-existing` soha nem alapértelmezett**, és csendes kihagyás nincs: a
+kihagyott sorokat a száraz futás és az írás is kiírja, sorszámmal, névvel és a dolgozó állapotával
+(`waiting for enrolment`, `active`, `disabled`, `no valid code`). A `no valid code` állapotú dolgozó létrejött, de
+nincs érvényes kódja (pl. a köteg után, a kód kiírása előtt állt le a program): neki `staff code NAME` ad kódot.
+A kapcsoló csak a meglévő nevet engedi el; a fájlon belüli ismétlődés és minden más hiba továbbra is hiba.
 * **256 nyitott kód (f1 = (i)):** egyszerre legfeljebb 256 fel nem használt kód lehet. Az import annyi kódot ad ki,
   amennyi ebből még szabad (a lejártak nem számítanak); a többi dolgozó kód nélkül jön létre (állapota *no valid
   code*), és később a `staff code NAME`-mel kap kódot, amikor a nyitott kódok elfogynak vagy lejárnak. Az előnézet ezt

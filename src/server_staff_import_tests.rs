@@ -155,13 +155,13 @@ fn import_writes_members_codes_and_a_private_file() {
             .map(|s| s.to_string())
             .collect();
     let csv = names_csv(&names);
-    let plan = plan_import(&data, &csv).unwrap();
+    let plan = plan_import(&data, &csv, false).unwrap();
     assert!(plan.errors.is_empty(), "{:?}", plan.errors);
     assert_eq!((plan.rows.len(), plan.with_code, plan.without_code()), (6, 6, 0));
     // a száraz futás nem ír semmit
     assert_eq!(snapshot(&data).0, None);
 
-    let r = apply_import(&data, &csv, 3600, &out).unwrap();
+    let r = apply_import(&data, &csv, 3600, &out, false).unwrap();
     assert_eq!((r.added, r.with_code), (6, 6));
     assert!(!partial_path(&out).exists(), "the .partial file must be gone after success");
     #[cfg(unix)]
@@ -205,16 +205,16 @@ fn import_writes_members_codes_and_a_private_file() {
 fn second_run_with_the_same_file_creates_no_duplicates() {
     let (d, data) = init_dir("idem");
     let csv = b"name\nKiss Anna\nNagy B\xC3\xA9la\n";
-    apply_import(&data, csv, 3600, &d.path().join("a.csv")).unwrap();
+    apply_import(&data, csv, 3600, &d.path().join("a.csv"), false).unwrap();
     let before = snapshot(&data);
-    let plan = plan_import(&data, csv).unwrap();
+    let plan = plan_import(&data, csv, false).unwrap();
     assert!(has(&plan.errors, 2, "already exists") && has(&plan.errors, 3, "already exists"), "{:?}", plan.errors);
-    let e = apply_import(&data, csv, 3600, &d.path().join("b.csv")).unwrap_err();
+    let e = apply_import(&data, csv, 3600, &d.path().join("b.csv"), false).unwrap_err();
     assert!(format!("{e:#}").contains("Nothing was imported"), "{e:#}");
     assert_eq!(snapshot(&data), before);
     assert!(!d.path().join("b.csv").exists() && !partial_path(&d.path().join("b.csv")).exists());
     // kis- és nagybetű sem számít a meglévőkkel szemben
-    assert!(has(&plan_import(&data, b"name\nKISS ANNA\n").unwrap().errors, 2, "\"Kiss Anna\" already exists"));
+    assert!(has(&plan_import(&data, b"name\nKISS ANNA\n", false).unwrap().errors, 2, "\"Kiss Anna\" already exists"));
     assert_eq!(list_staff(&data).unwrap().len(), 2);
 }
 
@@ -228,7 +228,7 @@ fn a_bad_file_writes_nothing() {
     let mut names: Vec<String> = (0..120).map(|i| format!("Új {i}")).collect();
     names.push("Régi Rudi".into());
     for csv in [names_csv(&names), b"name\nAnna\n\"Tab\tTamas\"\n".to_vec(), b"name,role\nAnna,admin\n".to_vec()] {
-        assert!(apply_import(&data, &csv, 3600, &out).is_err());
+        assert!(apply_import(&data, &csv, 3600, &out, false).is_err());
         assert_eq!(snapshot(&data), before);
         assert!(!out.exists() && !partial_path(&out).exists());
     }
@@ -240,14 +240,14 @@ fn existing_output_is_never_overwritten() {
     let out = d.path().join("k.csv");
     fs::write(&out, "régi tartalom").unwrap();
     let before = snapshot(&data);
-    let e = apply_import(&data, b"name\nAnna\n", 3600, &out).unwrap_err();
+    let e = apply_import(&data, b"name\nAnna\n", 3600, &out, false).unwrap_err();
     assert!(format!("{e:#}").contains("not overwritten"), "{e:#}");
     assert_eq!(fs::read_to_string(&out).unwrap(), "régi tartalom");
     assert_eq!(snapshot(&data), before);
     // egy előző, félbemaradt import .partial fájlja sem íródik felül
     let out2 = d.path().join("k2.csv");
     fs::write(partial_path(&out2), "félbemaradt").unwrap();
-    assert!(apply_import(&data, b"name\nAnna\n", 3600, &out2).is_err());
+    assert!(apply_import(&data, b"name\nAnna\n", 3600, &out2, false).is_err());
     assert_eq!(fs::read_to_string(partial_path(&out2)).unwrap(), "félbemaradt");
     assert_eq!(snapshot(&data), before);
     // szimbolikus linket sem követ
@@ -256,7 +256,7 @@ fn existing_output_is_never_overwritten() {
         let target = d.path().join("cel.txt");
         let out3 = d.path().join("k3.csv");
         std::os::unix::fs::symlink(&target, partial_path(&out3)).unwrap();
-        assert!(apply_import(&data, b"name\nAnna\n", 3600, &out3).is_err());
+        assert!(apply_import(&data, b"name\nAnna\n", 3600, &out3, false).is_err());
         assert!(!target.exists());
     }
 }
@@ -266,10 +266,10 @@ fn at_most_256_open_codes_the_rest_without_code() {
     let (d, data) = init_dir("256");
     let names: Vec<String> = (1..=257).map(|i| format!("Dolgozó {i:03}")).collect();
     let csv = names_csv(&names);
-    let plan = plan_import(&data, &csv).unwrap();
+    let plan = plan_import(&data, &csv, false).unwrap();
     assert_eq!((plan.with_code, plan.without_code()), (256, 1));
     let out = d.path().join("k.csv");
-    let r = apply_import(&data, &csv, 3600, &out).unwrap();
+    let r = apply_import(&data, &csv, 3600, &out, false).unwrap();
     assert_eq!((r.added, r.with_code), (257, 256));
     let recs = parse_csv(&fs::read(&out).unwrap()).unwrap();
     assert_eq!(recs.len(), 258);
@@ -281,13 +281,13 @@ fn at_most_256_open_codes_the_rest_without_code() {
     assert_eq!(load_enroll(&data).tokens.len(), 256);
     assert_eq!(list_staff(&data).unwrap().iter().filter(|s| s.status() == "no valid code").count(), 1);
     // most egyetlen szabad hely sincs: a következő import mindenkit kód nélkül vesz fel
-    let r2 = apply_import(&data, "name\nKései Kata\n".as_bytes(), 3600, &d.path().join("k2.csv")).unwrap();
+    let r2 = apply_import(&data, "name\nKései Kata\n".as_bytes(), 3600, &d.path().join("k2.csv"), false).unwrap();
     assert_eq!((r2.added, r2.with_code), (1, 0));
     // a lejárt kód helye felszabadul (ugyanaz a szabály, mint a `staff code`-nál)
     let mut ef = load_enroll(&data);
     ef.tokens[0].expires_unix = 1;
     save_enroll(&data, &ef).unwrap();
-    assert_eq!(plan_import(&data, b"name\nX\n").unwrap().with_code, 1);
+    assert_eq!(plan_import(&data, b"name\nX\n", false).unwrap().with_code, 1);
 }
 
 #[test]
@@ -297,7 +297,7 @@ fn open_codes_already_in_use_reduce_the_import_codes() {
         add_staff(&data, &format!("Meglévő {i}"), 3600).unwrap();
     }
     let names: Vec<String> = (0..256).map(|i| format!("Új {i}")).collect();
-    let plan = plan_import(&data, &names_csv(&names)).unwrap();
+    let plan = plan_import(&data, &names_csv(&names), false).unwrap();
     assert_eq!((plan.existing, plan.with_code, plan.without_code()), (3, 253, 3));
 }
 
@@ -306,10 +306,10 @@ fn staff_limit_is_checked_before_writing() {
     let (d, data) = init_dir("max");
     add_staff(&data, "Első", 3600).unwrap();
     let names: Vec<String> = (0..MAX_STAFF).map(|i| format!("N{i}")).collect();
-    let plan = plan_import(&data, &names_csv(&names)).unwrap();
+    let plan = plan_import(&data, &names_csv(&names), false).unwrap();
     assert!(has(&plan.errors, 0, "(1 too many)"), "{:?}", plan.errors);
     let before = snapshot(&data);
-    assert!(apply_import(&data, &names_csv(&names), 3600, &d.path().join("k.csv")).is_err());
+    assert!(apply_import(&data, &names_csv(&names), 3600, &d.path().join("k.csv"), false).is_err());
     assert_eq!(snapshot(&data), before);
 }
 
@@ -320,12 +320,11 @@ fn a_batch_is_all_or_nothing() {
     let before = snapshot(&data);
     // a köteg ellenőrzése után derül ki az ütközés (pl. közben valaki felvette): a köteg egésze elmarad
     let batch = vec![(2, "Új Ubul".to_string()), (3, "ütköző ödön".to_string())];
-    let e = apply_batch(&data, &batch, 3600).unwrap_err();
-    assert!(format!("{e:#}").contains("line 3"), "{e:#}");
+    assert_eq!(apply_batch(&data, &batch, 3600, usize::MAX).unwrap().unwrap_err(), BatchRefusal::Exists { line: 3 });
     assert_eq!(snapshot(&data), before);
     // egy jó köteg egyben megy
     let ok: Vec<(usize, String)> = (0..BATCH_ROWS).map(|i| (i + 2, format!("K{i}"))).collect();
-    assert_eq!(apply_batch(&data, &ok, 3600).unwrap().len(), BATCH_ROWS);
+    assert_eq!(apply_batch(&data, &ok, 3600, usize::MAX).unwrap().unwrap().len(), BATCH_ROWS);
     assert_eq!(list_staff(&data).unwrap().len(), 1 + BATCH_ROWS);
 }
 
@@ -333,9 +332,100 @@ fn a_batch_is_all_or_nothing() {
 fn many_rows_go_in_batches_of_fifty() {
     let (d, data) = init_dir("many");
     let names: Vec<String> = (0..123).map(|i| format!("Sok {i}")).collect();
-    let r = apply_import(&data, &names_csv(&names), 3600, &d.path().join("k.csv")).unwrap();
+    let r = apply_import(&data, &names_csv(&names), 3600, &d.path().join("k.csv"), false).unwrap();
     assert_eq!((r.added, r.with_code), (123, 123));
     assert_eq!(list_staff(&data).unwrap().len(), 123);
     // a zár minden köteg után felszabadult
     assert!(!data.join(LOCK_FILE).exists());
+}
+
+#[test]
+fn an_interrupted_import_is_reported_by_name_and_the_rest_needs_skip_existing() {
+    let (d, data) = init_dir("resume");
+    let mut names: Vec<String> = (0..120).map(|i| format!("Új {i:03}")).collect();
+    names[1] = "=Képlet Kata".into();
+    let csv = names_csv(&names);
+    let out = d.path().join("kodok.csv");
+
+    // ── megszakadás a 2. köteg előtt: az első 50 dolgozó megvan, a kódjaik a .partial fájlban ──
+    STOP_BEFORE_BATCH.with(|c| c.set(Some(1)));
+    let e = format!("{:#}", apply_import(&data, &csv, 3600, &out, false).unwrap_err());
+    STOP_BEFORE_BATCH.with(|c| c.set(None));
+    assert!(e.contains("stopped at line 52"), "{e}");
+    assert!(e.contains("Added before the stop (lines 2-51, 50 employees)"), "{e}");
+    assert!(e.contains("Új 000") && e.contains("=Képlet Kata") && e.contains("Új 049") && !e.contains("Új 050"), "{e}");
+    assert!(e.contains(&partial_path(&out).display().to_string()) && e.contains("--skip-existing"), "{e}");
+    assert!(!out.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(partial_path(&out)).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    assert_eq!(list_staff(&data).unwrap().len(), 50);
+    // a .partial nevei (a képlet elleni előtag nélkül), kódok nélkül
+    let in_partial = interrupted_import(&out).unwrap().unwrap();
+    assert_eq!(in_partial, names[..50].to_vec());
+    let partial_before = fs::read(partial_path(&out)).unwrap();
+    let before = snapshot(&data);
+
+    // ── ugyanaz a fájl kapcsoló nélkül: a meglévők hibák (sorszámmal), és a súgó a kapcsolót javasolja ──
+    let plan = plan_import(&data, &csv, false).unwrap();
+    assert_eq!(plan.errors.len(), 50);
+    assert!(has(&plan.errors, 2, "\"Új 000\" already exists"));
+    let e = format!("{:#}", apply_import(&data, &csv, 3600, &d.path().join("k2.csv"), false).unwrap_err());
+    assert!(e.contains("Nothing was imported") && e.contains("--skip-existing"), "{e}");
+    // ugyanabba a kimenetbe a kapcsolóval sem: a félbemaradt .partial-t név szerint megnevezi, nem írja felül
+    let e = format!("{:#}", apply_import(&data, &csv, 3600, &out, true).unwrap_err());
+    assert!(e.contains("stopped before it finished") && e.contains("50 employee(s)") && e.contains("Új 049"), "{e}");
+    assert_eq!(snapshot(&data), before);
+    assert_eq!(fs::read(partial_path(&out)).unwrap(), partial_before);
+
+    // ── a maradék: --skip-existing és új kimenet; a kihagyottak listája sorszámmal és állapottal ──
+    let plan = plan_import(&data, &csv, true).unwrap();
+    assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+    assert_eq!((plan.rows.len(), plan.skipped.len()), (70, 50));
+    assert_eq!(plan.skipped[0], SkippedRow { line: 2, name: "Új 000".into(), status: "waiting for enrolment" });
+    assert_eq!(plan.skipped[0].to_string(), "line 2: Új 000 (waiting for enrolment)");
+    let out2 = d.path().join("kodok-2.csv");
+    let r = apply_import(&data, &csv, 3600, &out2, true).unwrap();
+    assert_eq!((r.added, r.with_code, r.skipped.len()), (70, 70, 50));
+    assert_eq!(r.skipped.iter().map(|s| s.line).collect::<Vec<_>>(), (2..=51).collect::<Vec<_>>());
+    // nincs ismétlődés, mindenki pontosan egyszer
+    let all = list_staff(&data).unwrap();
+    assert_eq!(all.len(), 120);
+    let mut keys: Vec<String> = all.iter().map(|s| s.name.to_lowercase()).collect();
+    keys.dedup();
+    assert_eq!(keys.len(), 120);
+    assert_eq!(parse_csv(&fs::read(&out2).unwrap()).unwrap().len(), 71);
+    // a régi .partial érintetlen maradt
+    assert_eq!(fs::read(partial_path(&out)).unwrap(), partial_before);
+    // harmadszor: minden megvan, nincs mit felvenni (és ezt kimondja)
+    let e = format!("{:#}", apply_import(&data, &csv, 3600, &d.path().join("k3.csv"), true).unwrap_err());
+    assert!(e.contains("Nothing to import"), "{e}");
+    assert_eq!(list_staff(&data).unwrap().len(), 120);
+}
+
+#[test]
+fn skipped_rows_without_a_code_say_what_to_do() {
+    let row = SkippedRow { line: 7, name: "Kód Nélküli".into(), status: "no valid code" };
+    assert_eq!(row.to_string(), "line 7: Kód Nélküli (no valid code): give them a code with `staff code`");
+    // a kapcsoló nélkül a meglévő név hiba; vele kihagyott, és a lista a sorszámot mondja
+    let (_d, data) = init_dir("skipnc");
+    add_staff(&data, "Meglévő Mari", 3600).unwrap();
+    let csv = "name\nÚj Ubul\nMEGLÉVŐ MARI\n".as_bytes();
+    assert!(has(&plan_import(&data, csv, false).unwrap().errors, 3, "already exists"));
+    let p = plan_import(&data, csv, true).unwrap();
+    assert_eq!(p.skipped, vec![SkippedRow { line: 3, name: "Meglévő Mari".into(), status: "waiting for enrolment" }]);
+    assert_eq!(p.rows, vec![(2, "Új Ubul".to_string())]);
+}
+
+#[test]
+fn batch_names_are_checked_with_the_same_rules() {
+    let ok: Vec<String> = vec!["Kiss Anna".into(), " Nagy Béla ".into()];
+    assert_eq!(check_batch_names(&ok).unwrap(), vec![(1, "Kiss Anna".to_string()), (2, "Nagy Béla".to_string())]);
+    assert!(check_batch_names(&[]).is_err());
+    assert!(check_batch_names(&vec!["x".to_string(); BATCH_ROWS + 1]).is_err());
+    let bad: Vec<String> = vec!["Anna".into(), "ANNA".into(), "a\tb".into(), "".into(), "Rejt\u{200B}ett".into()];
+    let e = check_batch_names(&bad).unwrap_err();
+    assert!(has(&e, 2, "duplicate of line 1") && has(&e, 3, "control") && has(&e, 4, "empty") && has(&e, 5, "invisible"), "{e:?}");
 }
