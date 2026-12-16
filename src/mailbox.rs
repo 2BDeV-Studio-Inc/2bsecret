@@ -252,6 +252,9 @@ fn check_ok(r: Response) -> Result<Response> {
         Some(E_ADMIN_REUSED) => "This request was already sent with other content. Refresh and try again.",
         Some(E_ADMIN_TARGET_DISABLED) => "This employee is disabled: enable them first.",
         Some(E_ADMIN_EXISTS) => "An employee with this name already exists.",
+        Some(E_ADMIN_IMPORT_LIMIT) => "The remote import limit is reached: at most 500 employees per 24 hours can be \
+            added remotely. Continue later, or use the command line on the server (twobsecret-server staff import), \
+            which has no such limit.",
         Some(E_ADMIN_STALE) => "The server's state changed since your last refresh (for example a device sent a new key). \
             Refresh, check again, and repeat.",
         Some(E_POLICY) => "The company policy does not allow this.",
@@ -5104,6 +5107,14 @@ mod phase2_tests {
         include!("mailbox_admin2_tests.rs");
         // 3e-2: csoportlista a szerveren (helyben és távolról), `GroupsGet`, `FetchPrekeys`.
         include!("mailbox_groups_tests.rs");
+        // 3f-2a: távoli import (protokoll, szerver, kliens meghajtó felület nélkül).
+        mod import {
+            use super::*;
+            use crate::mailbox::remote_admin::{
+                import_journal_path, ImportCodeReason, RemoteAdmin, BEFORE_BATCH, FAIL_CODES_WRITE_AT,
+            };
+            include!("mailbox_import_tests.rs");
+        }
 
         /// 3d-3: a távoli admin panel végponttól végpontig.
         #[cfg(feature = "gui")]

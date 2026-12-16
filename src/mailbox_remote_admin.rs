@@ -404,6 +404,383 @@ impl RemoteAdmin {
     }
 }
 
+// ───────────────────────── 3f-2a: távoli import (kliens, felület nélkül) ─────────────────────────
+
+/// A távoli import naplója a kódfájl mellett: `<out>.import-journal` (0600). **Kód nincs benne**, csak kötegenként
+/// a kérés azonosítója, a nevek és az állapot; ebből tudja a folytatás, mi történt egy megszakadt kötegnél.
+pub fn import_journal_path(out: &Path) -> PathBuf {
+    let mut s = out.as_os_str().to_os_string();
+    s.push(".import-journal");
+    PathBuf::from(s)
+}
+
+/// Miért kér a távoli import TOTP-kódot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportCodeReason {
+    /// A futás indítása (egy kód a teljes futásra, 5 perces ablakkal).
+    Start,
+    /// Lejárt a futás ablaka: a következő köteg új kóddal megy (az eddigiek megmaradnak).
+    WindowExpired,
+}
+
+/// A napló egy sora (JSON soronként).
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum JournalLine {
+    Start { run_id: String, batches: usize, hours: u32 },
+    /// A köteg elküldése ELŐTT (fsync), hogy egy megszakadásnál tudjuk, mit kell újrakérni.
+    Pending { batch: usize, request_id: String, names: Vec<String>, sent_unix: u64 },
+    /// A kódok a kódfájlban vannak.
+    Done { batch: usize },
+    /// A szerver elutasította: semmi nem jött létre belőle.
+    Refused { batch: usize },
+    /// A folytatás lezárta (név szerinti jelentés után).
+    Resolved { batch: usize },
+}
+
+/// Egy sikeres távoli import.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteImportOutcome {
+    pub added: usize,
+    pub with_code: usize,
+    pub codes_file: PathBuf,
+    /// `skip_existing`: a kihagyott, már meglévő dolgozók (a hívó kiírja őket).
+    pub skipped: Vec<crate::server::staff::csv_import::SkippedRow>,
+}
+
+/// Egy megszakadt távoli import folytatásának eredménye, név szerint.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImportResumeReport {
+    /// A kódjuk most került a kódfájlba (a szerver 10 percig tárolt válaszából, ugyanazzal a `request_id`-vel).
+    pub recovered: Vec<String>,
+    /// Létrejöttek, de a kódjuk elveszett: új kódot kell adni nekik (`AdminStaffCode` / `staff code`).
+    pub need_new_code: Vec<String>,
+    /// Nem jöttek létre: újra importálni kell őket.
+    pub not_created: Vec<String>,
+    /// Minden köteg kódja a kódfájlban van (nincs több teendő). Ha `false`, a maradék a `skip_existing`
+    /// kapcsolóval importálható (a meglévők kihagyva, kiírva).
+    pub complete: bool,
+    /// A kódfájl a végleges nevén (a folytatás mindig lezárja a naplót és kiteszi a kódfájlt).
+    pub codes_file: PathBuf,
+}
+
+/// Tesztekhez: a kötegek elküldése előtti horog típusa.
+#[cfg(test)]
+type BatchHook = std::cell::RefCell<Option<Box<dyn Fn(usize)>>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Tesztekhez: ennél a kötegnél (0-tól) a kódfájl írása elbukik (az újrapróbálás is).
+    pub(crate) static FAIL_CODES_WRITE_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Tesztekhez: minden köteg elküldése előtt hívódik (pl. a futás ablakának lezárására).
+    pub(crate) static BEFORE_BATCH: BatchHook = const { std::cell::RefCell::new(None) };
+}
+
+/// A dolgozó állapota a távoli listából (ugyanazok a szavak, mint a `StaffView::status`).
+fn remote_status(s: &AdminStaff) -> &'static str {
+    if s.disabled {
+        "disabled"
+    } else if s.devices > 0 {
+        "active"
+    } else if s.pending_until.is_some() {
+        "waiting for enrolment"
+    } else {
+        "no valid code"
+    }
+}
+
+fn journal_append(f: &mut fs::File, line: &JournalLine) -> Result<()> {
+    let mut t = serde_json::to_string(line)?;
+    t.push('\n');
+    crate::server::staff::csv_import::append_synced(f, &t)
+}
+
+fn read_journal(path: &Path) -> Result<Vec<JournalLine>> {
+    let text = fs::read_to_string(path).with_context(|| format!("Cannot read {}", path.display()))?;
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).map_err(|_| anyhow!("{} is damaged", path.display())))
+        .collect()
+}
+
+/// A kódfájl sorai egy válaszból.
+fn import_codes_lines(rows: &[AdminImportRow]) -> String {
+    use crate::server::staff::csv_import::{csv_out_line, utc_string, NO_CODE_NOTE};
+    let mut text = String::new();
+    for r in rows {
+        match (&r.code, r.expires_unix) {
+            (Some(c), Some(exp)) => text.push_str(&csv_out_line(&[&r.name, c, &utc_string(exp), ""])),
+            _ => text.push_str(&csv_out_line(&[&r.name, "", "", NO_CODE_NOTE])),
+        }
+    }
+    text
+}
+
+impl RemoteAdmin {
+    /// A szerver ismeri-e a távoli importot (`staff-import-v1`). A régebbi szerver az ismeretlen műveletre
+    /// bontja a kapcsolatot, ezért ezt előbb nézzük meg, és érthető hibát adunk.
+    pub fn require_import(&self) -> Result<()> {
+        let caps = self.open()?.conn.server_caps()?;
+        if !caps.iter().any(|c| c == CAP_STAFF_IMPORT) {
+            return Err(anyhow!(
+                "This server cannot import employees remotely (it runs an older version). Use the command line on the \
+                 server (twobsecret-server staff import FILE.csv), or update twobsecret-server."
+            ));
+        }
+        Ok(())
+    }
+
+    /// Egy importköteg (legfeljebb 50 név). A futás első kötege (és a lejárt ablak utáni) új kódot visz, a
+    /// többi üreset. Hálózati hibánál egyszer újra, ugyanazzal a `request_id`-vel.
+    pub fn import_batch(&self, request_id: &str, run_id: &str, code: &str, hours: u32, names: &[String]) -> Result<AdminImportBody> {
+        let totp_code = if code.trim().is_empty() { String::new() } else { norm_code(code)? };
+        self.mutate(
+            Request::AdminStaffImport {
+                request_id: request_id.into(),
+                run_id: run_id.into(),
+                totp_code,
+                hours,
+                names: names.to_vec(),
+            },
+            &[],
+            MAX_ADMIN_BODY,
+        )
+    }
+
+    /// A teljes CSV-import távolról. Előnézet a szerver dolgozólistájával (ugyanaz az ellenőrző kód, mint
+    /// helyben); hibánál semmi nem megy el. A kódok kötegenként azonnal a `<out>.partial` fájlba kerülnek (0600),
+    /// előtte a napló `pending` sort kap. A `code` hívás adja a TOTP-kódot (indításkor és lejárt ablaknál);
+    /// `None` = megállás.
+    pub fn import_csv(
+        &self,
+        data: &[u8],
+        hours: u32,
+        out: &Path,
+        skip_existing: bool,
+        code: &mut dyn FnMut(ImportCodeReason) -> Option<String>,
+    ) -> Result<RemoteImportOutcome> {
+        use crate::server::staff::csv_import as imp;
+        self.require_import()?;
+        if !(1..=720).contains(&hours) {
+            return Err(anyhow!("The code validity must be 1-720 hours"));
+        }
+        // ── előnézet ──
+        let rows = imp::parse_staff_csv(data).map_err(|e| {
+            anyhow!("Nothing was sent; fix the file first:\n  {}", e.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("\n  "))
+        })?;
+        let staff = self.staff()?;
+        let existing: Vec<(String, &'static str)> = staff.iter().map(|s| (s.name.clone(), remote_status(s))).collect();
+        let (rows, skipped, mut errors) = imp::split_existing(rows, &existing, skip_existing);
+        errors.extend(imp::capacity_error(staff.len(), rows.len()));
+        if !errors.is_empty() {
+            let hint = if errors.iter().any(|e| e.msg.contains("already exists")) {
+                "\n(If an earlier import of this file stopped half-way, import the rest with skip-existing.)"
+            } else {
+                ""
+            };
+            return Err(anyhow!(
+                "Nothing was sent; fix the file first:\n  {}{hint}",
+                errors.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("\n  ")
+            ));
+        }
+        if rows.is_empty() {
+            return Err(anyhow!("Nothing to import: every employee in the file already exists."));
+        }
+        let journal = import_journal_path(out);
+        if fs::symlink_metadata(out).is_ok() {
+            return Err(anyhow!("{} already exists; it is not overwritten (choose another name)", out.display()));
+        }
+        if fs::symlink_metadata(&journal).is_ok() {
+            return Err(anyhow!(
+                "An earlier remote import into {} did not finish ({} exists). Resume it first.",
+                out.display(),
+                journal.display()
+            ));
+        }
+        if let Some(prev) = imp::interrupted_import(out) {
+            return Err(anyhow!("{}", imp::interrupted_import_message(out, &prev?)));
+        }
+        // ── írás ──
+        let partial = imp::partial_path(out);
+        let mut f = imp::create_private(&partial)?;
+        imp::append_synced(&mut f, &format!("{}\r\n", imp::OUT_HEADER))?;
+        let mut j = imp::create_private(&journal)?;
+        let run_id = new_request_id();
+        let batches: Vec<&[(usize, String)]> = rows.chunks(MAX_IMPORT_NAMES).collect();
+        journal_append(&mut j, &JournalLine::Start { run_id: run_id.clone(), batches: batches.len(), hours })?;
+        let mut totp = code(ImportCodeReason::Start).ok_or_else(|| anyhow!("A two-factor code is needed to start the import"))?;
+        let (mut added, mut with_code): (Vec<String>, usize) = (Vec::new(), 0);
+        let stopped = |added: &[String], why: String| -> anyhow::Error {
+            if added.is_empty() {
+                // semmi nem jött létre: a két üres fájl nem kell
+                let _ = fs::remove_file(&partial);
+                let _ = fs::remove_file(&journal);
+                anyhow!("{why}\nNo employee was added.")
+            } else {
+                anyhow!(
+                    "{why}\nAdded before the stop ({} employees): {}.\nTheir codes are in {} (keep it secret). \
+                     Finish with resume (it closes the journal {}), then import the rest with skip-existing and a new \
+                     codes file.",
+                    added.len(),
+                    added.join(", "),
+                    partial.display(),
+                    journal.display()
+                )
+            }
+        };
+        for (i, batch) in batches.iter().enumerate() {
+            let names: Vec<String> = batch.iter().map(|r| r.1.clone()).collect();
+            let request_id = new_request_id();
+            #[cfg(test)]
+            BEFORE_BATCH.with(|h| {
+                if let Some(h) = h.borrow().as_ref() {
+                    h(i)
+                }
+            });
+            journal_append(
+                &mut j,
+                &JournalLine::Pending { batch: i, request_id: request_id.clone(), names: names.clone(), sent_unix: now_secs() },
+            )?;
+            let body = loop {
+                match self.import_batch(&request_id, &run_id, &totp, hours, &names) {
+                    Ok(b) => break b,
+                    // lejárt az ablak, vagy a beírt kód ebben a 30 másodperces lépésben már elhasználódott
+                    // (pl. az indító kód): új kódot kérünk, és ugyanazt a köteget küldjük ugyanazzal a request_id-vel
+                    Err(e)
+                        if (refusal_code(&e).as_deref() == Some(E_TOTP_REQUIRED) && totp.is_empty())
+                            || (refusal_code(&e).as_deref() == Some(E_TOTP_USED) && !totp.is_empty()) =>
+                    {
+                        match code(ImportCodeReason::WindowExpired) {
+                            Some(c) => totp = c,
+                            None => {
+                                journal_append(&mut j, &JournalLine::Refused { batch: i })?;
+                                return Err(stopped(&added, format!("The import stopped at line {}: no new code was given.", batch[0].0)));
+                            }
+                        }
+                    }
+                    Err(e) if is_server_refusal(&e) => {
+                        journal_append(&mut j, &JournalLine::Refused { batch: i })?;
+                        return Err(stopped(&added, format!("{e:#}\nThe batch starting at line {} was not added.", batch[0].0)));
+                    }
+                    // Hálózat: nem tudni, a szerver végrehajtotta-e. A napló `pending` marad: a folytatás 10 percen
+                    // belül ugyanazzal a request_id-vel újrakéri (kétszer nem jön létre), utána név szerint jelent.
+                    Err(e) => {
+                        return Err(anyhow!(
+                            "{e:#}\nThe answer for the batch starting at line {} did not arrive; it may or may not have \
+                             been added. Resume the import within 10 minutes (it asks again with the same request id), \
+                             later it lists the names that need a new code.",
+                            batch[0].0
+                        ))
+                    }
+                }
+            };
+            totp.clear();
+            let text = import_codes_lines(&body.rows);
+            let mut write = || -> Result<()> {
+                #[cfg(test)]
+                if FAIL_CODES_WRITE_AT.with(|c| c.get()) == Some(i) {
+                    return Err(anyhow!("simulated write failure"));
+                }
+                imp::append_synced(&mut f, &text)
+            };
+            if write().is_err() {
+                // újrapróbálás: a szerver 10 percig ugyanazt a választ adja ugyanerre a request_id-re
+                let again = self.import_batch(&request_id, &run_id, "", hours, &names).map(|b| import_codes_lines(&b.rows));
+                let ok = matches!(again, Ok(ref t) if *t == text) && write().is_ok();
+                if !ok {
+                    return Err(anyhow!(
+                        "The employees of the batch starting at line {} were added, but their codes could not be written \
+                         to {}. Resume the import within 10 minutes (the server gives the same answer again); after that \
+                         it lists them by name for new codes.",
+                        batch[0].0,
+                        partial.display()
+                    ));
+                }
+            }
+            journal_append(&mut j, &JournalLine::Done { batch: i })?;
+            with_code += body.rows.iter().filter(|r| r.code.is_some()).count();
+            added.extend(body.rows.into_iter().map(|r| r.name));
+        }
+        drop(f);
+        drop(j);
+        imp::publish_codes(&partial, out)?;
+        fs::remove_file(&journal)?;
+        Ok(RemoteImportOutcome { added: added.len(), with_code, codes_file: out.to_path_buf(), skipped })
+    }
+
+    /// Egy megszakadt távoli import folytatása a napló alapján. A le nem zárt kötegeket 10 percen belül
+    /// ugyanazzal a `request_id`-vel újrakéri (a szerver a tárolt választ adja, kétszer nem hajt végre semmit),
+    /// és a kódokat a `.partial` fájlba írja. Később, vagy ha ez nem megy, a dolgozólistából név szerint
+    /// megmondja, ki jött létre kód nélkül (új kód kell) és ki nem (újra kell importálni). Kódot nem kér.
+    pub fn resume_import(&self, out: &Path) -> Result<ImportResumeReport> {
+        use crate::server::staff::csv_import as imp;
+        let journal = import_journal_path(out);
+        let lines = read_journal(&journal)?;
+        let Some(JournalLine::Start { run_id, batches, hours }) = lines.first().cloned() else {
+            return Err(anyhow!("{} is damaged (no start line)", journal.display()));
+        };
+        let mut pending: Vec<(usize, String, Vec<String>, u64)> = Vec::new();
+        let (mut closed, mut done) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+        for l in &lines[1..] {
+            match l {
+                JournalLine::Pending { batch, request_id, names, sent_unix } => {
+                    pending.push((*batch, request_id.clone(), names.clone(), *sent_unix))
+                }
+                JournalLine::Done { batch } => {
+                    closed.insert(*batch);
+                    done.insert(*batch);
+                }
+                JournalLine::Refused { batch } | JournalLine::Resolved { batch } => {
+                    closed.insert(*batch);
+                }
+                JournalLine::Start { .. } => return Err(anyhow!("{} is damaged", journal.display())),
+            }
+        }
+        pending.retain(|p| !closed.contains(&p.0));
+        let partial = imp::partial_path(out);
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&partial)
+            .with_context(|| format!("Cannot open {}", partial.display()))?;
+        let mut j = fs::OpenOptions::new().append(true).open(&journal)?;
+        let mut report = ImportResumeReport::default();
+        let mut staff_names: Option<std::collections::HashSet<String>> = None;
+        for (batch, request_id, names, sent) in pending {
+            if now_secs().saturating_sub(sent) <= crate::server::admin::IDEMPOTENCY_SECS {
+                if let Ok(body) = self.import_batch(&request_id, &run_id, "", hours, &names) {
+                    imp::append_synced(&mut f, &import_codes_lines(&body.rows))?;
+                    journal_append(&mut j, &JournalLine::Done { batch })?;
+                    done.insert(batch);
+                    report.recovered.extend(body.rows.into_iter().map(|r| r.name));
+                    continue;
+                }
+            }
+            // név szerint a dolgozólistából (a kódjuk nem állítható vissza)
+            if staff_names.is_none() {
+                staff_names = Some(self.staff()?.into_iter().map(|s| s.name.to_lowercase()).collect());
+            }
+            let have = staff_names.as_ref().ok_or_else(|| anyhow!("no staff list"))?;
+            for n in names {
+                if have.contains(&n.to_lowercase()) {
+                    report.need_new_code.push(n);
+                } else {
+                    report.not_created.push(n);
+                }
+            }
+            journal_append(&mut j, &JournalLine::Resolved { batch })?;
+        }
+        report.complete = (0..batches).all(|b| done.contains(&b));
+        drop(f);
+        drop(j);
+        // Minden bizonytalan köteg eldőlt: a kódfájl a végleges nevére kerül, a napló törlődik. A soha el
+        // nem küldött kötegek nevei nincsenek a naplóban: azokat a `skip_existing` import veszi fel.
+        imp::publish_codes(&partial, out)?;
+        fs::remove_file(&journal)?;
+        report.codes_file = out.to_path_buf();
+        Ok(report)
+    }
+}
+
 fn norm_code(code: &str) -> Result<String> {
     crate::totp::normalize_code(code).ok_or_else(|| {
         anyhow!(
@@ -429,7 +806,7 @@ mod tests {
         assert!(text(E_ADMIN_DISABLED).contains("organisation key is still stored"));
         for code in [
             E_ADMIN_DISABLED, E_ADMIN_RATE, E_ADMIN_SELF, E_ADMIN_LAST, E_ADMIN_NOT_DISABLED, E_ADMIN_CONFIRM,
-            E_ADMIN_DOC, E_ADMIN_REUSED, E_ADMIN_TARGET_DISABLED, E_ADMIN_EXISTS, E_ADMIN_STALE,
+            E_ADMIN_DOC, E_ADMIN_REUSED, E_ADMIN_TARGET_DISABLED, E_ADMIN_EXISTS, E_ADMIN_STALE, E_ADMIN_IMPORT_LIMIT,
         ] {
             let e = check_ok(Response::err(code)).unwrap_err();
             assert!(!format!("{e:#}").starts_with("The server reported an error"), "{code}");
