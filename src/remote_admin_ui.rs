@@ -105,6 +105,8 @@ pub(crate) struct Planned {
     pub(crate) changes: Vec<String>,
     /// A rövidebb megőrzés miatt törlődő üzenetek (darab, bájt).
     pub(crate) expiring: (u64, u64),
+    /// Az új házirend kikapcsolja a vendégeket (figyelmeztetés a régi kliensekről, tudomásulvétel kell).
+    pub(crate) guests_off: bool,
     pub(crate) request_id: String,
 }
 
@@ -172,6 +174,8 @@ pub struct RemoteAdminApp {
     pub(crate) planned: Option<Planned>,
     pub(crate) planned_code: Zeroizing<String>,
     pub(crate) delete_ack: bool,
+    /// Vendégek kikapcsolása: az admin tudomásul vette a régi kliensekről szóló figyelmeztetést.
+    pub(crate) guests_ack: bool,
     // ── 3e-2: csoportok (gombra töltődik be: a bemenet a teljes könyvtárat is hozza) ──
     pub(crate) groups_inputs: Option<AdminPublishInputs>,
     /// A szerver csoportlistája (ellenőrizve), vagy az ellenőrzés hibája.
@@ -221,6 +225,7 @@ impl RemoteAdminApp {
             planned: None,
             planned_code: Zeroizing::new(String::new()),
             delete_ack: false,
+            guests_ack: false,
             groups_inputs: None,
             groups_view: None,
             groups_draft: None,
@@ -412,6 +417,7 @@ impl RemoteAdminApp {
             Done::Planned(Ok(p)) => {
                 self.planned_code = Zeroizing::new(String::new());
                 self.delete_ack = false;
+                self.guests_ack = false;
                 self.planned = Some(p);
             }
             Done::Groups(Ok((inputs, view))) => {
@@ -602,6 +608,8 @@ impl RemoteAdminApp {
                     None => (0, 0),
                 };
                 let publication = ra.plan(&signer, policy.clone())?;
+                let guests_off =
+                    policy.as_ref().is_some_and(|p| crate::org::policy::turns_guests_off(current.as_ref(), p));
                 let changes = match &policy {
                     Some(p) => p.changes_from(current.as_ref()),
                     None => publication
@@ -610,7 +618,7 @@ impl RemoteAdminApp {
                         .map(|c| format!("{}: {} ({})", c.name, c.kind, c.device))
                         .collect(),
                 };
-                Ok(Planned { publication, policy, groups: false, changes, expiring, request_id: ra::new_request_id() })
+                Ok(Planned { publication, policy, groups: false, changes, expiring, guests_off, request_id: ra::new_request_id() })
             })();
             Done::Planned(r)
         });
@@ -651,7 +659,7 @@ impl RemoteAdminApp {
                         ));
                     }
                 }
-                Ok(Planned { publication, policy: None, groups: true, changes, expiring: (0, 0), request_id: ra::new_request_id() })
+                Ok(Planned { publication, policy: None, groups: true, changes, expiring: (0, 0), guests_off: false, request_id: ra::new_request_id() })
             })();
             Done::Planned(r)
         });
@@ -670,6 +678,10 @@ impl RemoteAdminApp {
         }
         if p.expiring.0 > 0 && !self.delete_ack {
             self.err_text("Confirm the deletion of the stored messages first");
+            return;
+        }
+        if p.guests_off && !self.guests_ack {
+            self.err_text("Confirm the warning about older apps (guest uploads off) first");
             return;
         }
         let (publication, policy, delete, rid) =
@@ -1273,6 +1285,10 @@ impl RemoteAdminApp {
                     ));
                     ui.checkbox(&mut self.delete_ack, format!("Yes, delete these {} message(s)", p.expiring.0));
                 }
+                if p.guests_off {
+                    ui.colored_label(red, format!("Guest uploads off. {}", crate::org::policy::OLD_CLIENTS_GUESTS_WARNING));
+                    ui.checkbox(&mut self.guests_ack, "I understand: older apps stop sending");
+                }
                 ui.horizontal(|ui| {
                     ui.label("New code from your authenticator app:");
                     ui.add(egui::TextEdit::singleline(&mut *self.planned_code).desired_width(80.0));
@@ -1281,7 +1297,8 @@ impl RemoteAdminApp {
                     let ok = crate::totp::normalize_code(&self.planned_code).is_some()
                         && self.busy.is_none()
                         && self.signer.is_some()
-                        && (p.expiring.0 == 0 || self.delete_ack);
+                        && (p.expiring.0 == 0 || self.delete_ack)
+                        && (!p.guests_off || self.guests_ack);
                     if ui.add_enabled(ok, egui::Button::new("Publish")).clicked() {
                         publish = true;
                     }
@@ -1515,6 +1532,7 @@ pub(crate) mod tests {
                 groups: false,
                 changes: vec!["Retention: 30 -> 7".into()],
                 expiring,
+                guests_off: false,
                 request_id: ra::new_request_id(),
             });
             app.delete_ack = ack;
@@ -1588,6 +1606,7 @@ pub(crate) mod tests {
             groups: false,
             changes: vec![],
             expiring: (0, 0),
+            guests_off: false,
             request_id: ra::new_request_id(),
         });
         app.tick();

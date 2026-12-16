@@ -51,6 +51,8 @@ pub struct AdminApp {
     revocations: Vec<RevokedCert>,
     // ── 3a: TOTP ──
     totp_required: bool,
+    /// A kötelező TOTP bekapcsolása megerősítésre vár (figyelmeztetés a régi kliensekről).
+    confirm_totp_on: bool,
     /// Dolgozónként a kétlépcsős belépés állapota.
     twofa: std::collections::HashMap<String, twofa::TwoFaState>,
     confirm_reset_2fa: Option<(String, String)>,
@@ -64,6 +66,8 @@ pub struct AdminApp {
     policy_expiring: (usize, u64),
     /// Az admin kifejezetten tudomásul vette a törlést (enélkül nem írható alá).
     policy_delete_ack: bool,
+    /// Vendégek kikapcsolása: az admin tudomásul vette a régi kliensekről szóló figyelmeztetést.
+    policy_guests_ack: bool,
     // ── 3d: a cégkulcs helye, távoli mód ──
     /// A titkos cégkulcs a szerver adatkönyvtárában van-e.
     key_on_server: bool,
@@ -337,6 +341,7 @@ impl AdminApp {
             confirm_revoke: None,
             revocations: Vec::new(),
             totp_required: false,
+            confirm_totp_on: false,
             twofa: std::collections::HashMap::new(),
             confirm_reset_2fa: None,
             policy_info: Ok(None),
@@ -344,6 +349,7 @@ impl AdminApp {
             confirm_policy: None,
             policy_expiring: (0, 0),
             policy_delete_ack: false,
+            policy_guests_ack: false,
             key_on_server: false,
             org_key_file: String::new(),
             remote: None,
@@ -477,6 +483,7 @@ impl AdminApp {
     fn review_policy(&mut self) {
         self.confirm_policy = self.policy_changes();
         self.policy_delete_ack = false;
+        self.policy_guests_ack = false;
         self.policy_expiring = self
             .policy_draft
             .as_ref()
@@ -488,6 +495,10 @@ impl AdminApp {
         let Some(draft) = self.policy_draft.clone() else { return };
         if self.policy_expiring.0 > 0 && !self.policy_delete_ack {
             self.err(anyhow::anyhow!("Confirm the deletion of the stored messages first"));
+            return;
+        }
+        if self.policy_turns_guests_off() && !self.policy_guests_ack {
+            self.err(anyhow::anyhow!("Confirm the warning about older apps (guest uploads off) first"));
             return;
         }
         let kp = self.key_path();
@@ -504,6 +515,39 @@ impl AdminApp {
             Err(e) => self.err(e),
         }
         self.refresh();
+    }
+
+    /// A szerkesztett házirend kikapcsolja-e a vendégeket (a közös szabály szerint).
+    fn policy_turns_guests_off(&self) -> bool {
+        let Some(d) = &self.policy_draft else { return false };
+        let current = self.policy_info.as_ref().ok().cloned().flatten();
+        crate::org::policy::turns_guests_off(current.as_ref().map(|p| &p.settings), d)
+    }
+
+    /// A kötelező TOTP jelölőnégyzete: a kikapcsolás azonnali, a bekapcsolás előbb megerősítést kér.
+    pub(crate) fn request_totp_required(&mut self, on: bool) {
+        if on && !self.totp_required {
+            self.confirm_totp_on = true;
+            return;
+        }
+        self.confirm_totp_on = false;
+        self.apply_totp_required(on);
+    }
+
+    /// A megerősített bekapcsolás (ugyanaz a közös út, mint a parancssoré).
+    pub(crate) fn confirm_totp_required(&mut self) {
+        self.confirm_totp_on = false;
+        self.apply_totp_required(true);
+    }
+
+    fn apply_totp_required(&mut self, on: bool) {
+        match twofa::set_required_confirmed(&self.dir, on, |_| true) {
+            Ok(_) => {
+                self.ok(if on { "Two-factor login is now required." } else { "Two-factor login is no longer required." });
+                self.refresh();
+            }
+            Err(e) => self.err(e),
+        }
     }
 
     fn staff_refs(&self) -> Vec<StaffRef> {
@@ -682,13 +726,9 @@ impl AdminApp {
                     if d.fs_policy == FsPolicy::Required {
                         ui.colored_label(amber, "Forward secrecy Required: colleagues without published one-time keys cannot receive files.");
                     }
-                    let guests_were_on = current.as_ref().map(|p| p.allow_guests).unwrap_or(true);
-                    if !d.allow_guests && guests_were_on {
-                        ui.colored_label(
-                            amber,
-                            "Guest uploads off: every token upload stops at once, also from older apps (0.8.x). Guests, \
-                             invites and contacts who send with an upload token can no longer deliver files.",
-                        );
+                    if crate::org::policy::turns_guests_off(current.as_ref(), d) {
+                        ui.colored_label(red, format!("Guest uploads off. {}", crate::org::policy::OLD_CLIENTS_GUESTS_WARNING));
+                        ui.checkbox(&mut self.policy_guests_ack, "I understand: older apps stop sending");
                     }
                     if d.min_client_version != "0.0.0" {
                         ui.colored_label(amber, format!("Apps older than {} can only receive files.", d.min_client_version));
@@ -715,7 +755,9 @@ impl AdminApp {
                 ui.horizontal(|ui| {
                     ui.label("Admin password:");
                     ui.add(egui::TextEdit::singleline(&mut *self.org_pw).password(true).desired_width(180.0));
-                    let can = self.can_sign() && (n == 0 || self.policy_delete_ack);
+                    let can = self.can_sign()
+                        && (n == 0 || self.policy_delete_ack)
+                        && (!self.policy_turns_guests_off() || self.policy_guests_ack);
                     if ui.add_enabled(can, egui::Button::new("Sign policy")).clicked() {
                         self.sign_policy();
                     }
@@ -1097,13 +1139,20 @@ impl AdminApp {
                 .on_hover_text("Employees then need a code from an authenticator app to use the server. The session lasts 12 hours and ends when they close the app.")
                 .changed()
             {
-                match twofa::set_required(&self.dir, req) {
-                    Ok(()) => {
-                        self.ok(if req { "Two-factor login is now required." } else { "Two-factor login is no longer required." });
-                        self.refresh();
-                    }
-                    Err(e) => self.err(e),
-                }
+                self.request_totp_required(req);
+            }
+            if self.confirm_totp_on {
+                ui.group(|ui| {
+                    ui.colored_label(egui::Color32::from_rgb(200, 60, 60), twofa::OLD_CLIENTS_TOTP_WARNING);
+                    ui.horizontal(|ui| {
+                        if ui.button("Require two-factor login").clicked() {
+                            self.confirm_totp_required();
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.confirm_totp_on = false;
+                        }
+                    });
+                });
             }
             if self.staff.is_empty() {
                 ui.label("Nobody yet. Add the first employee above: they get a one-time code, enter it in the app (Server tab) and are ready.");
@@ -1434,6 +1483,11 @@ mod tests {
         let _ = ctx.run(egui::RawInput::default(), |ctx| app.show(ctx));
     }
 
+    /// Egy képkocka kirajzolt szövege (nagy képernyőn, hogy minden látsszon).
+    fn drawn_text(app: &mut AdminApp) -> String {
+        crate::import_ui::tests::drawn(|ctx| app.show(ctx))
+    }
+
     #[test]
     fn admin_ui_renders_in_every_state() {
         // nem inicializált könyvtár
@@ -1479,7 +1533,15 @@ mod tests {
         app.add();
         app.popup = None;
         let ede = app.staff[0].clone();
-        twofa::set_required(&data, true).unwrap();
+        // A bekapcsolás előbb figyelmeztet és megerősítést kér: addig semmi nem változik.
+        app.request_totp_required(true);
+        assert!(app.confirm_totp_on && !twofa::is_required(&data) && !app.totp_required);
+        assert!(drawn_text(&mut app).contains("0.8.x"), "the warning about older apps is shown");
+        app.confirm_totp_on = false; // Cancel
+        assert!(!twofa::is_required(&data));
+        app.request_totp_required(true);
+        app.confirm_totp_required();
+        assert!(!app.confirm_totp_on && twofa::is_required(&data));
         app.refresh();
         assert!(app.totp_required);
         assert_eq!(app.twofa.get(&ede.id), Some(&twofa::TwoFaState::Off));
@@ -1541,6 +1603,12 @@ mod tests {
         assert_eq!(app.policy_expiring, (0, 0));
         assert_eq!(app.confirm_policy.as_ref().unwrap().len(), 11, "first policy lists every field");
         frame(&mut app);
+        // Vendégek ki: a régi kliensekről szóló figyelmeztetés tudomásulvétele nélkül nincs aláírás.
+        assert!(drawn_text(&mut app).contains("Older apps (0.8.x) can then no longer send files"));
+        app.sign_policy();
+        assert!(matches!(app.policy_info, Ok(None)), "nothing is signed without the confirmation");
+        assert!(matches!(&app.status, Some((false, m)) if m.contains("older apps")), "{:?}", app.status);
+        app.policy_guests_ack = true;
         app.sign_policy();
         assert!(matches!(app.policy_info, Ok(Some(ref p)) if !p.settings.allow_guests), "{:?}", app.status);
         assert!(app.policy_draft.is_none());

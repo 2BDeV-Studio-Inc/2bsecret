@@ -7,6 +7,33 @@ use crate::server::{self, staff};
 use crate::staff_ui::AdminApp;
 
 /// A kirajzolt szövegek egy képkockán (nagy képernyőn, hogy minden kiférjen).
+/// Mint a [`drawn`], de ugyanazzal a kontextussal két képkockát rajzol, és a másodikat adja: az egui az
+/// új ablakokat (`egui::Window`) az első képkockán csak láthatatlanul méretezi.
+pub(crate) fn drawn_settled(mut draw: impl FnMut(&egui::Context)) -> String {
+    fn collect(shape: &egui::Shape, out: &mut String) {
+        match shape {
+            egui::Shape::Text(t) => {
+                out.push_str(t.galley.text());
+                out.push('\n');
+            }
+            egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+            _ => {}
+        }
+    }
+    let ctx = egui::Context::default();
+    let input = || egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1800.0, 30000.0))),
+        ..Default::default()
+    };
+    let _ = ctx.run(input(), &mut draw);
+    let out = ctx.run(input(), &mut draw);
+    let mut text = String::new();
+    for s in &out.shapes {
+        collect(&s.shape, &mut text);
+    }
+    text
+}
+
 pub(crate) fn drawn(draw: impl FnOnce(&egui::Context)) -> String {
     fn collect(shape: &egui::Shape, out: &mut String) {
         match shape {

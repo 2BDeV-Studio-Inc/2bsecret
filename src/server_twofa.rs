@@ -30,6 +30,35 @@ pub fn is_required(dir: &Path) -> bool {
     totp_dir(dir).join(REQUIRED_MARKER).exists()
 }
 
+/// Figyelmeztetés a kötelező TOTP bekapcsolása előtt (parancssor és helyi panel, ugyanaz a szöveg): a régi
+/// kliensek a `totp_required` hibát csak általános hibakódként látják.
+pub const OLD_CLIENTS_TOTP_WARNING: &str = "Older apps (0.8.x) can then no longer reach their mailbox, and they only \
+     get a general error code ([totp_required]). Update every employee to 0.9.0 before you turn this on.";
+
+/// A [`set_required`] eredménye a megerősítéses úton.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequireChange {
+    /// Már ilyen volt; nem kellett megerősítés.
+    Unchanged,
+    Changed,
+    /// Bekapcsolás, a figyelmeztetés után nem erősítették meg: semmi nem változott.
+    Cancelled,
+}
+
+/// Mint a [`set_required`], de a bekapcsolás (ki → be) előtt a `confirm` megkapja a
+/// [`OLD_CLIENTS_TOTP_WARNING`] szöveget, és csak `true` válaszra kapcsol. A kikapcsolás és a változatlan
+/// állapot nem kér megerősítést. A működés egyébként azonos a [`set_required`]-del.
+pub fn set_required_confirmed(dir: &Path, on: bool, confirm: impl FnOnce(&str) -> bool) -> Result<RequireChange> {
+    if is_required(dir) == on {
+        return Ok(RequireChange::Unchanged);
+    }
+    if on && !confirm(OLD_CLIENTS_TOTP_WARNING) {
+        return Ok(RequireChange::Cancelled);
+    }
+    set_required(dir, on)?;
+    Ok(RequireChange::Changed)
+}
+
 /// A kötelező TOTP be- vagy kikapcsolása (admin felület, parancssor).
 pub fn set_required(dir: &Path, on: bool) -> Result<()> {
     load_settings(dir)?;
@@ -439,5 +468,48 @@ impl ServerState {
             self.fail(sess.peer);
             reply(Response::err(E_UNAUTHORIZED))
         }
+    }
+}
+
+#[cfg(test)]
+mod confirm_tests {
+    use super::*;
+
+    /// A kötelező TOTP bekapcsolása csak megerősítéssel megy, és a megerősítés a régi kliensekről szóló
+    /// figyelmeztetést kapja; a kikapcsolás és a változatlan állapot nem kérdez.
+    #[test]
+    fn turning_totp_on_needs_confirmation_after_the_old_clients_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("srv");
+        crate::server::init(&data, "127.0.0.1:0", "127.0.0.1:7443", None).unwrap();
+
+        let mut seen = String::new();
+        let r = set_required_confirmed(&data, true, |w| {
+            seen = w.to_string();
+            false
+        })
+        .unwrap();
+        assert_eq!(r, RequireChange::Cancelled);
+        assert!(!is_required(&data), "nothing changes without confirmation");
+        assert!(seen.contains("0.8.x") && seen.contains("0.9.0") && seen.contains("general error code"), "{seen}");
+
+        assert_eq!(set_required_confirmed(&data, true, |_| true).unwrap(), RequireChange::Changed);
+        assert!(is_required(&data));
+        let asked = std::cell::Cell::new(false);
+        assert_eq!(
+            set_required_confirmed(&data, true, |_| {
+                asked.set(true);
+                true
+            })
+            .unwrap(),
+            RequireChange::Unchanged
+        );
+        assert_eq!(set_required_confirmed(&data, false, |_| {
+            asked.set(true);
+            false
+        })
+        .unwrap(), RequireChange::Changed);
+        assert!(!asked.get(), "turning it off or leaving it on asks nothing");
+        assert!(!is_required(&data));
     }
 }

@@ -223,7 +223,12 @@ Egy ellopott eszköz (a postaláda-kulcs) önmagában ne legyen elég a szerverh
 kódja is kell. **A TOTP a szerver felé azonosít, a helyi privát kulcsot nem védi**; azt a 3b (PIN) fogja.
 
 ## Bekapcsolás
-* Admin felület: *Require two-factor login* jelölőnégyzet; parancssor: `staff totp require on|off`.
+* Admin felület: *Require two-factor login* jelölőnégyzet; parancssor: `staff totp require on|off [--yes]`.
+* **Figyelmeztetés a régi kliensekről (bekapcsoláskor):** a 0.8.x kliensek ezután nem érik el a postaládájukat, és csak
+  általános hibakódot kapnak (`[totp_required]`); előbb mindenki frissítsen 0.9.0-ra. A parancssor kiírja, és
+  megerősítést kér (terminálon kérdez; nem interaktív bemenetnél `--yes` nélkül hibával áll meg, és nem változik
+  semmi); a helyi panel a jelölőnégyzet után külön megerősítő gombot mutat. A szöveg közös
+  (`server::twofa::OLD_CLIENTS_TOTP_WARNING`). A kikapcsolás nem kérdez. Távoli művelet erre nincs (3d: csak helyben).
 * A kapcsoló egy jelzőfájl (`totp/required`), a futó szerver újraindítás nélkül látja.
 * Kötelező TOTP mellett a **dolgozói** postaládák tulajdonosi műveletei (lista, letöltés, törlés, tokenek, előkulcsok,
   céges műveletek) és a **tagsági feltöltések** csak érvényes TOTP-munkamenettel mennek; addig a szerver
@@ -334,7 +339,7 @@ Minden mező kötelező, tartományellenőrzéssel; ismeretlen mező: elutasít�
 
 | Mező | Érték | Ki kényszeríti | Hatás |
 |---|---|---|---|
-| `allow_guests` | on/off | **szerver** | off: tokenes (vendég) feltöltés, előkulcs-kérés tokennel és új vendégtoken (`AddToken`) `policy_denied` hibával elutasítva, minden kliensverziónál: **a régi (0.8.x) kliensek tokenes feltöltése is azonnal megáll** (a megerősítésnél a parancssor és az admin felület is kiírja). A tagsági (dolgozók közötti) feltöltést nem érinti. Nem számít hibás próbának. |
+| `allow_guests` | on/off | **szerver** | off: tokenes (vendég) feltöltés, előkulcs-kérés tokennel és új vendégtoken (`AddToken`) `policy_denied` hibával elutasítva, minden kliensverziónál: **a régi (0.8.x) kliensek tokenes feltöltése is azonnal megáll**, és csak általános hibakódot kapnak. Kikapcsoláskor a parancssor, a helyi és a távoli panel ugyanazt a figyelmeztetést írja ki (`org::policy::OLD_CLIENTS_GUESTS_WARNING`); a parancssor a szokásos megerősítést kéri (`--yes`), a panelek külön jelölőnégyzetet („I understand: older apps stop sending”), enélkül nincs aláírás, illetve közzététel. A tagsági (dolgozók közötti) feltöltést nem érinti. Nem számít hibás próbának. |
 | `max_file_mb` | 1–16384 | **szerver** | Egy feltöltés legnagyobb mérete. A `config.json` `max_file_bytes` értékénél nem lehet nagyobb (a kisebbik érvényes). |
 | `retention_days` | 1–365 | **szerver** | A kézbesített fájlok megőrzése. A `config.json` `retention_secs` értékénél nem lehet hosszabb (a rövidebbik érvényes). Rövidítéskor a régebbi üzenetek törlődnek (lásd lent). |
 | `totp_every_hours` | 1–72 | **szerver** | A TOTP-munkamenet-jegy élettartama (alapból 12 óra). A `require_totp` kapcsoló továbbra is a `config.json`-ban van. |

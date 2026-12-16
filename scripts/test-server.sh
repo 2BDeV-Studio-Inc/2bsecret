@@ -231,7 +231,7 @@ ORG_FP="$(printf '%s\n' "$ORG_OUT" | sed -n 's/^Fingerprint: //p')"
 ok "Cégkulcs létrehozva"
 
 if [ "$TWOFA" = 1 ]; then
-  "$SRV" --dir "$DATA" staff totp require on >/dev/null || die "A 2FA bekapcsolása nem sikerült"
+  "$SRV" --dir "$DATA" staff totp require on --yes >/dev/null || die "A 2FA bekapcsolása nem sikerült"
   ok "Kétlépcsős belépés: KÖTELEZŐ"
 fi
 

@@ -196,6 +196,11 @@ Mindegyik lépésnél: a várt eredmény, és ha nem az, megállni.
 * **A kiszivárgott kiadási kulcs átmeneti időszaka** 2027-01-31-ig: a 0.9.0, ha addig jelenik meg, átmeneti
   kiadás (a régi kulccsal is aláírva), és a SECURITY.md biztonságos verziólistájába be kell kerülnie.
 * **Mixed-version cégek:** lásd a 3. szakaszt; a régi kliensek általános hibakódot látnak, nem magyarázatot.
+  **Kezelve (2026-12-16):** a kötelező TOTP bekapcsolása (parancssor, helyi panel) és az `allow_guests` kikapcsolása
+  (parancssor, helyi és távoli panel) előtt a program kiírja, hogy a 0.8.x kliensek ezután nem érik el a postaládát,
+  illetve nem tudnak küldeni, és csak általános hibakódot kapnak; megerősítést kér (`--yes`, a paneleken
+  jelölőnégyzet vagy gomb). Megerősítés nélkül nem változik semmi (tesztek: `tests/server_cli_confirm.rs`, a két panel
+  tesztje). A régi kliens hibaüzenete maga nem változhat.
 
 ## 8. Javasolt `notes.txt` és `warnings.txt` a 0.9.0-hoz
 

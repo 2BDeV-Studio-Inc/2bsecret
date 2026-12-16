@@ -36,9 +36,11 @@ COMMANDS:
         The codes go to a new file (mode 0600, never overwritten): keep it secret.
         --skip-existing: names that already exist are skipped (and listed), e.g. to
         finish an import that stopped half-way. Never the default.
-  staff totp require on|off
+  staff totp require on|off [--yes]
         Require two-factor login (authenticator app code) for employees (business
         mode, 3a). The session lasts 12 hours and ends when the app is closed.
+        Turning it on warns that older apps (0.8.x) lose their mailbox and asks
+        for confirmation (--yes to confirm non-interactively).
   staff totp reset NAME|ID
         Reset an employee's two-factor login (lost phone): they set it up again at
         the next login. Confirm the person's identity first.
@@ -225,8 +227,18 @@ fn staff_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
         }
         "totp" => match (rest.get(1).map(String::as_str), rest.get(2).map(String::as_str)) {
             (Some("require"), Some(v @ ("on" | "off"))) => {
-                twofa::set_required(dir, v == "on")?;
-                println!("Two-factor login is {} for employees.", if v == "on" { "now required" } else { "no longer required" });
+                // A bekapcsolás előtt figyelmeztetés a régi (0.8.x) kliensekről, és megerősítés: `--yes`, vagy
+                // interaktívan. Nem interaktív bemenetnél `--yes` nélkül hiba (egy szkript ne higgye csendben,
+                // hogy bekapcsolta). A működés egyébként változatlan.
+                let yes = rest.iter().any(|a| a == "--yes");
+                let r = twofa::set_required_confirmed(dir, v == "on", |warning| confirm_change(warning, yes, "Require two-factor login?"))?;
+                match r {
+                    twofa::RequireChange::Cancelled => println!("Cancelled; nothing changed."),
+                    _ => println!(
+                        "Two-factor login is {} for employees.",
+                        if v == "on" { "now required" } else { "no longer required" }
+                    ),
+                }
             }
             (Some("reset"), Some(k)) => {
                 let s = staff::find_staff(dir, k)?;
@@ -236,7 +248,7 @@ fn staff_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
                     println!("{} had no two-factor login set up.", s.name);
                 }
             }
-            _ => println!("Usage: staff totp require on|off | staff totp reset NAME"),
+            _ => println!("Usage: staff totp require on|off [--yes] | staff totp reset NAME"),
         },
         "add" => {
             let (s, code) = staff::add_staff(dir, &need()?, hours(rest, 72)?.saturating_mul(3600))?;
@@ -278,7 +290,7 @@ fn staff_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
                 directory_hint(dir);
             }
         }
-        _ => println!("Usage: staff list | add NAME | code NAME | import FILE.csv | disable NAME | enable NAME | remove NAME | role NAME admin|member | totp require on|off | totp reset NAME"),
+        _ => println!("Usage: staff list | add NAME | code NAME | import FILE.csv | disable NAME | enable NAME | remove NAME | role NAME admin|member | totp require on|off [--yes] | totp reset NAME"),
     }
     Ok(())
 }
@@ -379,6 +391,27 @@ fn staff_import(dir: &std::path::Path, rest: &[String], hours: u64) -> anyhow::R
 }
 
 /// Az admin (cég) jelszó: fájlból vagy visszhang nélküli bekérés, soha nem parancssorból.
+/// Megerősítés egy kockázatos kapcsoláshoz: kiírja a figyelmeztetést; `--yes`-szel igen, terminálon
+/// rákérdez, nem interaktív bemenetnél `--yes` nélkül megállítja a parancsot (hibával, semmi nem változik).
+fn confirm_change(warning: &str, yes: bool, question: &str) -> bool {
+    use std::io::{IsTerminal, Write};
+    println!("WARNING: {warning}");
+    if yes {
+        return true;
+    }
+    if !std::io::stdin().is_terminal() {
+        eprintln!("Not confirmed: add --yes to confirm non-interactively. Nothing changed.");
+        std::process::exit(2);
+    }
+    print!("{question} [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line).is_err() {
+        return false;
+    }
+    matches!(line.trim(), "y" | "Y" | "yes")
+}
+
 fn org_password(rest: &[String], prompt: &str) -> anyhow::Result<zeroize::Zeroizing<String>> {
     use anyhow::Context;
     let file = rest
@@ -993,11 +1026,8 @@ fn policy_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
             if next.min_client_version != "0.0.0" {
                 println!("Note: older apps than {} warn and can only receive files.", next.min_client_version);
             }
-            if !next.allow_guests && current.as_ref().map(|p| p.settings.allow_guests).unwrap_or(true) {
-                println!(
-                    "Note: allow_guests=off stops every token upload at once, also from older apps (0.8.x): \
-                     guests, invites and contacts who send with an upload token can no longer deliver files."
-                );
+            if twobsecret::org::policy::turns_guests_off(current.as_ref().map(|p| &p.settings), &next) {
+                println!("WARNING: allow_guests=off. {}", twobsecret::org::policy::OLD_CLIENTS_GUESTS_WARNING);
             }
             // A rövidebb megőrzés a már kézbesített, régebbi üzeneteket is törli (a következő
             // takarításnál, legfeljebb 5 percen belül): ez nem történhet csendben.
