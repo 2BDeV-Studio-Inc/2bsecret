@@ -338,12 +338,12 @@ fn remote_import_client_driver_old_server_resume_and_skip_existing() {
         Some(c)
     };
     let st = e.st().clone();
-    BEFORE_BATCH.with(|h| *h.borrow_mut() = Some(Box::new(move |i| if i == 1 { st.import_expire_windows() })));
+    *ra.hooks.before_batch.lock().unwrap() = Some(Box::new(move |i| if i == 1 { st.import_expire_windows() }));
     let r = ra.import_csv(&csv_of(&names("Távoli", 120)), 72, &out, false, &mut code2).unwrap();
-    BEFORE_BATCH.with(|h| *h.borrow_mut() = None);
+    *ra.hooks.before_batch.lock().unwrap() = None;
     assert_eq!(
         asked.take(),
-        vec![ImportCodeReason::Start, ImportCodeReason::WindowExpired, ImportCodeReason::WindowExpired]
+        vec![ImportCodeReason::Start, ImportCodeReason::WindowExpired, ImportCodeReason::CodeUsed]
     );
     assert_eq!((r.added, r.with_code), (120, 120));
     assert!(!imp::partial_path(&out).exists() && !import_journal_path(&out).exists());
@@ -360,9 +360,9 @@ fn remote_import_client_driver_old_server_resume_and_skip_existing() {
     //    request_id-vel visszakapja a kódokat (kétszer nem jön létre semmi) ──
     let out2 = dir.path().join("kodok2.csv");
     let list = names("Írás", 120);
-    FAIL_CODES_WRITE_AT.with(|c| c.set(Some(1)));
+    *ra.hooks.fail_codes_write_at.lock().unwrap() = Some(1);
     let err = format!("{:#}", ra.import_csv(&csv_of(&list), 72, &out2, false, &mut code).unwrap_err());
-    FAIL_CODES_WRITE_AT.with(|c| c.set(None));
+    *ra.hooks.fail_codes_write_at.lock().unwrap() = None;
     assert!(err.contains("Resume the import within 10 minutes"), "{err}");
     assert!(import_journal_path(&out2).exists() && imp::partial_path(&out2).exists());
     let n_after_fail = e.staff_count();
@@ -385,9 +385,9 @@ fn remote_import_client_driver_old_server_resume_and_skip_existing() {
     // ── 10 perc után (a szerver már elfelejtette a választ): név szerint, kinek kell új kód ──
     let out4 = dir.path().join("kodok4.csv");
     let lost = names("Elveszett", 30);
-    FAIL_CODES_WRITE_AT.with(|c| c.set(Some(0)));
+    *ra.hooks.fail_codes_write_at.lock().unwrap() = Some(0);
     assert!(ra.import_csv(&csv_of(&lost), 72, &out4, false, &mut code).is_err());
-    FAIL_CODES_WRITE_AT.with(|c| c.set(None));
+    *ra.hooks.fail_codes_write_at.lock().unwrap() = None;
     let jp = import_journal_path(&out4);
     // a `pending` sor elküldési ideje legyen 11 perccel korábbi (a formátum marad)
     let aged: String = fs::read_to_string(&jp)

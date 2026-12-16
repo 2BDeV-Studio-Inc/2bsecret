@@ -18,7 +18,7 @@ pub const MAX_STAFF: usize = 500;
 /// Egy dolgozó legfeljebb ennyi eszközt (postaládát) használhat.
 pub const MAX_DEVICES: usize = 5;
 /// A nyitott (fel nem használt) dolgozói kódok felső korlátja.
-const MAX_OPEN_STAFF_CODES: usize = 256;
+pub(crate) const MAX_OPEN_STAFF_CODES: usize = 256;
 const STAFF_FILE: &str = "staff.json";
 const DISABLED_MARK: &str = "disabled";
 const LOCK_FILE: &str = "admin.lock";

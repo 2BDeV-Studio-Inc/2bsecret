@@ -30,6 +30,8 @@ pub const BATCH_ROWS: usize = crate::proto::MAX_IMPORT_NAMES;
 const MAX_FIELD_BYTES: usize = 1024;
 /// A kimenet oszlopai.
 pub(crate) const OUT_HEADER: &str = "name,code,expires_utc,note";
+/// A meglévők kihagyásának jelölőnégyzete a két admin panelen (a CLI-ben `--skip-existing`). Soha nem alapból.
+pub const PANEL_SKIP_LABEL: &str = "Skip employees who already exist (they are listed)";
 /// A kód nélküli sor megjegyzése a kódfájlban.
 pub(crate) const NO_CODE_NOTE: &str = "no code yet (256 open codes): issue one later with `staff code`";
 
@@ -517,8 +519,9 @@ pub fn interrupted_import_message(out: &Path, names: &[String]) -> String {
     format!(
         "A previous import into {out} stopped before it finished: {partial} holds the codes of {n} employee(s): {list}.\n\
          Keep that file secret, and keep it: rename it (e.g. to a name ending in -part1.csv). Then import the rest \
-         with the same CSV file, --skip-existing and a new --codes-out file; the employees already added are skipped \
-         and listed by name.",
+         with the same CSV file, skipping the existing employees (--skip-existing on the command line, or the \
+         \"{PANEL_SKIP_LABEL}\" box in the admin panel) into a new codes file; the employees already added are \
+         skipped and listed by name.",
         out = out.display(),
         partial = partial_path(out).display(),
         n = names.len(),
@@ -619,6 +622,8 @@ pub(crate) fn apply_batch(
 }
 
 /// A kódfájl sorai egy kötegből.
+/// A kódfájl sorai egy kötegből. A hívó `Zeroizing`-be teszi, és írás után a kódokat is nullázza
+/// ([`wipe_codes`]): a kód a fájlba írásnál tovább nem marad a memóriában.
 fn codes_lines(done: &[AddedStaff]) -> String {
     let mut text = String::new();
     for a in done {
@@ -635,10 +640,59 @@ fn codes_lines(done: &[AddedStaff]) -> String {
     text
 }
 
+/// A kódok nullázása írás után (a „van-e kódja” megmarad, a kód szövege nem).
+fn wipe_codes(done: &mut [AddedStaff]) {
+    use zeroize::Zeroize;
+    for a in done {
+        if let Some((c, _)) = a.code.as_mut() {
+            c.zeroize();
+        }
+    }
+}
+
+/// Az import előrehaladása kötegenként (a panel kijelzi; kód és név nincs benne).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImportProgress {
+    /// Ennyi köteg kész (0 = még egy sem).
+    pub batch: usize,
+    pub batches: usize,
+    pub rows_done: usize,
+    pub rows_total: usize,
+}
+
+/// A kódfájl helyének ellenőrzése (a CLI, a helyi és a távoli panel közös szabálya): meglévő fájlt nem írunk
+/// felül, és egy előző, félbemaradt import `.partial` fájlját név szerint jelentjük. `None`: a hely jó.
+pub fn codes_out_problem(out: &Path) -> Option<String> {
+    if fs::symlink_metadata(out).is_ok() {
+        return Some(format!("{} already exists; it is not overwritten (choose another name)", out.display()));
+    }
+    match interrupted_import(out)? {
+        Ok(names) => Some(interrupted_import_message(out, &names)),
+        Err(e) => Some(format!("{e:#}")),
+    }
+}
+
+/// Az előnézet hibáinak szövege (legfeljebb 20 sor, sorszámmal). `skip_flag`: a meglévők kihagyásának
+/// kapcsolója, ahogy az adott felület nevezi (`--skip-existing`, vagy a panel jelölőnégyzete).
+pub fn errors_text(errors: &[CsvError], skip_flag: &str) -> String {
+    let list: Vec<String> = errors.iter().take(20).map(|e| e.to_string()).collect();
+    let more = errors.len().saturating_sub(20);
+    let hint = if errors.iter().any(|e| e.msg.contains("already exists")) {
+        format!("\n(If an earlier import of this file stopped half-way, import the rest with {skip_flag}.)")
+    } else {
+        String::new()
+    };
+    format!(
+        "{}{}{hint}",
+        list.join("\n  "),
+        if more > 0 { format!("\n  … and {more} more") } else { String::new() }
+    )
+}
+
 #[cfg(test)]
 thread_local! {
     /// Tesztekhez: az import ennél a kötegnél (0-tól) megszakad, mintha a köteg elbukott volna.
-    pub(super) static STOP_BEFORE_BATCH: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    pub(crate) static STOP_BEFORE_BATCH: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// Valódi import (`--yes`). A teljes fájlt újraellenőrzi; hibánál semmit nem ír, a kódfájlt sem hozza létre.
@@ -646,32 +700,34 @@ thread_local! {
 /// jelenik meg. Ha egy későbbi köteg elbukik, a hiba név szerint megmondja, kik jöttek létre, hol vannak a
 /// kódjaik, és hogyan importálható a maradék (`skip_existing`, csak kifejezett kapcsolóval).
 pub fn apply_import(dir: &Path, data: &[u8], ttl_secs: u64, out: &Path, skip_existing: bool) -> Result<ImportOutcome> {
+    apply_import_with(dir, data, ttl_secs, out, skip_existing, "--skip-existing", &mut |_| {})
+}
+
+/// Mint az [`apply_import`], kötegenkénti előrehaladással (a panel kijelzi). `skip_flag`: a meglévők
+/// kihagyásának neve az adott felületen (a hibaüzenetben).
+pub fn apply_import_with(
+    dir: &Path,
+    data: &[u8],
+    ttl_secs: u64,
+    out: &Path,
+    skip_existing: bool,
+    skip_flag: &str,
+    progress: &mut dyn FnMut(ImportProgress),
+) -> Result<ImportOutcome> {
     let plan = plan_import(dir, data, skip_existing)?;
     if !plan.errors.is_empty() {
-        let list: Vec<String> = plan.errors.iter().take(20).map(|e| e.to_string()).collect();
-        let more = plan.errors.len().saturating_sub(20);
-        let hint = if plan.errors.iter().any(|e| e.msg.contains("already exists")) {
-            "\n(If an earlier import of this file stopped half-way, import the rest with --skip-existing.)"
-        } else {
-            ""
-        };
-        return Err(anyhow!(
-            "Nothing was imported; fix the file first:\n  {}{}{hint}",
-            list.join("\n  "),
-            if more > 0 { format!("\n  … and {more} more") } else { String::new() }
-        ));
+        return Err(anyhow!("Nothing was imported; fix the file first:\n  {}", errors_text(&plan.errors, skip_flag)));
     }
     if plan.rows.is_empty() {
         return Err(anyhow!("Nothing to import: every employee in the file already exists (see the skipped list)."));
     }
-    if fs::symlink_metadata(out).is_ok() {
-        return Err(anyhow!("{} already exists; it is not overwritten (choose another name)", out.display()));
-    }
-    if let Some(prev) = interrupted_import(out) {
-        let names = prev?;
-        return Err(anyhow!("{}", interrupted_import_message(out, &names)));
+    if let Some(problem) = codes_out_problem(out) {
+        return Err(anyhow!("{problem}"));
     }
     let partial = partial_path(out);
+    let batches = plan.rows.len().div_ceil(BATCH_ROWS);
+    let mut step = ImportProgress { batch: 0, batches, rows_done: 0, rows_total: plan.rows.len() };
+    progress(step);
     let mut f = create_private(&partial)?;
     append_synced(&mut f, &format!("{OUT_HEADER}\r\n"))?;
     let mut added: Vec<AddedStaff> = Vec::new();
@@ -692,10 +748,18 @@ pub fn apply_import(dir: &Path, data: &[u8], ttl_secs: u64, out: &Path, skip_exi
             }
         };
         let reason = match result {
-            Ok(Ok(done)) => {
-                let text = codes_lines(&done);
+            Ok(Ok(mut done)) => {
+                let text = zeroize::Zeroizing::new(codes_lines(&done));
+                wipe_codes(&mut done);
                 added.extend(done);
-                if let Err(e) = append_synced(&mut f, &text) {
+                step.batch = i + 1;
+                step.rows_done = added.len();
+                let written = append_synced(&mut f, &text);
+                drop(text);
+                if written.is_ok() {
+                    progress(step);
+                }
+                if let Err(e) = written {
                     let last = &added[added.len() - batch.len()..];
                     let names: Vec<&str> = last.iter().filter(|a| a.code.is_some()).map(|a| a.name.as_str()).collect();
                     return Err(anyhow!(
@@ -724,7 +788,7 @@ pub fn apply_import(dir: &Path, data: &[u8], ttl_secs: u64, out: &Path, skip_exi
         return Err(anyhow!(
             "{reason}\nThe import stopped at line {first}. Added before the stop (lines {}-{}, {} employees): {}.\n\
              Their codes are in {} (keep it secret, and keep it: rename it, e.g. to a name ending in -part1.csv).\n\
-             To import the rest: run the same file again with --skip-existing and a new --codes-out file; the \
+             To import the rest: run the same file again with {skip_flag} and a new codes file; the \
              employees already added are skipped and listed by name.",
             added[0].line,
             added[added.len() - 1].line,
