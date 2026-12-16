@@ -184,8 +184,11 @@ Plan: `docs/PHASE3-PLAN.md`. Stop points: report after each part; permission mat
   wiped after writing (`wipe_codes`, `Zeroizing`), never shown or copied. Remote import test hooks live in
   `RemoteAdmin::hooks` (worker thread), not thread-locals. Tests: `src/import_ui_tests.rs`,
   `src/mailbox_import_panel_tests.rs`.
-  Next: phase 3 close (0.9.0 readiness report) only after owner approval.
-Planned: phase 3 close; later: parallel client upload, fan-out variant B; phase 4 hash-chained
+  Phase 3 close 2026-12-16: readiness report `docs/RELEASE-READINESS-0.9.0.md` (closing checks, fuzz, protocol and
+  compat changes, manual test list, notes/warnings draft, release steps, merge plan: 0.8.6 → main, then phase3e → main;
+  semantic conflict in `decrypt_on_this_device_with` = keep `> 8`, adapt the 0.8.6 test to [9, 255]). Version NOT bumped.
+  Next: owner decides; phase 4 only after separate approval.
+Planned: 0.9.0 release (owner); later: parallel client upload, fan-out variant B; phase 4 hash-chained
 metadata log, optional company recovery (Shamir), hardware keys/passkeys, root rotation tooling, packaging, threat model, SBOM.
 Recovery key for the company is OPTIONAL and must be visible in the UI when on (it breaks zero-trust).
 
