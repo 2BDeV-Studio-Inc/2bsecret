@@ -29,9 +29,18 @@ COMMANDS:
         Add an employee and print their one-time enrolment code (default 72 h).
   staff code NAME|ID [--hours N]
         New one-time code for an existing employee (additional device).
-  staff totp require on|off
+  staff import FILE.csv [--yes --codes-out FILE] [--skip-existing] [--hours N]
+        Add many employees from a CSV file (UTF-8, one column: name). Without --yes
+        it only checks the file and shows what would happen. Everyone is a member.
+        At most 256 open codes exist; the rest get a code later with `staff code`.
+        The codes go to a new file (mode 0600, never overwritten): keep it secret.
+        --skip-existing: names that already exist are skipped (and listed), e.g. to
+        finish an import that stopped half-way. Never the default.
+  staff totp require on|off [--yes]
         Require two-factor login (authenticator app code) for employees (business
         mode, 3a). The session lasts 12 hours and ends when the app is closed.
+        Turning it on warns that older apps (0.8.x) lose their mailbox and asks
+        for confirmation (--yes to confirm non-interactively).
   staff totp reset NAME|ID
         Reset an employee's two-factor login (lost phone): they set it up again at
         the next login. Confirm the person's identity first.
@@ -218,8 +227,18 @@ fn staff_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
         }
         "totp" => match (rest.get(1).map(String::as_str), rest.get(2).map(String::as_str)) {
             (Some("require"), Some(v @ ("on" | "off"))) => {
-                twofa::set_required(dir, v == "on")?;
-                println!("Two-factor login is {} for employees.", if v == "on" { "now required" } else { "no longer required" });
+                // A bekapcsolás előtt figyelmeztetés a régi (0.8.x) kliensekről, és megerősítés: `--yes`, vagy
+                // interaktívan. Nem interaktív bemenetnél `--yes` nélkül hiba (egy szkript ne higgye csendben,
+                // hogy bekapcsolta). A működés egyébként változatlan.
+                let yes = rest.iter().any(|a| a == "--yes");
+                let r = twofa::set_required_confirmed(dir, v == "on", |warning| confirm_change(warning, yes, "Require two-factor login?"))?;
+                match r {
+                    twofa::RequireChange::Cancelled => println!("Cancelled; nothing changed."),
+                    _ => println!(
+                        "Two-factor login is {} for employees.",
+                        if v == "on" { "now required" } else { "no longer required" }
+                    ),
+                }
             }
             (Some("reset"), Some(k)) => {
                 let s = staff::find_staff(dir, k)?;
@@ -229,7 +248,7 @@ fn staff_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
                     println!("{} had no two-factor login set up.", s.name);
                 }
             }
-            _ => println!("Usage: staff totp require on|off | staff totp reset NAME"),
+            _ => println!("Usage: staff totp require on|off [--yes] | staff totp reset NAME"),
         },
         "add" => {
             let (s, code) = staff::add_staff(dir, &need()?, hours(rest, 72)?.saturating_mul(3600))?;
@@ -239,6 +258,7 @@ fn staff_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
             let s = staff::find_staff(dir, &need()?)?;
             println!("{}", staff::issue_code(dir, &s.id, hours(rest, 72)?.saturating_mul(3600))?);
         }
+        "import" => staff_import(dir, rest, hours(rest, 72)?)?,
         "disable" | "enable" => {
             let s = staff::find_staff(dir, &need()?)?;
             staff::set_disabled(dir, &s.id, sub == "disable")?;
@@ -270,12 +290,128 @@ fn staff_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
                 directory_hint(dir);
             }
         }
-        _ => println!("Usage: staff list | add NAME | code NAME | disable NAME | enable NAME | remove NAME | role NAME admin|member | totp require on|off | totp reset NAME"),
+        _ => println!("Usage: staff list | add NAME | code NAME | import FILE.csv | disable NAME | enable NAME | remove NAME | role NAME admin|member | totp require on|off [--yes] | totp reset NAME"),
     }
     Ok(())
 }
 
+/// 3f-1: `staff import FILE.csv [--yes --codes-out FILE] [--hours N]`. Alapból száraz futás.
+fn staff_import(dir: &std::path::Path, rest: &[String], hours: u64) -> anyhow::Result<()> {
+    use std::io::Read;
+    use twobsecret::server::staff::csv_import as imp;
+    let arg = |flag: &str| rest.iter().position(|a| a == flag).and_then(|i| rest.get(i + 1)).cloned();
+    let usage = "Usage: staff import FILE.csv [--yes --codes-out FILE] [--skip-existing] [--hours N]";
+    let file = rest
+        .get(1)
+        .filter(|k| !k.starts_with("--"))
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow::anyhow!("{usage}"))?;
+    let yes = rest.iter().any(|a| a == "--yes");
+    let skip_existing = rest.iter().any(|a| a == "--skip-existing");
+    let out = arg("--codes-out").map(PathBuf::from);
+    if rest.iter().any(|a| a == "--codes-out") && out.is_none() {
+        anyhow::bail!("--codes-out needs a file name");
+    }
+    // Méretkorlát olvasás előtt is (egy óriásfájl ne kerüljön a memóriába).
+    let mut data = Vec::new();
+    std::fs::File::open(&file)
+        .map_err(|e| anyhow::anyhow!("Cannot open {}: {e}", file.display()))?
+        .take(imp::MAX_CSV_BYTES as u64 + 1)
+        .read_to_end(&mut data)?;
+    let plan = imp::plan_import(dir, &data, skip_existing)?;
+    let mut problems: Vec<String> = plan.errors.iter().map(|e| e.to_string()).collect();
+    if problems.iter().any(|p| p.contains("already exists")) {
+        problems.push(
+            "If an earlier import of this file stopped half-way, import the rest with --skip-existing \
+             (the employees that already exist are then skipped and listed)."
+                .into(),
+        );
+    }
+    if let Some(o) = &out {
+        if std::fs::symlink_metadata(o).is_ok() {
+            problems.push(format!("{} already exists; it is not overwritten (choose another name)", o.display()));
+        }
+        match imp::interrupted_import(o) {
+            Some(Ok(names)) => problems.push(imp::interrupted_import_message(o, &names)),
+            Some(Err(e)) => problems.push(format!("{e:#}; it is not overwritten (choose another name)")),
+            None => {}
+        }
+    }
+    if !problems.is_empty() {
+        eprintln!("{} problem(s) in {}; nothing was imported:", problems.len(), file.display());
+        for p in &problems {
+            eprintln!("  {p}");
+        }
+        std::process::exit(1);
+    }
+    if !plan.skipped.is_empty() {
+        println!("Skipped, because they already exist (--skip-existing), {} row(s):", plan.skipped.len());
+        for s in &plan.skipped {
+            println!("  {s}");
+        }
+    }
+    println!(
+        "{}: {} employee(s) to add as members (existing: {}).",
+        file.display(),
+        plan.rows.len(),
+        plan.existing
+    );
+    if plan.rows.is_empty() {
+        println!("Nothing to import.");
+        return Ok(());
+    }
+    println!(
+        "Codes: {} now (valid {hours} h){}.",
+        plan.with_code,
+        if plan.without_code() > 0 {
+            format!(
+                "; {} without a code, because at most 256 codes can be open at once: \
+                 give them one later with `staff code NAME`",
+                plan.without_code()
+            )
+        } else {
+            String::new()
+        }
+    );
+    if !yes {
+        println!("Dry run: nothing was written. To import: add --yes --codes-out FILE");
+        return Ok(());
+    }
+    let out = out.ok_or_else(|| anyhow::anyhow!("--yes needs --codes-out FILE (the new file for the codes)"))?;
+    let r = imp::apply_import(dir, &data, hours.saturating_mul(3600), &out, skip_existing)?;
+    println!("Imported {} employee(s); {} code(s) written to {} (mode 0600).", r.added, r.with_code, r.codes_file.display());
+    if !r.skipped.is_empty() {
+        println!("{} row(s) were skipped because they already existed (listed above).", r.skipped.len());
+    }
+    println!(
+        "The file holds one-time enrolment codes: treat it like a list of passwords. Give each code only to its \
+         owner, then delete the file. New devices still need your approval for the company directory."
+    );
+    Ok(())
+}
+
 /// Az admin (cég) jelszó: fájlból vagy visszhang nélküli bekérés, soha nem parancssorból.
+/// Megerősítés egy kockázatos kapcsoláshoz: kiírja a figyelmeztetést; `--yes`-szel igen, terminálon
+/// rákérdez, nem interaktív bemenetnél `--yes` nélkül megállítja a parancsot (hibával, semmi nem változik).
+fn confirm_change(warning: &str, yes: bool, question: &str) -> bool {
+    use std::io::{IsTerminal, Write};
+    println!("WARNING: {warning}");
+    if yes {
+        return true;
+    }
+    if !std::io::stdin().is_terminal() {
+        eprintln!("Not confirmed: add --yes to confirm non-interactively. Nothing changed.");
+        std::process::exit(2);
+    }
+    print!("{question} [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line).is_err() {
+        return false;
+    }
+    matches!(line.trim(), "y" | "Y" | "yes")
+}
+
 fn org_password(rest: &[String], prompt: &str) -> anyhow::Result<zeroize::Zeroizing<String>> {
     use anyhow::Context;
     let file = rest
@@ -475,6 +611,7 @@ fn org_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
             );
         }
         "policy" => policy_cmd(dir, &rest[1..])?,
+        "groups" => groups_cmd(dir, &rest[1..])?,
         "publish" => {
             print_signing_scope(dir);
             let key_file = org_key_file(rest);
@@ -483,7 +620,7 @@ fn org_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
             println!("Directory re-signed: version {}, {} device(s), {} revoked certificate(s).", info.version, info.entries, info.revocations);
         }
         "key" => key_cmd(dir, &rest[1..])?,
-        _ => println!("Usage: org init | status | devices | certs | approve NAME --fingerprint FP | revoke DEVICE | publish | policy [show|set KEY=VALUE...] | key export|remove-from-server|passwd  [--password-file FILE] [--org-key FILE]"),
+        _ => println!("Usage: org init | status | devices | certs | approve NAME --fingerprint FP | revoke DEVICE | publish | policy [show|set KEY=VALUE...] | groups [list|add|rename|remove|add-member|remove-member] | key export|remove-from-server|passwd  [--password-file FILE] [--org-key FILE]"),
     }
     Ok(())
 }
@@ -632,17 +769,186 @@ fn directory_hint(dir: &std::path::Path) {
 /// Mit ír alá a cégkulcs egy könyvtár-újraaláírásnál (3c: a házirendet is, ha van érvényes).
 fn print_signing_scope(dir: &std::path::Path) {
     use twobsecret::server::org;
+    let mut also: Vec<&str> = Vec::new();
+    let mut invalid: Vec<&str> = Vec::new();
     match org::policy_info(dir) {
-        Ok(Some(_)) => println!(
-            "This signs with the organisation key: the directory AND the company policy (re-signed unchanged, \
-             so that clients do not see it as out of date)."
-        ),
-        Ok(None) => println!("This signs with the organisation key: the directory."),
-        Err(_) => println!(
-            "This signs with the organisation key: the directory. The company policy is INVALID and is not \
-             re-signed; sign a new one with `org policy set`."
-        ),
+        Ok(Some(_)) => also.push("the company policy"),
+        Ok(None) => {}
+        Err(_) => invalid.push("The company policy is INVALID and is not re-signed; sign a new one with `org policy set`."),
     }
+    match org::groups_info(dir) {
+        Ok(Some(_)) => also.push("the group list"),
+        Ok(None) => {}
+        Err(_) => invalid.push("The group list is INVALID and is not re-signed; change a group to sign a new one."),
+    }
+    if also.is_empty() {
+        println!("This signs with the organisation key: the directory.");
+    } else {
+        println!(
+            "This signs with the organisation key: the directory AND {} (re-signed unchanged, so that clients \
+             do not see it as out of date{}).",
+            also.join(" and "),
+            if also.contains(&"the group list") { "; removed employees leave their groups" } else { "" }
+        );
+    }
+    for line in invalid {
+        println!("{line}");
+    }
+}
+
+/// A pozicionális argumentumok (a `--kapcsolók` és értékeik nélkül).
+fn positional(rest: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut skip_next = false;
+    for a in rest {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if a == "--password-file" || a == "--org-key" {
+            skip_next = true;
+            continue;
+        }
+        if a.starts_with("--") {
+            continue;
+        }
+        out.push(a.clone());
+    }
+    out
+}
+
+/// 3e-2: a cég csoportjai (aláírt csoportlista). Minden módosítás azonnal aláír és közzétesz.
+fn groups_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
+    use twobsecret::org::groups::{self as gr, GroupEdit, OrgGroup};
+    use twobsecret::server::{org, staff};
+    let args = positional(rest);
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    let staff_list = staff::list_staff(dir)?;
+    let name_of = |id: &str| {
+        staff_list
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| if s.disabled { format!("{} (disabled)", s.name) } else { s.name.clone() })
+            .unwrap_or_else(|| format!("removed employee {}", &id[..8.min(id.len())]))
+    };
+    let current = match org::groups_info(dir) {
+        Ok(c) => c,
+        Err(e) if sub == "list" => return Err(e),
+        // Érvénytelen kiadott lista: új lista az üresből (a régit nem lehet ellenőrizni).
+        Err(e) => {
+            println!("WARNING: {e:#}. Starting from an empty group list.");
+            None
+        }
+    };
+    let inputs = org::publish_inputs(dir)?;
+    let print_groups = |groups: &[OrgGroup]| {
+        for g in groups {
+            let devices = org::group_device_count(&inputs, g);
+            println!("  {}  {}: {} member(s), {} device(s)", g.id, g.name, g.members.len(), devices);
+            for m in &g.members {
+                println!("      {}", name_of(m));
+            }
+            if devices > gr::GROUP_DEVICE_WARN {
+                println!(
+                    "    WARNING: {devices} devices. One file can go to at most 256 devices including the sender's                      other devices (up to 4); a send to this group may be refused. Split the group."
+                );
+            }
+        }
+    };
+    if sub == "list" {
+        match &current {
+            None => println!("No group list yet. Create a group with `org groups add NAME`."),
+            Some(c) => {
+                println!(
+                    "Group list version {}, signed {}{}",
+                    c.version,
+                    fmt_time(c.issued_unix),
+                    if c.stale { "  [STALE: clients warn; run `org publish`]" } else { "" }
+                );
+                print_groups(&c.groups);
+            }
+        }
+        return Ok(());
+    }
+    if org::org_fingerprint(dir)?.is_none() {
+        anyhow::bail!("This server has no organisation key yet (run `org init` first)");
+    }
+    // Dolgozó név (kis- és nagybetű nem számít) vagy azonosító szerint.
+    let member = |key: &str| -> anyhow::Result<String> {
+        let hits: Vec<_> = staff_list
+            .iter()
+            .filter(|s| s.id == key || s.name.to_lowercase() == key.to_lowercase())
+            .collect();
+        match hits.as_slice() {
+            [one] => Ok(one.id.clone()),
+            [] => anyhow::bail!("No employee \"{key}\""),
+            _ => anyhow::bail!("More than one employee matches \"{key}\"; use the id"),
+        }
+    };
+    let need = |n: usize| -> anyhow::Result<()> {
+        if args.len() < n {
+            anyhow::bail!("Missing argument. Usage: org groups add NAME | rename GROUP NEW_NAME | remove GROUP | add-member GROUP EMPLOYEE... | remove-member GROUP EMPLOYEE...");
+        }
+        Ok(())
+    };
+    let edit = match sub {
+        "add" => {
+            need(2)?;
+            GroupEdit::Add { name: args[1..].join(" ") }
+        }
+        "rename" => {
+            need(3)?;
+            GroupEdit::Rename { group: args[1].clone(), name: args[2..].join(" ") }
+        }
+        "remove" => {
+            need(2)?;
+            GroupEdit::Remove { group: args[1].clone() }
+        }
+        "add-member" | "remove-member" => {
+            need(3)?;
+            let members = args[2..].iter().map(|k| member(k)).collect::<anyhow::Result<Vec<_>>>()?;
+            if sub == "add-member" {
+                GroupEdit::AddMembers { group: args[1].clone(), members }
+            } else {
+                GroupEdit::RemoveMembers { group: args[1].clone(), members }
+            }
+        }
+        _ => {
+            println!("Usage: org groups [list] | add NAME | rename GROUP NEW_NAME | remove GROUP | add-member GROUP EMPLOYEE... | remove-member GROUP EMPLOYEE...  [--yes] [--password-file FILE] [--org-key FILE]");
+            return Ok(());
+        }
+    };
+    let old = current.as_ref().map(|c| c.groups.clone()).unwrap_or_default();
+    let mut next = old.clone();
+    gr::apply_group_edit(&mut next, &edit)?;
+    let changes = gr::describe_changes(&old, &next, &|m: &str| name_of(m));
+    if changes.is_empty() {
+        println!("No change; nothing was signed.");
+        return Ok(());
+    }
+    println!("Group list changes (this changes who receives files sent to these groups):");
+    for c in &changes {
+        println!("  {c}");
+    }
+    let touched: Vec<OrgGroup> = next.iter().filter(|g| !old.contains(g)).cloned().collect();
+    print_groups(&touched);
+    println!("This signs with the organisation key: the group list only.");
+    if !rest.iter().any(|a| a == "--yes") {
+        use std::io::Write;
+        print!("Sign this group list? [y/N] ");
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        if !matches!(line.trim(), "y" | "Y" | "yes") {
+            println!("Cancelled; nothing was signed.");
+            return Ok(());
+        }
+    }
+    let key_file = org_key_file(rest);
+    let pw = org_password(rest, "Organisation (admin) password: ")?;
+    let info = org::publish_groups_with(dir, key_source(&key_file), pw.as_bytes(), next)?;
+    println!("Group list signed: version {}. Clients pick it up at their next sync (every 15 minutes).", info.version);
+    Ok(())
 }
 
 /// Melyik oldal kényszeríti a házirend mezőjét (a dokumentációval egyezően).
@@ -720,11 +1026,8 @@ fn policy_cmd(dir: &std::path::Path, rest: &[String]) -> anyhow::Result<()> {
             if next.min_client_version != "0.0.0" {
                 println!("Note: older apps than {} warn and can only receive files.", next.min_client_version);
             }
-            if !next.allow_guests && current.as_ref().map(|p| p.settings.allow_guests).unwrap_or(true) {
-                println!(
-                    "Note: allow_guests=off stops every token upload at once, also from older apps (0.8.x): \
-                     guests, invites and contacts who send with an upload token can no longer deliver files."
-                );
+            if twobsecret::org::policy::turns_guests_off(current.as_ref().map(|p| &p.settings), &next) {
+                println!("WARNING: allow_guests=off. {}", twobsecret::org::policy::OLD_CLIENTS_GUESTS_WARNING);
             }
             // A rövidebb megőrzés a már kézbesített, régebbi üzeneteket is törli (a következő
             // takarításnál, legfeljebb 5 percen belül): ez nem történhet csendben.

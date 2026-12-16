@@ -20,6 +20,10 @@
 //! admin felület); a könyvtár minden újraaláírása a házirendet is újraaláírja (új változat, friss
 //! kiadási idő), így a kliensek elavulás-jelzése a házirend visszatartása ellen is véd. A futó
 //! szerver csak beolvassa, a saját gyökerével ellenőrzi ([`PolicyCache`]).
+//!
+//! 3e-2: `groups.json`, az aláírt csoportlista (`org::groups`), a házirend mintájára: a könyvtár
+//! minden újraaláírása ezt is újraaláírja (a törölt dolgozók kimaradnak belőle), a `groups.version`
+//! a visszagörgetés ellen véd. Közzétételkor minden tagnak léteznie kell a `staff.json`-ban.
 
 use super::*;
 use crate::org::{
@@ -28,6 +32,7 @@ use crate::org::{
     MAX_CLAIM_BYTES, MAX_DIRECTORY_BYTES, ROLE_ADMIN, ROLE_MEMBER,
 };
 use crate::org::policy::{self as pol, PolicySettings, VerifiedPolicy};
+use crate::org::groups::{self as gr, OrgGroup, VerifiedGroups};
 use std::collections::HashMap;
 use std::time::SystemTime;
 
@@ -40,6 +45,10 @@ const POLICY_FILE: &str = "policy.json";
 /// sérül, a változatszám akkor sem eshet vissza (a kliensek visszagörgetésnek vennék).
 const POLICY_HWM_FILE: &str = "policy.version";
 const DIRECTORY_FILE: &str = "directory.json";
+/// 3e-2: az aláírt csoportlista.
+const GROUPS_FILE: &str = "groups.json";
+/// 3e-2: a valaha kiadott legnagyobb csoportlista-változat (mint a `policy.version`).
+const GROUPS_HWM_FILE: &str = "groups.version";
 const CLAIM_FILE: &str = "identity.json";
 
 fn read_limited(path: &Path, max: u64) -> Result<Option<Vec<u8>>> {
@@ -325,6 +334,10 @@ struct Decoded {
     policy: Option<Vec<u8>>,
     policy_high_water: u64,
     devices: Vec<DevIn>,
+    groups: Option<Vec<u8>>,
+    groups_high_water: u64,
+    /// A `staff.json` dolgozóinak azonosítói (a csoporttagok ezek közül valók).
+    staff_ids: std::collections::HashSet<String>,
 }
 
 /// A tervezés bemenete a szerver fájljaiból (helyben, és az `AdminPublishInputs` válasza).
@@ -344,11 +357,18 @@ pub fn publish_inputs(dir: &Path) -> Result<AdminPublishInputs> {
             approved_fp: d.approved.map(|(fp, _)| fp),
         })
         .collect();
+    let staff = staff::list_staff(dir)?
+        .into_iter()
+        .map(|s| AdminInputStaff { id: s.id, name: s.name, disabled: s.disabled })
+        .collect();
     Ok(AdminPublishInputs {
         directory_b64: directory_bytes(dir)?.map(|b| encode_b64url(&b)),
         policy_b64: policy_bytes(dir)?.map(|b| encode_b64url(&b)),
         policy_high_water: policy_high_water(dir),
         devices,
+        groups_b64: groups_bytes(dir)?.map(|b| encode_b64url(&b)),
+        groups_high_water: groups_high_water(dir),
+        staff,
     })
 }
 
@@ -387,11 +407,19 @@ fn decode_inputs(i: &AdminPublishInputs) -> Result<Decoded> {
             claim,
         });
     }
+    if i.staff.len() > staff::MAX_STAFF
+        || i.staff.iter().any(|s| !is_hex_id(&s.id) || staff::clean_name(&s.name).ok().as_deref() != Some(&s.name))
+    {
+        return Err(anyhow!("The signing input lists an invalid employee"));
+    }
     Ok(Decoded {
         directory: i.directory_b64.as_deref().map(|b| decode_b64url(b, MAX_DIRECTORY_BYTES)).transpose()?,
         policy: i.policy_b64.as_deref().map(|b| decode_b64url(b, pol::MAX_POLICY_BYTES)).transpose()?,
         policy_high_water: i.policy_high_water,
         devices,
+        groups: i.groups_b64.as_deref().map(|b| decode_b64url(b, gr::MAX_GROUPS_BYTES)).transpose()?,
+        groups_high_water: i.groups_high_water,
+        staff_ids: i.staff.iter().map(|s| s.id.clone()).collect(),
     })
 }
 
@@ -701,6 +729,9 @@ pub struct Publication {
     pub directory_version: Option<u64>,
     pub policy: Option<Vec<u8>>,
     pub policy_version: Option<u64>,
+    /// 3e-2: a csoportlista (a könyvtárral újraaláírva, vagy új lista).
+    pub groups: Option<Vec<u8>>,
+    pub groups_version: Option<u64>,
     /// Mi változott a könyvtárban (a megerősítő ablakhoz).
     pub changes: Vec<PendingChange>,
 }
@@ -710,8 +741,83 @@ impl Publication {
         AdminSignedDocs {
             directory_b64: self.directory.as_ref().map(|b| encode_b64url(b)),
             policy_b64: self.policy.as_ref().map(|b| encode_b64url(b)),
+            groups_b64: self.groups.as_ref().map(|b| encode_b64url(b)),
         }
     }
+}
+
+/// 3e-2: a csoportlista aláírása a következő változatszámmal (a kiadott és a felső vízjel fölött).
+fn sign_groups_doc(signer: &OrgSigner, d: &Decoded, org_id: &str, list: Vec<OrgGroup>, now: u64) -> Result<(Vec<u8>, u64)> {
+    let prev = d.groups.as_deref().and_then(gr::peek_groups_version).unwrap_or(0);
+    let version = prev.max(d.groups_high_water).saturating_add(1).max(now);
+    let bytes = gr::sign_groups(signer, &gr::new_groups_body(org_id, version, now, list))?;
+    Ok((bytes, version))
+}
+
+/// 3e-2: a kiadott csoportlista, ha a gyökérrel ellenőrizve érvényes.
+fn current_groups(d: &Decoded, anchor: &TrustAnchor, now: u64) -> Option<VerifiedGroups> {
+    d.groups.as_deref().and_then(|b| gr::verify_groups(b, anchor, now).ok())
+}
+
+/// 3e-2: azok a tagok, akik nincsenek a `staff.json`-ban (a hibaüzenethez).
+fn unknown_members(groups: &[OrgGroup], staff_ids: &std::collections::HashSet<String>) -> Vec<String> {
+    let mut out: Vec<String> = groups
+        .iter()
+        .flat_map(|g| g.members.iter())
+        .filter(|m| !staff_ids.contains(*m))
+        .cloned()
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// 3e-2: új csoportlista közzététele (tiszta függvény, mint a [`build_publication`]; a könyvtár és a
+/// házirend nem változik). Minden tagnak léteznie kell a dolgozók között.
+pub fn build_groups_publication(
+    signer: &OrgSigner,
+    inputs: &AdminPublishInputs,
+    now: u64,
+    groups: Vec<OrgGroup>,
+) -> Result<Publication> {
+    gr::validate_groups(&groups)?;
+    let d = decode_inputs(inputs)?;
+    let unknown = unknown_members(&groups, &d.staff_ids);
+    if !unknown.is_empty() {
+        return Err(anyhow!(
+            "{} group member(s) are not employees of this server (removed meanwhile?); refresh and try again",
+            unknown.len()
+        ));
+    }
+    let fp = signer.fingerprint.clone();
+    let org_id = d
+        .directory
+        .as_deref()
+        .and_then(|b| o::verify_snapshot(b, &own_anchor(&fp), now).ok())
+        .map(|v| v.body.org_id)
+        .unwrap_or_else(|| fp.clone());
+    let (bytes, version) = sign_groups_doc(signer, &d, &org_id, groups, now)?;
+    let anchor = TrustAnchor { org_id: Some(org_id), roots: vec![fp] };
+    gr::verify_groups(&bytes, &anchor, now).context("Self-check of the new group list failed")?;
+    Ok(Publication {
+        directory: None,
+        directory_version: None,
+        policy: None,
+        policy_version: None,
+        groups: Some(bytes),
+        groups_version: Some(version),
+        changes: Vec::new(),
+    })
+}
+
+/// 3e-2: hány érvényes (jóváhagyott, nem letiltott) eszköze van a csoport tagjainak most. A
+/// közzététel ezt mutatja, és [`gr::GROUP_DEVICE_WARN`] fölött figyelmeztet.
+pub fn group_device_count(inputs: &AdminPublishInputs, group: &OrgGroup) -> usize {
+    inputs
+        .devices
+        .iter()
+        .filter(|d| !d.disabled && d.approved_fp.is_some() && group.members.contains(&d.staff_id))
+        .count()
 }
 
 /// A házirend horgonya egy bemenethez: a gyökér, és a kiadott könyvtár szervezete (ha nincs, a
@@ -779,8 +885,26 @@ pub fn build_publication(
         None => (None, None),
     };
     if !want_directory {
-        return Ok(Publication { directory: None, directory_version: None, policy, policy_version, changes: Vec::new() });
+        return Ok(Publication {
+            directory: None,
+            directory_version: None,
+            policy,
+            policy_version,
+            groups: None,
+            groups_version: None,
+            changes: Vec::new(),
+        });
     }
+    // 3e-2: a könyvtárral a csoportlista is újraaláíródik (változatlan csoportokkal, a már nem
+    // létező dolgozók nélkül). Érvénytelen lista kimarad: a visszavonásokat nem akaszthatja meg.
+    let (groups, groups_version) = match current_groups(&d, &current_anchor, now) {
+        Some(g) => {
+            let list = gr::prune_members(&g.body.groups, &d.staff_ids);
+            let (bytes, version) = sign_groups_doc(signer, &d, &org_id, list, now)?;
+            (Some(bytes), Some(version))
+        }
+        None => (None, None),
+    };
     // A házirend `max_directory_age_days` értéke a pillanatképbe is bekerül, így a házirendet
     // nem ismerő (0.8.5-ös) kliensek is ugyanakkor jeleznek elavultat.
     let max_age = match &settings {
@@ -833,7 +957,15 @@ pub fn build_publication(
     let body = o::new_snapshot_body(signer, &org_id, version, now, max_age, certs, revocations);
     let bytes = o::sign_snapshot(signer, &body)?;
     o::verify_snapshot(&bytes, &own_anchor(&fp), now).context("Self-check of the new directory failed")?;
-    Ok(Publication { directory: Some(bytes), directory_version: Some(version), policy, policy_version, changes: p.changes })
+    Ok(Publication {
+        directory: Some(bytes),
+        directory_version: Some(version),
+        policy,
+        policy_version,
+        groups,
+        groups_version,
+        changes: p.changes,
+    })
 }
 
 /// A közzététel kiírása (a hívó tartja a `DirLock`-ot): előbb a házirend legmagasabb változata,
@@ -842,6 +974,10 @@ fn write_publication(dir: &Path, p: &Publication) -> Result<()> {
     if let (Some(bytes), Some(version)) = (&p.policy, p.policy_version) {
         write_file_atomic(&dir.join(POLICY_HWM_FILE), version.to_string().as_bytes())?;
         write_file_atomic(&dir.join(POLICY_FILE), bytes)?;
+    }
+    if let (Some(bytes), Some(version)) = (&p.groups, p.groups_version) {
+        write_file_atomic(&dir.join(GROUPS_HWM_FILE), version.to_string().as_bytes())?;
+        write_file_atomic(&dir.join(GROUPS_FILE), bytes)?;
     }
     if let Some(bytes) = &p.directory {
         write_file_atomic(&dir.join(DIRECTORY_FILE), bytes)?;
@@ -999,6 +1135,74 @@ pub fn publish_policy_with(dir: &Path, src: OrgKeySource, password: &[u8], setti
     Ok(PolicyInfo::of(pol::verify_policy(bytes, &anchor, now)?))
 }
 
+// ───────────────────────── 3e-2: aláírt csoportlista ─────────────────────────
+
+/// Az aláírt csoportlista bájtjai (a szerver így adja ki).
+pub(super) fn groups_bytes(dir: &Path) -> Result<Option<Vec<u8>>> {
+    read_limited(&dir.join(GROUPS_FILE), gr::MAX_GROUPS_BYTES)
+}
+
+/// A kiadott csoportlista, a saját gyökérrel ellenőrizve. Nincs: `None`; érvénytelen: hiba.
+pub fn load_groups(dir: &Path) -> Result<Option<VerifiedGroups>> {
+    let Some(anchor) = policy_anchor(dir)? else { return Ok(None) };
+    let Some(bytes) = groups_bytes(dir)? else { return Ok(None) };
+    gr::verify_groups(&bytes, &anchor, now_unix())
+        .map(Some)
+        .context("The published group list is invalid; sign it again")
+}
+
+/// A valaha kiadott legnagyobb csoportlista-változat (a kiadott fájl és a `groups.version` közül a nagyobb).
+pub fn groups_high_water(dir: &Path) -> u64 {
+    let current = groups_bytes(dir).ok().flatten().and_then(|b| gr::peek_groups_version(&b)).unwrap_or(0);
+    let hwm = fs::read_to_string(dir.join(GROUPS_HWM_FILE))
+        .ok()
+        .and_then(|t| t.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    current.max(hwm)
+}
+
+/// A kiadott csoportlista állapota (admin nézet).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupsInfo {
+    pub version: u64,
+    pub issued_unix: u64,
+    pub groups: Vec<OrgGroup>,
+    /// A kliensek elavultnak látják (`org publish` újraaláírja).
+    pub stale: bool,
+}
+
+/// A kliensek által megengedett kor (a házirend `max_directory_age_days` értéke, különben a könyvtáré).
+fn allowed_age_secs(dir: &Path) -> u64 {
+    if let Ok(Some(p)) = load_policy(dir) {
+        return p.body.settings.max_directory_age_secs();
+    }
+    directory_bytes(dir)
+        .ok()
+        .flatten()
+        .and_then(|b| o::peek_snapshot(&b).ok())
+        .map(|b| b.max_age_secs)
+        .unwrap_or(DEFAULT_MAX_DIRECTORY_AGE_SECS)
+}
+
+/// A kiadott csoportlista. `None`: még nincs; hiba: a fájl érvénytelen.
+pub fn groups_info(dir: &Path) -> Result<Option<GroupsInfo>> {
+    let Some(v) = load_groups(dir)? else { return Ok(None) };
+    let stale = v.stale(now_unix(), allowed_age_secs(dir));
+    Ok(Some(GroupsInfo { version: v.body.version, issued_unix: v.body.issued_unix, groups: v.body.groups, stale }))
+}
+
+/// Új csoportlista kiadása (admin jelszó kell). Minden tagnak léteznie kell a `staff.json`-ban; a
+/// változat nagyobb minden eddiginél. A könyvtár és a házirend nem változik.
+pub fn publish_groups_with(dir: &Path, src: OrgKeySource, password: &[u8], groups: Vec<OrgGroup>) -> Result<GroupsInfo> {
+    gr::validate_groups(&groups)?;
+    let signer = unlock_from(dir, src, password)?;
+    let _l = staff::DirLock::acquire(dir)?;
+    let now = now_unix();
+    let p = build_groups_publication(&signer, &publish_inputs(dir)?, now, groups)?;
+    write_publication(dir, &p)?;
+    groups_info(dir)?.ok_or_else(|| anyhow!("The group list could not be signed"))
+}
+
 // ───────────────────────── 3d-2: távolról aláírt dokumentumok fogadása ─────────────────────────
 
 /// Egy távolról feltöltött aláírt dokumentum legfeljebb ennyi idős lehet (másodperc).
@@ -1012,6 +1216,8 @@ pub(super) enum RemoteDocKind {
     Directory,
     /// `AdminPublishPolicy`: új házirend, és ha van kiadott könyvtár, az újraaláírt könyvtár.
     Policy { delete_expired: bool },
+    /// 3e-2 `AdminPublishGroups`: csak új csoportlista.
+    Groups,
 }
 
 /// 3d-2: jóváhagyás rögzítése távolról (`AdminApprove`). A tanúsítvány a következő aláírt
@@ -1070,15 +1276,31 @@ pub(super) fn accept_remote(
         Ok(v) => v,
         Err(e) => return Ok(Err(e)),
     };
+    let new_groups = match doc_bytes(docs.groups_b64.as_deref(), gr::MAX_GROUPS_BYTES) {
+        Ok(v) => v,
+        Err(e) => return Ok(Err(e)),
+    };
     let _l = staff::DirLock::acquire(dir)?;
     let current_dir = directory_bytes(dir)?;
     let current_body = current_dir.as_deref().and_then(|b| o::peek_snapshot(b).ok());
     let org_id = current_body.as_ref().map(|b| b.org_id.clone()).unwrap_or_else(|| fp.clone());
     let anchor = TrustAnchor { org_id: Some(org_id), roots: vec![fp.clone()] };
     let current_policy = load_policy(dir).ok().flatten();
+    let current_groups = load_groups(dir).ok().flatten();
 
     // ── a dokumentumok jelenléte a művelet szerint ──
     match kind {
+        // Csak a csoportlista változik.
+        RemoteDocKind::Groups if new_groups.is_none() || new_dir.is_some() || new_pol.is_some() => {
+            return Ok(Err(E_BAD_REQUEST))
+        }
+        // 3e-2: a könyvtár minden újraaláírása a (kiadott, érvényes) csoportlistát is újraaláírja;
+        // könyvtár nélkül, vagy kiadott lista nélkül csoportlista nem jöhet.
+        RemoteDocKind::Directory | RemoteDocKind::Policy { .. }
+            if new_groups.is_some() != (new_dir.is_some() && current_groups.is_some()) =>
+        {
+            return Ok(Err(if new_groups.is_some() { E_BAD_REQUEST } else { E_ADMIN_DOC }))
+        }
         RemoteDocKind::Directory if new_dir.is_none() => return Ok(Err(E_BAD_REQUEST)),
         // A könyvtár minden újraaláírása a házirendet is újraaláírja (elavulás a visszatartás ellen).
         RemoteDocKind::Directory if current_policy.is_some() && new_pol.is_none() => return Ok(Err(E_ADMIN_DOC)),
@@ -1109,6 +1331,7 @@ pub(super) fn accept_remote(
                     return Ok(Err(E_ADMIN_CONFIRM));
                 }
             }
+            RemoteDocKind::Groups => return Ok(Err(E_BAD_REQUEST)),
         }
         policy_version = Some(v.body.version);
         policy_settings = Some(v.body.settings);
@@ -1134,15 +1357,46 @@ pub(super) fn accept_remote(
         directory_version = Some(v.body.version);
     }
 
-    // ── kiírás (mint helyben: házirend-változat, házirend, könyvtár) ──
+    // ── csoportlista (3e-2) ──
+    let mut groups_version = None;
+    if let Some(bytes) = &new_groups {
+        let Ok(v) = gr::verify_groups(bytes, &anchor, now) else { return Ok(Err(E_ADMIN_DOC)) };
+        if v.body.version <= groups_high_water(dir) || v.body.issued_unix + MAX_REMOTE_DOC_AGE_SECS < now {
+            return Ok(Err(E_ADMIN_DOC));
+        }
+        let staff_ids: std::collections::HashSet<String> =
+            staff::list_staff(dir)?.into_iter().map(|s| s.id).collect();
+        match kind {
+            // Újraaláírás: a csoportok a mostaniak, csak a törölt dolgozók maradhatnak ki.
+            RemoteDocKind::Directory | RemoteDocKind::Policy { .. } => {
+                let want = current_groups.as_ref().map(|g| gr::prune_members(&g.body.groups, &staff_ids));
+                if want.as_ref() != Some(&v.body.groups) {
+                    return Ok(Err(E_ADMIN_DOC));
+                }
+            }
+            // Új lista: minden tag létező dolgozó (közben törölték: a panel frissítsen).
+            RemoteDocKind::Groups => {
+                if !unknown_members(&v.body.groups, &staff_ids).is_empty() {
+                    return Ok(Err(E_ADMIN_STALE));
+                }
+            }
+        }
+        groups_version = Some(v.body.version);
+    }
+
+    // ── kiírás (mint helyben: házirend-változat, házirend, csoportlista-változat, csoportlista, könyvtár) ──
     if let (Some(bytes), Some(version)) = (&new_pol, policy_version) {
         write_file_atomic(&dir.join(POLICY_HWM_FILE), version.to_string().as_bytes())?;
         write_file_atomic(&dir.join(POLICY_FILE), bytes)?;
     }
+    if let (Some(bytes), Some(version)) = (&new_groups, groups_version) {
+        write_file_atomic(&dir.join(GROUPS_HWM_FILE), version.to_string().as_bytes())?;
+        write_file_atomic(&dir.join(GROUPS_FILE), bytes)?;
+    }
     if let Some(bytes) = &new_dir {
         write_file_atomic(&dir.join(DIRECTORY_FILE), bytes)?;
     }
-    Ok(Ok(AdminPublishedBody { directory_version, policy_version }))
+    Ok(Ok(AdminPublishedBody { directory_version, policy_version, groups_version }))
 }
 
 /// A feltöltött könyvtár tartalma a szerver állapotához mérve (a hívó tartja a `DirLock`-ot).

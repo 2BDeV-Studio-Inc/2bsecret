@@ -11,7 +11,9 @@
 //! * A hálózati műveletek háttérszálon futnak; egyszerre egy.
 
 use crate::mailbox::remote_admin::{self as ra, RemoteAdmin, FRESH_WINDOW_SECS};
+use crate::org::groups::OrgGroup;
 use crate::org::policy::{PolicySettings, VerifiedPolicy};
+use crate::staff_ui::{groups_editor, GroupsDraft, StaffRef};
 use crate::org::OrgSigner;
 use crate::proto::*;
 use crate::server::org::Publication;
@@ -98,9 +100,13 @@ pub(crate) struct Planned {
     pub(crate) publication: Publication,
     /// Új házirend (különben könyvtár-közzététel).
     pub(crate) policy: Option<PolicySettings>,
+    /// 3e-2: csoportlista-közzététel (csak a lista; `policy` ilyenkor `None`).
+    pub(crate) groups: bool,
     pub(crate) changes: Vec<String>,
     /// A rövidebb megőrzés miatt törlődő üzenetek (darab, bájt).
     pub(crate) expiring: (u64, u64),
+    /// Az új házirend kikapcsolja a vendégeket (figyelmeztetés a régi kliensekről, tudomásulvétel kell).
+    pub(crate) guests_off: bool,
     pub(crate) request_id: String,
 }
 
@@ -121,6 +127,10 @@ pub(crate) enum Done {
     Unlocked(anyhow::Result<OrgSigner>),
     Planned(anyhow::Result<Planned>),
     Published(anyhow::Result<AdminPublishedBody>),
+    /// 3e-2: a közzététel bemenetei és a csoportlista (a saját horgonnyal ellenőrizve).
+    Groups(anyhow::Result<(AdminPublishInputs, Result<Vec<OrgGroup>, String>)>),
+    /// 3f-2b: az import előnézete (a fájl, a közös kód terve, a kihagyás akkori állása).
+    ImportPlan(anyhow::Result<(Vec<u8>, crate::server::staff::csv_import::ImportPlan, bool)>),
 }
 
 type Job = Box<dyn FnOnce(&RemoteAdmin) -> Done + Send>;
@@ -164,11 +174,20 @@ pub struct RemoteAdminApp {
     pub(crate) planned: Option<Planned>,
     pub(crate) planned_code: Zeroizing<String>,
     pub(crate) delete_ack: bool,
+    /// Vendégek kikapcsolása: az admin tudomásul vette a régi kliensekről szóló figyelmeztetést.
+    pub(crate) guests_ack: bool,
+    // ── 3e-2: csoportok (gombra töltődik be: a bemenet a teljes könyvtárat is hozza) ──
+    pub(crate) groups_inputs: Option<AdminPublishInputs>,
+    /// A szerver csoportlistája (ellenőrizve), vagy az ellenőrzés hibája.
+    pub(crate) groups_view: Option<Result<Vec<OrgGroup>, String>>,
+    pub(crate) groups_draft: Option<GroupsDraft>,
     // ── a rögzített cégkulcs megerősítése (szervertől rögzített esetben, minden indításkor) ──
     /// Az admin ebben a munkamenetben megerősítette a szervertől rögzített ujjlenyomatot.
     pub(crate) pin_confirmed: bool,
     /// A megerősítő jelölőnégyzet.
     pub(crate) pin_ack: bool,
+    // ── 3f-2b: CSV-import (a helyi panellel közös felület) ──
+    pub(crate) import: crate::import_ui::ImportDraft,
 }
 
 impl RemoteAdminApp {
@@ -206,8 +225,13 @@ impl RemoteAdminApp {
             planned: None,
             planned_code: Zeroizing::new(String::new()),
             delete_ack: false,
+            guests_ack: false,
+            groups_inputs: None,
+            groups_view: None,
+            groups_draft: None,
             pin_confirmed: false,
             pin_ack: false,
+            import: crate::import_ui::ImportDraft::new(true),
         };
         if a.ra.needs_pin_confirmation() {
             // Szervertől rögzített cégkulcs: előbb az admin összeveti; addig semmi nem megy ki.
@@ -252,7 +276,8 @@ impl RemoteAdminApp {
     /// Háttérművelet indítása (egyszerre egy). Megerősítetlen, szervertől rögzített ujjlenyomattal
     /// semmi nem indul (minden hálózati ellenőrzés erre az ujjlenyomatra támaszkodna).
     fn run(&mut self, what: &'static str, job: impl FnOnce(&RemoteAdmin) -> Done + Send + 'static) {
-        if self.busy.is_some() {
+        // egyszerre egy művelet; egy futó import alatt sem indul más (a frissítés is megvárja)
+        if self.busy.is_some() || self.import.running() {
             return;
         }
         if self.pin_unconfirmed() {
@@ -392,10 +417,25 @@ impl RemoteAdminApp {
             Done::Planned(Ok(p)) => {
                 self.planned_code = Zeroizing::new(String::new());
                 self.delete_ack = false;
+                self.guests_ack = false;
                 self.planned = Some(p);
+            }
+            Done::Groups(Ok((inputs, view))) => {
+                self.groups_inputs = Some(inputs);
+                self.groups_view = Some(view);
+            }
+            Done::ImportPlan(Ok((data, plan, skip))) => self.import.set_preview(data, plan, skip),
+            Done::ImportPlan(Err(e)) => {
+                // régebbi szerver, hálózat vagy a kapu: a szöveg az importnál is látszik
+                self.import.preview = None;
+                self.import.load_error = Some(format!("{e:#}"));
+                self.fail(e);
             }
             Done::Published(Ok(b)) => {
                 let mut parts = Vec::new();
+                if let Some(v) = b.groups_version {
+                    parts.push(format!("group list version {v}"));
+                }
                 if let Some(v) = b.directory_version {
                     parts.push(format!("directory version {v}"));
                 }
@@ -405,6 +445,12 @@ impl RemoteAdminApp {
                 if self.planned.as_ref().map(|p| p.policy.is_some()).unwrap_or(false) {
                     self.policy_draft = None;
                 }
+                if self.planned.as_ref().map(|p| p.groups).unwrap_or(false) {
+                    self.groups_draft = None;
+                }
+                // a csoportlista és a változata minden közzététellel változhat: újra kell tölteni
+                self.groups_inputs = None;
+                self.groups_view = None;
                 self.planned = None;
                 self.ok(format!(
                     "Published: {}. Employees' apps pick it up at their next sync (every 15 minutes).",
@@ -418,7 +464,8 @@ impl RemoteAdminApp {
             | Done::Simple(Err(e))
             | Done::Unlocked(Err(e))
             | Done::Planned(Err(e))
-            | Done::Published(Err(e)) => self.fail(e),
+            | Done::Published(Err(e))
+            | Done::Groups(Err(e)) => self.fail(e),
         }
     }
 
@@ -431,6 +478,7 @@ impl RemoteAdminApp {
         self.risky_code = Zeroizing::new(String::new());
         self.planned_code = Zeroizing::new(String::new());
         self.planned = None;
+        self.import.code = Zeroizing::new(String::new());
     }
 
     /// Időzítők: legfeljebb 5 perc a titkoknak, automatikus frissítés.
@@ -560,6 +608,8 @@ impl RemoteAdminApp {
                     None => (0, 0),
                 };
                 let publication = ra.plan(&signer, policy.clone())?;
+                let guests_off =
+                    policy.as_ref().is_some_and(|p| crate::org::policy::turns_guests_off(current.as_ref(), p));
                 let changes = match &policy {
                     Some(p) => p.changes_from(current.as_ref()),
                     None => publication
@@ -568,10 +618,55 @@ impl RemoteAdminApp {
                         .map(|c| format!("{}: {} ({})", c.name, c.kind, c.device))
                         .collect(),
                 };
-                Ok(Planned { publication, policy, changes, expiring, request_id: ra::new_request_id() })
+                Ok(Planned { publication, policy, groups: false, changes, expiring, guests_off, request_id: ra::new_request_id() })
             })();
             Done::Planned(r)
         });
+    }
+
+    /// 3e-2: a csoportlista és a közzététel bemenetei (J). A listát a panel a saját horgonnyal ellenőrzi.
+    pub(crate) fn load_groups(&mut self) {
+        self.run("Loading groups", |ra| {
+            Done::Groups(ra.publish_inputs().map(|inputs| {
+                let view = ra
+                    .verified_groups(&inputs)
+                    .map(|v| v.map(|v| v.body.groups).unwrap_or_default())
+                    .map_err(|e| format!("{e:#}"));
+                (inputs, view)
+            }))
+        });
+    }
+
+    /// 3e-2: a szerkesztett lista aláírása helyben, friss bemenetekkel; utána megerősítés új kóddal.
+    pub(crate) fn plan_groups(&mut self) {
+        let Some((signer, _)) = self.signer.clone() else {
+            self.err_text("Unlock the organisation key first: signing happens only on this machine.");
+            return;
+        };
+        let Some(d) = self.groups_draft.clone() else { return };
+        let refs = self.staff_refs();
+        self.run("Signing on this machine", move |ra| {
+            let r = (|| {
+                let inputs = ra.publish_inputs()?;
+                let publication = ra.plan_groups(&signer, &inputs, d.groups.clone())?;
+                let mut changes = d.changes(&refs);
+                for g in &d.groups {
+                    let n = crate::server::org::group_device_count(&inputs, g);
+                    if n > crate::org::groups::GROUP_DEVICE_WARN {
+                        changes.push(format!(
+                            "WARNING: \"{}\" has {n} devices: with the sender's own devices a send may exceed 256 recipients and be refused",
+                            g.name
+                        ));
+                    }
+                }
+                Ok(Planned { publication, policy: None, groups: true, changes, expiring: (0, 0), guests_off: false, request_id: ra::new_request_id() })
+            })();
+            Done::Planned(r)
+        });
+    }
+
+    fn staff_refs(&self) -> Vec<StaffRef> {
+        self.staff.iter().map(|s| StaffRef { id: s.id.clone(), name: s.name.clone(), disabled: s.disabled }).collect()
     }
 
     pub(crate) fn publish_planned(&mut self) {
@@ -585,18 +680,86 @@ impl RemoteAdminApp {
             self.err_text("Confirm the deletion of the stored messages first");
             return;
         }
+        if p.guests_off && !self.guests_ack {
+            self.err_text("Confirm the warning about older apps (guest uploads off) first");
+            return;
+        }
         let (publication, policy, delete, rid) =
             (p.publication.clone(), p.policy.is_some(), p.expiring.0 > 0 && self.delete_ack, p.request_id.clone());
         let code = std::mem::replace(&mut self.planned_code, Zeroizing::new(String::new()));
+        if p.groups {
+            self.run("Publishing", move |ra| Done::Published(ra.publish_groups(&rid, &publication, &code)));
+            return;
+        }
         self.run("Publishing", move |ra| Done::Published(ra.publish(&rid, &publication, policy, delete, &code)));
     }
 
     // ── kirajzolás ──
 
+    /// 3f-2b: a futó import eseményei. A futás hibája, ha a szerver elutasította, a 3d-3 szerint hat (pl.
+    /// rossz kódnál a munkamenet véget ér, új kód kell); a név szerinti jelentés az importnál látszik.
+    pub(crate) fn poll_import(&mut self) {
+        if self.import.job.is_none() {
+            return;
+        }
+        let failed = self.import.poll();
+        if self.import.job.is_none() {
+            if let Some(e) = failed {
+                if ra::refusal_code(&e).is_some() {
+                    self.fail(e);
+                }
+            }
+            self.refresh();
+        }
+    }
+
+    /// 3f-2b: a CSV-import (közös felület; előnézet és futás a kliens közös kódjával).
+    fn import_ui(&mut self, ui: &mut egui::Ui) {
+        use crate::import_ui::{import_editor, ImportAction};
+        ui.strong("Import employees from a CSV file");
+        match import_editor(ui, &mut self.import, self.busy.is_some()) {
+            Some(ImportAction::Preview) => self.import_preview(),
+            Some(ImportAction::Start) => self.import_start(),
+            Some(ImportAction::Resume) => self.import_resume(),
+            None => {}
+        }
+    }
+
+    /// A „Check file” gomb: a fájl beolvasása itt, az előnézet a szerver dolgozólistájával (a kliens közös
+    /// kódja, `RemoteAdmin::plan_import`; régebbi szervernél érthető hiba).
+    pub(crate) fn import_preview(&mut self) {
+        let path = PathBuf::from(self.import.csv_path.trim());
+        let skip = self.import.skip_existing;
+        match crate::import_ui::read_csv_file(&path) {
+            Ok(data) => self.run("Checking the file", move |ra| {
+                Done::ImportPlan(ra.plan_import(&data, skip).map(|plan| (data, plan, skip)))
+            }),
+            Err(e) => {
+                self.import.preview = None;
+                self.import.load_error = Some(format!("{e:#}"));
+            }
+        }
+    }
+
+    /// A „Confirm import” gomb (háttérszálon; a kódot a felülettől kéri).
+    pub(crate) fn import_start(&mut self) {
+        if self.import.can_start() && self.busy.is_none() {
+            crate::import_ui::start_remote(&mut self.import, self.ra.clone());
+        }
+    }
+
+    /// A „Resume” gomb: egy be nem fejezett távoli import folytatása (kódot nem kér).
+    pub(crate) fn import_resume(&mut self) {
+        if self.import.unfinished && !self.import.running() && self.busy.is_none() {
+            crate::import_ui::start_resume(&mut self.import, self.ra.clone());
+        }
+    }
+
     pub fn show(&mut self, ctx: &egui::Context) {
         self.poll();
+        self.poll_import();
         self.tick();
-        if self.busy.is_some() || self.signer.is_some() || self.fresh_left() > 0 {
+        if self.busy.is_some() || self.signer.is_some() || self.fresh_left() > 0 || self.import.running() {
             ctx.request_repaint_after(Duration::from_millis(500));
         } else {
             ctx.request_repaint_after(Duration::from_secs(5));
@@ -758,9 +921,69 @@ impl RemoteAdminApp {
         ui.separator();
         self.staff_ui(ui);
         ui.separator();
+        self.import_ui(ui);
+        ui.separator();
         self.devices_ui(ui);
         ui.separator();
         self.policy_ui(ui);
+        ui.separator();
+        self.groups_ui(ui);
+    }
+
+    /// 3e-2: a csoportok (gombra betöltve). Módosítás: aláírás helyben, közzététel új kóddal (Ú).
+    fn groups_ui(&mut self, ui: &mut egui::Ui) {
+        let red = egui::Color32::from_rgb(200, 60, 60);
+        ui.strong("Company groups");
+        let (Some(inputs), Some(view)) = (self.groups_inputs.clone(), self.groups_view.clone()) else {
+            ui.horizontal(|ui| {
+                if ui.add_enabled(self.busy.is_none(), egui::Button::new("Load groups")).clicked() {
+                    self.load_groups();
+                }
+                ui.small("Loads the signed group list and the device counts from the server.");
+            });
+            return;
+        };
+        let devices_of = |g: &OrgGroup| crate::server::org::group_device_count(&inputs, g);
+        let current = match view {
+            Err(e) => {
+                ui.colored_label(red, format!("The server's group list does not verify with the organisation key: {e}"));
+                Vec::new()
+            }
+            Ok(g) => g,
+        };
+        let refs = self.staff_refs();
+        if self.groups_draft.is_none() {
+            if current.is_empty() {
+                ui.label("No groups.");
+            }
+            for g in &current {
+                ui.label(format!("{}: {} member(s), {} device(s)", g.name, g.members.len(), devices_of(g)));
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Edit groups…").clicked() {
+                    self.groups_draft = Some(GroupsDraft::new(current.clone()));
+                }
+                if ui.add_enabled(self.busy.is_none(), egui::Button::new("Reload")).clicked() {
+                    self.load_groups();
+                }
+            });
+            return;
+        }
+        let Some(d) = self.groups_draft.as_mut() else { return };
+        groups_editor(ui, d, &refs, &devices_of);
+        let changed = !d.changes(&refs).is_empty();
+        ui.horizontal(|ui| {
+            let can = changed && self.signer.is_some() && self.busy.is_none();
+            if ui.add_enabled(can, egui::Button::new("Sign and review…")).clicked() {
+                self.plan_groups();
+            }
+            if ui.button("Cancel").clicked() {
+                self.groups_draft = None;
+            }
+            if self.signer.is_none() {
+                ui.small("Unlock the organisation key to sign.");
+            }
+        });
     }
 
     fn key_ui(&mut self, ui: &mut egui::Ui) {
@@ -1041,7 +1264,13 @@ impl RemoteAdminApp {
             let mut publish = false;
             egui::Window::new("Publish signed changes").collapsible(false).show(ctx, |ui| {
                 let Some(p) = &self.planned else { return };
-                let what = if p.policy.is_some() { "company policy (and the directory with it)" } else { "organisation directory" };
+                let what = if p.groups {
+                    "company group list (a group change is a high-risk action)"
+                } else if p.policy.is_some() {
+                    "company policy (and the directory with it)"
+                } else {
+                    "organisation directory"
+                };
                 ui.label(format!("Signed on this machine: {what}. Nothing has been sent yet."));
                 if p.changes.is_empty() {
                     ui.label("No change in the content: this only renews the signature.");
@@ -1056,6 +1285,10 @@ impl RemoteAdminApp {
                     ));
                     ui.checkbox(&mut self.delete_ack, format!("Yes, delete these {} message(s)", p.expiring.0));
                 }
+                if p.guests_off {
+                    ui.colored_label(red, format!("Guest uploads off. {}", crate::org::policy::OLD_CLIENTS_GUESTS_WARNING));
+                    ui.checkbox(&mut self.guests_ack, "I understand: older apps stop sending");
+                }
                 ui.horizontal(|ui| {
                     ui.label("New code from your authenticator app:");
                     ui.add(egui::TextEdit::singleline(&mut *self.planned_code).desired_width(80.0));
@@ -1064,7 +1297,8 @@ impl RemoteAdminApp {
                     let ok = crate::totp::normalize_code(&self.planned_code).is_some()
                         && self.busy.is_none()
                         && self.signer.is_some()
-                        && (p.expiring.0 == 0 || self.delete_ack);
+                        && (p.expiring.0 == 0 || self.delete_ack)
+                        && (!p.guests_off || self.guests_ack);
                     if ui.add_enabled(ok, egui::Button::new("Publish")).clicked() {
                         publish = true;
                     }
@@ -1290,13 +1524,15 @@ pub(crate) mod tests {
             frame(&mut app);
         }
         app.risky = None;
-        let publication = Publication { directory: None, directory_version: None, policy: None, policy_version: None, changes: vec![] };
+        let publication = Publication { directory: None, directory_version: None, policy: None, policy_version: None, groups: None, groups_version: None, changes: vec![] };
         for (policy, expiring, ack) in [(None, (0, 0), false), (Some(PolicySettings::initial()), (3, 900), false), (Some(PolicySettings::initial()), (3, 900), true)] {
             app.planned = Some(Planned {
                 publication: publication.clone(),
                 policy,
+                groups: false,
                 changes: vec!["Retention: 30 -> 7".into()],
                 expiring,
+                guests_off: false,
                 request_id: ra::new_request_id(),
             });
             app.delete_ack = ack;
@@ -1365,10 +1601,12 @@ pub(crate) mod tests {
         // a feloldott kulcs 5 perc után eltűnik, a félkész közzététellel együtt; aláírni nem enged
         app.signer = Some((Arc::new(test_signer()), old));
         app.planned = Some(Planned {
-            publication: Publication { directory: None, directory_version: None, policy: None, policy_version: None, changes: vec![] },
+            publication: Publication { directory: None, directory_version: None, policy: None, policy_version: None, groups: None, groups_version: None, changes: vec![] },
             policy: None,
+            groups: false,
             changes: vec![],
             expiring: (0, 0),
+            guests_off: false,
             request_id: ra::new_request_id(),
         });
         app.tick();

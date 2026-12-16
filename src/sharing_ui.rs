@@ -15,6 +15,17 @@ enum UnknownChoice {
     Cancel,
 }
 
+/// 3e-2: a címzett oldali „Group: …” sor egy v8 fájlhoz, amely csoportnak ment. A név csak a küldő
+/// aláírt állítása (a fejlécben), a cég nem írta alá.
+pub(crate) fn group_line(out: &V6Outcome) -> Option<String> {
+    out.group.as_ref().map(|g| {
+        format!(
+            "Group: {} (as stated by the sender; group list version {}, directory version {})",
+            g.name, g.groups_version, out.directory_version
+        )
+    })
+}
+
 fn short_fp(fp: &str) -> String {
     format_fingerprint(&fp[..fp.len().min(16)])
 }
@@ -78,7 +89,7 @@ impl App {
             }
         };
         let (dir, cred) = (self.device_dir.clone(), self.op_credential());
-        if version != 6 && version != 7 {
+        if !(6..=8).contains(&version) {
             self.pending_unknown = None;
             self.start_job("Decrypting…", move || {
                 JobResult::DecryptedLegacy(decrypt_on_this_device_with(&path, &dir, cred.as_cred()))
@@ -90,7 +101,7 @@ impl App {
         });
     }
 
-    /// A v6/v7 visszafejtés eredményének feldolgozása (a háttérművelet végén).
+    /// A v6/v7/v8 visszafejtés eredményének feldolgozása (a háttérművelet végén).
     pub(crate) fn finish_decrypt_v6(&mut self, res: Result<V6Outcome>) {
         match res {
             Ok(out) => {
@@ -107,6 +118,9 @@ impl App {
                     ),
                 };
                 self.status = format!("Decrypted to: {} | {}", out.path.display(), who);
+                if let Some(g) = group_line(&out) {
+                    self.status.push_str(&format!(" | {g}"));
+                }
                 if self.revoked_fps.contains(&out.sender.fingerprint) {
                     self.status.push_str(" | WARNING: the sender's key has been REVOKED by its owner — the file may come from a lost or compromised device");
                 }
@@ -541,9 +555,15 @@ impl App {
             } else if !c.verified {
                 label.push_str("  (not verified)");
             }
-            let revoked = self.revoked_fps.contains(&c.fingerprint);
+            let mut revoked = self.revoked_fps.contains(&c.fingerprint);
             if revoked {
                 label.push_str("  (REVOKED)");
+            } else if let Some(reason) = self.srv.org_withdrawn.get(&c.fingerprint) {
+                // A cégkönyvtár visszavonta (letiltott dolgozó, visszavont eszköz): nem jelölhető ki.
+                label.push_str(&format!("  (removed from the company directory: {reason})"));
+                revoked = true;
+            }
+            if revoked {
                 selected = false;
                 self.selected_contacts.remove(&c.fingerprint);
             }
@@ -554,6 +574,40 @@ impl App {
                     self.selected_contacts.remove(&c.fingerprint);
                 }
             }
+        }
+    }
+
+    /// A kijelölt címzettek száma, ahogy a fájlba kerülnek: a saját identitás nélkül, plusz a saját
+    /// példány, ha kérik.
+    pub(crate) fn selected_recipient_count(&self) -> usize {
+        let own = self.own_fingerprint.as_deref();
+        self.selected_contacts.iter().filter(|f| Some(f.as_str()) != own).count() + usize::from(self.include_self)
+    }
+
+    /// 64-nél több címzettnél a fájl v8 lesz, amit csak a 0.9.0 és újabb olvas. A cégkönyvtárból jövő
+    /// kollégák eszközei mind 0.9.0 vagy újabbak (a könyvtárba csak az kerül, aki a 0.9.0 identitás-igénylésével
+    /// jelentkezett), ezért csak akkor figyelmeztet, ha van a kijelöltek között könyvtáron kívüli névjegy.
+    /// Személyes módban (nincs cégkönyvtár) ez mindig így van.
+    pub(crate) fn v8_warning_text(recipients: usize, outside_directory: bool) -> Option<String> {
+        (outside_directory && recipients > crate::sharing::MAX_RECIPIENTS).then(|| {
+            format!(
+                "{recipients} recipients (more than {max}): the file will use the newer v8 format. Every recipient \
+                 needs 2BSecret 0.9.0 or newer to open it; older versions show an error and cannot open the file. \
+                 Ask them to update first, or send to groups of at most {max} (that keeps the older format).",
+                max = crate::sharing::MAX_RECIPIENTS
+            )
+        })
+    }
+
+    /// A v8-figyelmeztetés a küldés és a fájlba titkosítás gombjai előtt (a Fájlok fülön).
+    pub(crate) fn v8_recipient_warning_ui(&self, ui: &mut egui::Ui) {
+        let outside = !self.srv.company_mode()
+            || self
+                .contacts
+                .iter()
+                .any(|c| c.org.is_none() && self.selected_contacts.contains(&c.fingerprint));
+        if let Some(text) = Self::v8_warning_text(self.selected_recipient_count(), outside) {
+            ui.colored_label(WARN, text);
         }
     }
 
@@ -598,9 +652,75 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::phase0_tests::{keystore_available, KEYSTORE_LOCK};
+
+    /// Egy képkocka kirajzolása nagy képernyőn, és a ténylegesen kirajzolt szövegek összefűzve
+    /// (a kirajzolási tesztek ezzel ellenőrzik, hogy egy figyelmeztetés valóban megjelenik).
+    pub(crate) fn drawn_text(app: &mut App, draw: impl Fn(&mut App, &mut egui::Ui)) -> String {
+        fn collect(shape: &egui::Shape, out: &mut String) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    out.push_str(t.galley.text());
+                    out.push('\n');
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 20000.0))),
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| draw(app, ui));
+        });
+        let mut text = String::new();
+        for s in &out.shapes {
+            collect(&s.shape, &mut text);
+        }
+        text
+    }
+
+    /// Kulcstár nélküli névjegy a választó tesztjeihez (a bundle-t a választó nem dekódolja).
+    pub(crate) fn plain_contact(i: usize) -> Contact {
+        Contact {
+            fingerprint: format!("{i:064x}"),
+            label: format!("friend {i}"),
+            bundle: crate::sharing::PublicBundle {
+                x25519_b64: String::new(),
+                ml_kem_b64: String::new(),
+                ed25519_b64: String::new(),
+                ml_dsa_b64: String::new(),
+            },
+            verified: true,
+            added_unix: 0,
+            mailbox: None,
+            mailbox_unix: 0,
+            org: None,
+        }
+    }
+
+    /// A cégkönyvtár által visszavont névjegy a választóban látszik, okkal, és nem marad kijelölve.
+    #[test]
+    fn picker_marks_withdrawn_company_contacts() {
+        let mut app = App::default();
+        app.contacts = (0..3).map(plain_contact).collect();
+        app.contacts[1].org = Some("ab".repeat(32));
+        for c in &app.contacts {
+            app.selected_contacts.insert(c.fingerprint.clone());
+        }
+        let text = drawn_text(&mut app, |app, ui| app.contact_picker_ui(ui));
+        assert!(!text.contains("removed from the company directory"), "{text}");
+        let fp = app.contacts[1].fingerprint.clone();
+        app.srv.org_withdrawn.insert(fp.clone(), "disabled".into());
+        let text = drawn_text(&mut app, |app, ui| app.contact_picker_ui(ui));
+        assert!(text.contains("friend 1  (removed from the company directory: disabled)"), "{text}");
+        assert!(!app.selected_contacts.contains(&fp), "a withdrawn contact cannot stay selected");
+        assert_eq!(app.selected_contacts.len(), 2);
+    }
 
     fn run_frame(app: &mut App) {
         let ctx = egui::Context::default();

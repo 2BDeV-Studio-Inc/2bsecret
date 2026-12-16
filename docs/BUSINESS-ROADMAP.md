@@ -73,7 +73,8 @@ Ellenőrzés: aláírás, `org_id`, idő (a kliens órájához tűréssel), ninc
 **[KÉSZ]** `DirSnapshot{ since: u64 }` (0 = nincs még), `DirGet`, szigorúan növekvő változat. Elavulás: 7 nap után figyelmeztetés, és kollégának csak megerősítéssel küld. Elutasítás nincs. A `max_directory_age` állítása a 3. fázis házirendjével jön. A `DirGet` kliensfüggvénye (`fetch_staff_certs`) kész és tesztelt, a felület szándékosan nem használja (a teljes szinkron ugyanazt adja; lásd `docs/BUSINESS-MODE.md`).
 - Új szerverműveletek: `DirSnapshot{ since: Option<u64> }`, `DirGet{ staff_id }`.
 - A pillanatkép tartalma: `version` (szigorúan növekvő), `issued_at`, az érvényes `OrgCert`-ek, a **visszavonási lista**
-  (serial + ok + időpont), a csoportok (3. fázis), a házirend (3. fázis). A pillanatképet a gyökér hibrid aláírása hitelesíti.
+  (serial + ok + időpont). A pillanatképet a gyökér hibrid aláírása hitelesíti. A házirend (3c) és a csoportlista (3e-2) végül
+  nem a pillanatképbe került, hanem külön aláírt dokumentumba, saját változatszámmal; a könyvtárral együtt íródnak alá újra.
 - Visszaállítás-védelem: a kliens a legmagasabb látott `version`-t eltárolja; kisebbet elutasít. Elavulás: ha a legutóbbi
   érvényes pillanatkép régebbi, mint a házirend `max_directory_age` (alap 7 nap), a kliens figyelmeztet, és csak kifejezett
   jóváhagyással titkosít régi adatra. A szerver visszatarthat, de nem hamisíthat.
@@ -160,10 +161,19 @@ A gyökér által aláírt, a címtár-pillanatképben terjesztett beállításo
 a szerver kényszeríti, amit tud (kvóta, megőrzés, feltöltési jog). Dokumentáld: a házirend becsületes klienseket köt, nem DLP.
 
 ### 3.4 Csoportok
-- Névvel ellátott csoport (pl. "Pénzügy"), tagjai dolgozók; a tagságot a gyökér írja alá a pillanatképben (a szerver nem módosíthatja).
-- Küldés csoportnak: a küldés pillanatában érvényes tagok minden érvényes eszközére. A v6 jelenleg legfeljebb 64 címzettet enged
-  (5 eszköz/dolgozó mellett ez kb. 12 dolgozó). Teendő: **új v8 formátum** magasabb korláttal (javasolt 256 címzett), a fejlécméret-korlát
-  és a `inspect`/hosszkorlát ellenőrzések átgondolásával, a v5/v6/v7 érintetlenül. Addig a felület világosan jelezze a korlátot.
+**[KÉSZ: 3e-2 2026-12-15, `phase3e` ág]** Aláírt csoportlista (`groups.json`, szigorúan növekvő változat, fail-closed),
+tagság a cégkönyvtárral összevetve, csoportmódosítás Ú szinten (távolról új kód), v8 fájl 64 címzett fölött (legfeljebb
+256), kötegelt előkulcs-lekérés. Részletek: `docs/BUSINESS-MODE.md` (3e-2), `docs/PHASE3E-V8-PLAN.md` 7.4.
+- Névvel ellátott csoport (pl. "Pénzügy"), tagjai dolgozók. A tagságot a cégkulcs írja alá, **külön dokumentumban**
+  (`groups.json`, saját, szigorúan növekvő változattal, mint a házirend), nem a könyvtár-pillanatképben. A szerver nem
+  módosíthatja, csak visszatarthatja; a könyvtár minden újraaláírásával ez is újraaláíródik (elavulás-jelzés).
+- Küldés csoportnak: a küldés előtt rögzített tagok minden érvényes tanúsítványú eszközére. 64 címzettig v6/v7, fölötte
+  v8 (legfeljebb 256 címzett); a v5/v6/v7 érintetlen. 256 fölött a program nem küld, és a valódi számokat írja ki.
+- Szerveroldali szétosztás (3e-3): **ELHALASZTVA 2026-12-15, nem kerül a 0.9.0-ba.** A kliensoldali többszöri feltöltés
+  elég (a felület előre kiírja a teljes mennyiséget, 1 GiB fölött megerősítést kér). A terv:
+  `docs/PHASE3E3-FANOUT-PLAN.md`; a B változat (egy feltöltés, kemény hivatkozás) később, mérések alapján.
+- Később, nem blokkoló: párhuzamos kliensoldali feltöltés (pl. 4 kapcsolat egyszerre), szerverváltozás és új
+  szerveroldali állapot nélkül.
 
 ### 3.5 Távoli adminisztráció (hitelesített `Admin*` műveletek)
 **[KÉSZ: 3d-1 és 3d-2 2026-12-13, 3d-3 2026-12-14]** Mátrix: `docs/PHASE3D-PERMISSIONS.md`. Kész: közös kapu (`staff.json` ÉS tanúsítvány-szerep, TOTP-munkamenet, távoli mód), olvasó műveletek, `admin remote on|off`, `org key export|remove-from-server|passwd`, `--org-key`, erős admin jelszó, `staff role`. 3d-2: módosító műveletek (S: 5 percen belüli kód, Ú: új kód kérésenként), önvédelem és utolsó admin, sebességkorlát (letiltás + törlés 5/óra/admin, 10/nap összesen), idempotencia (`request_id`, 10 perc), aláírt könyvtár és házirend fogadása az admin gépéről (változat, frissesség, a szerver állapotával egyeztetve), új olvasó művelet `AdminPublishInputs`. Eltérés: napló helyett névtelen számláló a 4. fázisig. 3d-3: távoli panel (`twobsecret-admin --server`): a rögzített szerverkulcs és a cím az eszköz profiljából, S műveleteknél az 5 perces ablak kijelezve, Ú műveleteknél külön mező az új kódnak, aláírás csak a helyben feloldott cégkulccsal (legfeljebb 5 percig a memóriában), érthető hibaszövegek (a sebességkorlátnál a tömeges kilépés útja), végponttól végpontig teszt valódi szerverrel.
@@ -177,6 +187,20 @@ a szerver kényszeríti, amit tud (kvóta, megőrzés, feltöltési jog). Dokume
 - A kliensben "My devices": saját eszközök listája, eszköz visszavonása (aláírva a többi eszközzel vagy admin jóváhagyással).
 - Admin panel: **CSV-import** (név oszlop) tömeges felvételhez; a kódokat tartalmazó exportfájl titkos: 0600 jogosultság, figyelmeztetés,
   a kódok lejárata rövid. A CSV-t soha ne commitold (`.gitignore`).
+  **[3f-1 KÉSZ 2026-12-15, `phase3e` ág: helyi import a CLI-ben]** `staff import FÁJL.csv [--yes --codes-out FÁJL] [--hours N]`,
+  szigorú RFC 4180, csak `name` oszlop (szerep nem), 1 MiB / 1000 sor, alapból száraz futás, hibás fájlnál semmi nem
+  íródik, 50 soros kötegek, legfeljebb 256 nyitott kód (f1 = (i)), 0600-s, felül nem író kódfájl, képlet elleni `'`.
+  Lásd `docs/BUSINESS-MODE.md`.
+  **[3f-2a KÉSZ 2026-12-15, `phase3e` ág: a távoli import protokollja és szerveroldala, felület nélkül]**
+  `AdminStaffImport` + `staff-import-v1`, kockázati szint: egy új TOTP-kóddal nyitott futás (5 perces ablak, egy
+  kód a futásra; a munkamenet S ablaka nem elég), 50 soros kötegek mindent vagy semmit, futásonként 256 kód és
+  500 sor / 24 óra a szerveren (memóriában, `docs/SCALING.md`), `MAX_STAFF`, idempotens `request_id` (a kódokkal,
+  10 perc, nullázva), kliens: 0600 kódfájl + kód nélküli napló, folytatás név szerint.
+  **[3f-2b KÉSZ 2026-12-16, `phase3e` ág: import a helyi és a távoli panelen]** közös felület (`src/import_ui.rs`),
+  szabály nélkül: előnézet a közös kódból (minden hiba sorszámmal, hibás fájlnál nincs gomb), 0600-s kódfájl,
+  megerősítés, köteg-előrehaladás; távolról kódkérés az indításkor, a lejárt ablaknál és az elhasznált kódnál,
+  rossz kód = 3d-3; „Resume” a 10 perces ablakban ugyanazzal a `request_id`-vel, utána név szerint, és a maradék
+  felkínálása a (alapból kikapcsolt) kihagyás jelölőnégyzetével. A kód nem jelenik meg, nem marad a memóriában.
 
 ### 3.7 Vállalati kliens felület
 Üdvözlő képernyő ("Név + egyszeri kód"), TOTP beállítás, PIN beállítás, címtár (keresés, csoportok), "Új fájl titkosítása" egyszerű folyamattal:

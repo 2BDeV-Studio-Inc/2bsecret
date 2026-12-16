@@ -1,0 +1,5 @@
+# Ismert álpozitívok a git-történetben (soronkénti ujjlenyomat, nem mappa- vagy szabályszintű kivétel).
+# 18146df: a rögzített tesztvektor-fájlok SHA-256-jai a forrásban (nem titkok); azóta a sorokon `gitleaks:allow` áll.
+18146dfac06ecf1a1027ad00a43a16aa3d306645:src/format_vectors_tests.rs:generic-api-key:27
+18146dfac06ecf1a1027ad00a43a16aa3d306645:src/format_vectors_tests.rs:generic-api-key:28
+18146dfac06ecf1a1027ad00a43a16aa3d306645:src/format_vectors_tests.rs:generic-api-key:30

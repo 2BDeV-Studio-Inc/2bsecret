@@ -195,15 +195,34 @@ fn remote_panel_end_to_end_with_real_server() {
     draft.autolock_minutes = 7;
     app.policy_draft = Some(draft.clone());
     frame(&mut app);
-    app.plan(Some(draft));
+    app.plan(Some(draft.clone()));
     assert!(app.planned.as_ref().unwrap().policy.is_some());
     assert!(!app.planned.as_ref().unwrap().changes.is_empty());
+    assert!(!app.planned.as_ref().unwrap().guests_off);
     app.planned_code = Zeroizing::new(a_code());
     app.publish_planned();
     assert_ok(&app);
     assert!(app.policy_draft.is_none());
     let pv = app.policy_view.clone().unwrap().expect("verified policy");
     assert_eq!(pv.body.settings.autolock_minutes, 7);
+    frame(&mut app);
+
+    // ── 9b. vendégek ki: figyelmeztetés a régi kliensekről; tudomásulvétel nélkül nem megy el semmi ──
+    draft.allow_guests = false;
+    app.policy_draft = Some(draft.clone());
+    app.plan(Some(draft));
+    assert!(app.planned.as_ref().unwrap().guests_off);
+    let text = crate::import_ui::tests::drawn_settled(|ctx| app.show(ctx));
+    assert!(text.contains("Older apps (0.8.x) can then no longer send files"), "{text}");
+    app.planned_code = Zeroizing::new(a_code());
+    app.publish_planned();
+    assert_err_contains(&app, "older apps");
+    assert!(app.planned.is_some(), "nothing was sent");
+    assert!(app.policy_view.clone().unwrap().unwrap().body.settings.allow_guests, "the server's policy is unchanged");
+    app.guests_ack = true;
+    app.publish_planned();
+    assert_ok(&app);
+    assert!(!app.policy_view.clone().unwrap().unwrap().body.settings.allow_guests);
     frame(&mut app);
 
     // ── 10. legfeljebb 5 perc: a feloldott kulcs eltűnik, aláírni újra csak feloldás után lehet ──

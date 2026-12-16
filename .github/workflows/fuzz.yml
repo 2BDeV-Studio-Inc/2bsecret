@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [v6_header, proto_json, invite_file, org_formats, totp_formats, pin_formats, policy_formats, admin_formats]
+        target: [v6_header, v8_header, proto_json, invite_file, org_formats, totp_formats, pin_formats, policy_formats, admin_formats, groups_doc, csv_import]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
@@ -30,10 +30,18 @@ jobs:
         run: cargo install cargo-fuzz --locked
       - name: Fuzz
         # PR-nál 60 másodperc, hétfői időzítésnél (schedule) 15 perc célpontonként.
+        # v8_header: a befagyasztott v8 vektorok (kulcs nélkül) a kezdő korpusz, másolatból (a fixtures
+        # mappát a fuzzer nem írja). Nélkülük a fuzzer nem jut át a fejléc hosszképletén (cov 129 → 323).
         run: |
           SECS=60
           if [ "${{ github.event_name }}" = "schedule" ]; then SECS=900; fi
-          cargo fuzz run ${{ matrix.target }} -- -max_total_time=$SECS -rss_limit_mb=2048
+          CORPUS=(); EXTRA=()
+          if [ "${{ matrix.target }}" = "v8_header" ]; then
+            mkdir -p fuzz/corpus/v8_header "$RUNNER_TEMP/v8seed"
+            cp tests/fixtures/v8/*.2brecip "$RUNNER_TEMP/v8seed/"
+            CORPUS=(fuzz/corpus/v8_header "$RUNNER_TEMP/v8seed"); EXTRA=(-max_len=400000)
+          fi
+          cargo fuzz run ${{ matrix.target }} "${CORPUS[@]}" -- -max_total_time=$SECS -rss_limit_mb=2048 -timeout=5 "${EXTRA[@]}"
       - name: Upload crashes
         if: failure()
         uses: actions/upload-artifact@v4

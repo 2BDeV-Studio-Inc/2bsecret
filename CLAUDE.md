@@ -130,8 +130,65 @@ Plan: `docs/PHASE3-PLAN.md`. Stop points: report after each part; permission mat
   Pin: the panel never pins and never writes the device dir; header shows full org fp + source. `pin_source = server`
   (TOFU) → `Phase::ConfirmPin` at EVERY start, no network before the admin ticks + confirms (not saved; reasons in
   BUSINESS-MODE.md). `code` → unchanged. Signing key must be one of the anchor roots.
-  Next: 3e = byte-level v8 plan first (approval before code).
-Planned: groups (new v8 format, v6 caps at 64 recipients), CSV import; phase 4 hash-chained
+  3e plan APPROVED 2026-12-14 with owner amendments: `docs/PHASE3E-V8-PLAN.md` (section 0 = decisions). Work on branch
+  `phase3e`; stops 3e-0 → 3e-1 (timing first) → 3e-2 → 3e-3 (fan-out + SCALING row), report after each; f1/f2 (3f) decided 2026-12-15: both (i).
+  3e-0 DONE: frozen v5/v6/v7 vectors in `tests/fixtures/formats/` with PUBLIC TEST KEYS (`TEST-ONLY-*`; gitleaks
+  allowlist only for `tests/fixtures/formats/[RS]/TEST-ONLY-*` files, 5a8cd58), test `frozen_format_vectors_still_decrypt` (no keyring, pinned SHA-256 of every file).
+  Never regenerate or edit these files; v5/v6/v7 code stays untouched in 3e (only version dispatch lines may change).
+  3e-1 DONE 2026-12-15: gitleaks in CI (`.github/workflows/gitleaks.yml`, image pinned by digest, full history;
+  allowlist path is RELATIVE, run from the repo root). v8 = `src/sharing_v8.rs` (`sharing::v8`), tests
+  `src/sharing_v8_tests.rs`, vectors `tests/fixtures/v8/` (pinned, no keys; never regenerate), fuzz `v8_header`.
+  Writer: >64 distinct recipients → v8 (dispatch in `encrypt_for_contacts_to_with` / `encrypt_forward_secret_with`),
+  `encrypt_v8_with` forces v8 for any count; >256 = error with the number, no output. Reader: `decrypt_v6_with`
+  dispatches version 8; header cap 371 536 exactly, alloc only after the formula matches. `forward_secret` comes
+  from the header (all entries 0x02). Timing (i3-1005G1): 256 seal 34 ms, worst trial 28 ms, verify_prekey 75 ms.
+  3e-2 DONE 2026-12-15 (branch `phase3e`): `src/org_groups.rs` (`org::groups`), signed `groups.json` (domain
+  `2BSecret-OrgGroups-v1`, strictly increasing, `groups.version` high-water), re-signed with every directory re-sign
+  (removed staff pruned), members must be in `staff.json`; cap `groups-v1`, ops `GroupsGet { since }`, `FetchPrekeys`
+  (≤256, batch), `AdminPublishGroups` (Ú); CLI `org groups …`; client `org.json` v3, `resolve_group` once per send,
+  `send_to_group_with` (>256 refused with real numbers, `max_file_mb` before encrypting); group name in v8 is
+  sender-signed only. UI: Files tab group picker + confirmation; group editor shared by both admin panels
+  (`staff_ui::groups_editor`). Fuzz `groups_doc`.
+  3e-3 (server-side fan-out) POSTPONED 2026-12-15 (D1), NOT in 0.9.0: client-side repeated upload is enough; plan kept in
+  `docs/PHASE3E3-FANOUT-PLAN.md` (variant B = hard links, later, based on measurements). Parallel client upload =
+  later, non-blocking.
+  3f-1 DONE 2026-12-15 (branch `phase3e`): local CSV import, no network. `src/server_staff_import.rs`
+  (`server::staff::csv_import`), tests `src/server_staff_import_tests.rs`, fuzz `csv_import`. CLI `staff import FILE.csv
+  [--yes --codes-out FILE] [--hours N]`, dry run by default. Strict RFC 4180, UTF-8 (BOM, CRLF ok), comma only, one
+  column `name` (`role` refused: everyone member), 1 MiB / 1000 rows, names = `clean_name` + no invisible format chars,
+  duplicates case-insensitive in file and vs staff.json, MAX_STAFF checked first. Bad file writes nothing (codes file
+  not created). 50-row batches, each under `admin.lock`, all-or-nothing (enroll.json restored if staff.json fails),
+  re-checked per batch. f1 = (i): codes only up to the 256 open-code limit, the rest without code (status `no valid
+  code`, was `code expired`). Codes file `<F>.partial` (0600, create_new) written per batch, hard-linked to `<F>` only
+  on success; formula guard `'` + quotes for =,+,-,@,tab,CR. `CodeCtx` (load once, `make`) shared with
+  `create_enroll_code_locked`. `*.csv` in `.gitignore`. No new server state (no SCALING row).
+  Resume (2026-12-15): a stopped import lists the added rows BY NAME + the `.partial` path; a leftover `.partial` of
+  the same `--codes-out` is reported by name at the next run (never overwritten); `--skip-existing` (never default)
+  skips existing names and always lists them with line + status (`SkippedRow`). Names checked by one function
+  `check_names` (CSV and remote batches). `apply_batch` returns `BatchRefusal` (no names: safe for the server log).
+  3f-2a DONE 2026-12-15 (branch `phase3e`, protocol + server + client driver, NO UI): op `AdminStaffImport { request_id,
+  run_id, totp_code, hours, names ≤50 }`, cap `staff-import-v1`, error `admin_import_limit`, body `AdminImportBody`.
+  Level `ImportRun` (stricter than S): the first batch of a run carries a NEW code (consumed), which opens a 5-min
+  window bound to the admin's staff_id; later batches go without a code inside it; expired → `totp_required`, a new
+  code re-opens the same run. Session `fresh_until` is ignored. Server limits: 256 codes per run (`apply_batch`
+  `max_codes`), 500 rows / 24 h (`admin.imports.day`, memory, reset on restart; local import not counted), MAX_STAFF,
+  everyone member, names via `check_batch_names` (same code as local). Idem cache bodies are `Zeroizing`; `admin_purge`
+  runs every 60 s in the accept loop. Client `RemoteAdmin::import_csv` (caps check first: old server = clear error,
+  nothing sent), `<out>.partial` 0600 + `<out>.import-journal` (0600, no codes, `pending` before each send),
+  `resume_import` (≤10 min same request_id, else names: need new code / not created). SCALING rows `admin.imports.*`.
+  3f-2b DONE 2026-12-16 (branch `phase3e`): `src/import_ui.rs` (`import_ui`, gui) = shared import UI for both panels
+  (`ImportDraft`, `import_editor`, `ImportJob` worker thread + events, `start_local`/`start_remote`/`start_resume`);
+  NO rules in the UI: preview from `csv_import::plan_import` / `RemoteAdmin::plan_import`, out path via shared
+  `codes_out_problem` / `remote_codes_out_problem`, run via `apply_import_with` (progress) / `run_import`. Skip box
+  `PANEL_SKIP_LABEL`, off by default; after a resume that leaves rows the panel offers it (`offer_rest`). Codes are
+  wiped after writing (`wipe_codes`, `Zeroizing`), never shown or copied. Remote import test hooks live in
+  `RemoteAdmin::hooks` (worker thread), not thread-locals. Tests: `src/import_ui_tests.rs`,
+  `src/mailbox_import_panel_tests.rs`.
+  Phase 3 close 2026-12-16: readiness report `docs/RELEASE-READINESS-0.9.0.md` (closing checks, fuzz, protocol and
+  compat changes, manual test list, notes/warnings draft, release steps, merge plan: 0.8.6 → main, then phase3e → main;
+  semantic conflict in `decrypt_on_this_device_with` = keep `> 8`, adapt the 0.8.6 test to [9, 255]). Version NOT bumped.
+  Next: owner decides; phase 4 only after separate approval.
+Planned: 0.9.0 release (owner); later: parallel client upload, fan-out variant B; phase 4 hash-chained
 metadata log, optional company recovery (Shamir), hardware keys/passkeys, root rotation tooling, packaging, threat model, SBOM.
 Recovery key for the company is OPTIONAL and must be visible in the UI when on (it breaks zero-trust).
 

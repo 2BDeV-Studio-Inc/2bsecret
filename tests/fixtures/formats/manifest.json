@@ -1,0 +1,97 @@
+{
+  "warning": "PUBLIC TEST KEYS / NYILVANOS TESZTKULCSOK: 3e-0 format vectors only, never use for real data",
+  "vectors": [
+    {
+      "file": "v5-1.2brecip",
+      "version": 5,
+      "original_name": "vector-v5-1.bin",
+      "plaintext_len": 10000,
+      "plaintext_sha256": "02f6f99f7ff5e875c3a365f871e9efde73d51e0163047236112a82de515d410a",
+      "sender_fp": null,
+      "slots": 1,
+      "openers": [
+        "R"
+      ],
+      "forward_secret": false
+    },
+    {
+      "file": "v6-1.2brecip",
+      "version": 6,
+      "original_name": "vector-v6-1.bin",
+      "plaintext_len": 5000,
+      "plaintext_sha256": "522496800c1f2866eb43756cf1e4c30c504834b475d14fdd7dca893c15f28e94",
+      "sender_fp": "654ff994a7f01f7c9227c4fd860f94dc7c35f5d45e3469280ff28d837ee69d5c",
+      "slots": 1,
+      "openers": [
+        "R"
+      ],
+      "forward_secret": false
+    },
+    {
+      "file": "v6-self.2brecip",
+      "version": 6,
+      "original_name": "vector-v6-self.bin",
+      "plaintext_len": 70000,
+      "plaintext_sha256": "ca386ccd2a8105da27b2cab5ce33bded668b0a448ce96fb953ce4c492309b9d9",
+      "sender_fp": "654ff994a7f01f7c9227c4fd860f94dc7c35f5d45e3469280ff28d837ee69d5c",
+      "slots": 2,
+      "openers": [
+        "R",
+        "S"
+      ],
+      "forward_secret": false
+    },
+    {
+      "file": "v6-64.2brecip",
+      "version": 6,
+      "original_name": "vector-v6-64.bin",
+      "plaintext_len": 100,
+      "plaintext_sha256": "d9be89d6b739a032f6e4be7a0086c99eaceb6d7d81b38244d45606d8fa2e5d93",
+      "sender_fp": "654ff994a7f01f7c9227c4fd860f94dc7c35f5d45e3469280ff28d837ee69d5c",
+      "slots": 64,
+      "openers": [
+        "R"
+      ],
+      "forward_secret": false
+    },
+    {
+      "file": "v6-2chunks.2brecip",
+      "version": 6,
+      "original_name": "vector-v6-2chunks.bin",
+      "plaintext_len": 1048577,
+      "plaintext_sha256": "a3d7ff9d3850ad33ea4eab0fd05c029ebd8c4297a88aae1af25e2e77727dad3f",
+      "sender_fp": "654ff994a7f01f7c9227c4fd860f94dc7c35f5d45e3469280ff28d837ee69d5c",
+      "slots": 1,
+      "openers": [
+        "R"
+      ],
+      "forward_secret": false
+    },
+    {
+      "file": "v7-1.2brecip",
+      "version": 7,
+      "original_name": "vector-v7-1.bin",
+      "plaintext_len": 4096,
+      "plaintext_sha256": "f9845a5378cb88fa2b3e5fca5211554a2317eafee932c5b11044c5c426665659",
+      "sender_fp": "654ff994a7f01f7c9227c4fd860f94dc7c35f5d45e3469280ff28d837ee69d5c",
+      "slots": 1,
+      "openers": [
+        "R"
+      ],
+      "forward_secret": true
+    },
+    {
+      "file": "v7-64.2brecip",
+      "version": 7,
+      "original_name": "vector-v7-64.bin",
+      "plaintext_len": 1,
+      "plaintext_sha256": "44bd7ae60f478fae1061e11a7739f4b94d1daf917982d33b6fc8a01a63f89c21",
+      "sender_fp": "654ff994a7f01f7c9227c4fd860f94dc7c35f5d45e3469280ff28d837ee69d5c",
+      "slots": 64,
+      "openers": [
+        "R"
+      ],
+      "forward_secret": true
+    }
+  ]
+}

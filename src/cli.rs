@@ -335,7 +335,7 @@ fn cmd_decrypt(a: &Args) -> Result<()> {
     let dd = device_dir(a);
     let pw = read_password(a)?;
     let version = peek_file_version(input)?;
-    let out = if version == 6 || version == 7 {
+    let out = if (6..=8).contains(&version) {
         let policy = sender_policy(&dd, a.flag("--allow-unknown"))?;
         match decrypt_v6(input, &dd, pw.as_bytes(), policy) {
             Ok(o) => {

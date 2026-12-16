@@ -32,6 +32,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "v8_header"
+path = "fuzz_targets/v8_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "proto_json"
 path = "fuzz_targets/proto_json.rs"
 test = false
@@ -76,6 +83,20 @@ bench = false
 [[bin]]
 name = "admin_formats"
 path = "fuzz_targets/admin_formats.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "groups_doc"
+path = "fuzz_targets/groups_doc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "csv_import"
+path = "fuzz_targets/csv_import.rs"
 test = false
 doc = false
 bench = false

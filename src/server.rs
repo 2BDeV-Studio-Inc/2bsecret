@@ -312,6 +312,24 @@ impl ServerState {
         self.legacy_ping.store(on, Ordering::Relaxed);
     }
 
+    /// A bejelentett képességek (tesztben egyesek elrejthetők, mint egy régebbi szervernél).
+    fn caps(&self) -> Vec<String> {
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut caps: Vec<String> = SERVER_CAPS.iter().map(|c| c.to_string()).collect();
+        #[cfg(test)]
+        {
+            let hidden = self.admin.hidden_caps.lock().unwrap_or_else(|e| e.into_inner());
+            caps.retain(|c| !hidden.contains(c));
+        }
+        caps
+    }
+
+    /// Tesztekhez: egy régebbi szerver utánzása, amely ezeket a képességeket még nem ismeri.
+    #[cfg(test)]
+    pub(crate) fn emulate_without_caps(&self, caps: &[&str]) {
+        *self.admin.hidden_caps.lock().unwrap_or_else(|e| e.into_inner()) = caps.iter().map(|c| c.to_string()).collect();
+    }
+
     fn mailbox_dir(&self, mid: &str) -> PathBuf {
         self.dir.join("mailboxes").join(mid)
     }
@@ -578,6 +596,7 @@ impl ServerState {
                 | Request::SubmitIdentity {}
                 | Request::AdminPublishDirectory { .. }
                 | Request::AdminPublishPolicy { .. }
+                | Request::AdminPublishGroups { .. }
         ) && body_len != 0
         {
             return Err(anyhow!("unexpected body"));
@@ -596,10 +615,7 @@ impl ServerState {
                 if self.legacy_ping.load(Ordering::Relaxed) {
                     return reply(Response::ok());
                 }
-                reply(Response {
-                    caps: Some(SERVER_CAPS.iter().map(|c| c.to_string()).collect()),
-                    ..Response::ok()
-                })
+                reply(Response { caps: Some(self.caps()), ..Response::ok() })
             }
             Request::Enroll { token_b64, mak_pub_b64 } => self.op_enroll(sess, &token_b64, &mak_pub_b64),
             Request::AuthBegin { mailbox_id } => self.op_auth_begin(sess, &mailbox_id),
@@ -680,6 +696,11 @@ impl ServerState {
                 let mid = require_owner(sess)?;
                 self.op_policy_get(&mid, since)
             }
+            Request::GroupsGet { since } => {
+                let mid = require_owner(sess)?;
+                self.op_groups_get(&mid, since)
+            }
+            Request::FetchPrekeys { mailbox_ids } => self.op_fetch_prekeys(sess, &mailbox_ids),
             Request::AdminStaffList {}
             | Request::AdminDevices {}
             | Request::AdminPolicyGet {}
@@ -693,8 +714,69 @@ impl ServerState {
             | Request::AdminStaffSetRole { .. }
             | Request::Admin2faReset { .. }
             | Request::AdminPublishDirectory { .. }
-            | Request::AdminPublishPolicy { .. } => self.op_admin(sess, req, body_len, input),
+            | Request::AdminPublishPolicy { .. }
+            | Request::AdminPublishGroups { .. }
+            | Request::AdminStaffImport { .. } => self.op_admin(sess, req, body_len, input),
         }
+    }
+
+    /// 3e-2: az aláírt csoportlista (mint a házirend: aktív dolgozónak, `since` szerint).
+    fn op_groups_get(&self, mid: &str, since: u64) -> Result<Reply> {
+        if staff::active_member(&self.dir, mid).is_none() {
+            return reply(Response::err(E_UNAUTHORIZED));
+        }
+        let Some(bytes) = org::groups_bytes(&self.dir)? else {
+            return reply(Response::err(E_NOT_FOUND));
+        };
+        let version = crate::org::groups::peek_groups_version(&bytes);
+        let mut r = Response::ok();
+        r.groups_version = version;
+        match version {
+            Some(v) if v <= since => reply(r),
+            _ => Ok((r, bytes)),
+        }
+    }
+
+    /// 3e-2: kötegelt előkulcs-kérés egy kapcsolaton. Csak tagsági: a belépett, aktív dolgozó kér
+    /// aktív dolgozók postaládáiból, postaládánként ugyanazzal a kvótával, mint a `FetchPrekey`. A nem
+    /// aktív postaláda `unknown` (a hívó nem lassul miatta: a könyvtár elavult lehet).
+    fn op_fetch_prekeys(&self, sess: &Session, ids: &[String]) -> Result<Reply> {
+        let Some(sender) = sess.authed.as_deref() else {
+            return reply(Response::err(E_UNAUTHORIZED));
+        };
+        if staff::active_member(&self.dir, sender).is_none() {
+            return reply(Response::err(E_UNAUTHORIZED));
+        }
+        let unique: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+        if ids.is_empty() || ids.len() > MAX_FETCH_PREKEYS || unique.len() != ids.len() || !ids.iter().all(|m| is_hex_id(m)) {
+            return reply(Response::err(E_BAD_REQUEST));
+        }
+        let mut out = FetchPrekeysBody::default();
+        for mid in ids {
+            let missing = |reason: &str| MissingPrekey { mailbox_id: mid.clone(), reason: reason.to_string() };
+            if staff::active_member(&self.dir, mid).is_none() {
+                out.missing.push(missing("unknown"));
+                continue;
+            }
+            let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((mb, idx, _)) = self.uploader(sess, mid, MEMBER_TOKEN) else {
+                out.missing.push(missing("unknown"));
+                continue;
+            };
+            match self.take_prekey_locked(mid, mb, idx)? {
+                Ok(bytes) => match serde_json::from_slice::<PrekeyPublic>(&bytes) {
+                    Ok(prekey) => out.prekeys.push(FetchedPrekey { mailbox_id: mid.clone(), prekey }),
+                    Err(_) => out.missing.push(missing("none")),
+                },
+                Err(code) if code == E_QUOTA => out.missing.push(missing("quota")),
+                Err(_) => out.missing.push(missing("none")),
+            }
+        }
+        let body = serde_json::to_vec(&out)?;
+        if body.len() as u64 > MAX_FETCH_PREKEYS_BODY {
+            return reply(Response::err(E_INTERNAL));
+        }
+        Ok((Response::ok(), body))
     }
 
     fn op_policy_get(&self, mid: &str, since: u64) -> Result<Reply> {
@@ -1223,9 +1305,18 @@ impl ServerState {
     /// elolvassuk és töröljük), így ugyanazt a prekey-t két feladó nem kaphatja meg.
     fn op_fetch_prekey(&self, sess: &Session, mid: &str, token_b64: &str) -> Result<Reply> {
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((mut mb, idx, _)) = self.uploader(sess, mid, token_b64) else {
+        let Some((mb, idx, _)) = self.uploader(sess, mid, token_b64) else {
             return reply(Response::err(E_UNAUTHORIZED));
         };
+        match self.take_prekey_locked(mid, mb, idx)? {
+            Ok(bytes) => Ok((Response::ok(), bytes)),
+            Err(code) => reply(Response::err(code)),
+        }
+    }
+
+    /// Egy előkulcs kiadása és törlése (a hívó tartja a `lock`-ot, és azonosította a feltöltőt).
+    /// `Err(E_QUOTA)`: a napi korlát; `Err(E_NOT_FOUND)`: nincs érvényes előkulcs.
+    fn take_prekey_locked(&self, mid: &str, mut mb: MailboxMeta, idx: Slot) -> Result<std::result::Result<Vec<u8>, &'static str>> {
         let now = now_unix();
         let tok = slot_rec(&mut mb, idx);
         if now.saturating_sub(tok.day_start_unix) >= DAY_SECS {
@@ -1235,7 +1326,7 @@ impl ServerState {
             tok.prekeys_today = 0;
         }
         if tok.prekeys_today >= self.settings.token_prekeys_per_day {
-            return reply(Response::err(E_QUOTA));
+            return Ok(Err(E_QUOTA));
         }
         // A legrégebbi érvényes prekey; a sérült vagy lejárt bejegyzéseket kidobjuk.
         for (_, path, mtime) in self.prekey_files(mid) {
@@ -1256,10 +1347,10 @@ impl ServerState {
                 }
                 slot_rec(&mut mb, idx).prekeys_today += 1;
                 self.save_mailbox(mid, &mb)?;
-                return Ok((Response::ok(), bytes));
+                return Ok(Ok(bytes));
             }
         }
-        reply(Response::err(E_NOT_FOUND))
+        Ok(Err(E_NOT_FOUND))
     }
 
     /// A feltöltéshez tartozó, nem lezárt fájl metaadata, ha a token a készítőé.
@@ -1554,7 +1645,13 @@ pub fn start(data_dir: &Path, listen_override: Option<&str>) -> Result<RunningSe
     let (st, sp) = (state.clone(), stop.clone());
     let handle = std::thread::spawn(move || {
         let mut last_sweep = Instant::now() - Duration::from_secs(3600);
+        let mut last_purge = Instant::now();
         while !sp.load(Ordering::SeqCst) {
+            if last_purge.elapsed() >= st.admin_purge_every() {
+                // 3f-2a: a memóriában tartott admin-válaszok (kódokkal) 10 perc után törlődnek, forgalom nélkül is.
+                st.admin_purge();
+                last_purge = Instant::now();
+            }
             if last_sweep.elapsed() >= Duration::from_secs(300) {
                 // Külön szálon, hogy a takarítás ne tartsa fel az új kapcsolatok fogadását.
                 let st3 = st.clone();

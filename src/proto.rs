@@ -129,6 +129,29 @@ pub enum Request {
     /// Az admin gépén aláírt új házirend (és a vele újraaláírt könyvtár) közzététele. A test:
     /// `AdminSignedDocs` JSON. Ú. Ha üzenet törlődne miatta, `delete_expired = true` kell.
     AdminPublishPolicy { request_id: String, delete_expired: bool, totp_code: String },
+    // ── 3e-2: csoportok (képesség: `groups-v1`) ──
+    /// Az aláírt csoportlista (`org::groups`), mint a `PolicyGet`: ha a kiadott változat nem nagyobb,
+    /// mint `since`, a válasz test nélküli (`groups_version` = a kiadott változat). Tulajdonosi belépés,
+    /// aktív dolgozó.
+    GroupsGet { since: u64 },
+    /// Kötegelt előkulcs-kérés kollégák postaládáiból egy kapcsolaton (legfeljebb
+    /// [`MAX_FETCH_PREKEYS`]). Csak tagsági (a belépett aktív dolgozó küld aktív dolgozóknak); a test
+    /// `FetchPrekeysBody` JSON, a hiányzókat külön listában adja vissza. Új szerveroldali állapot nincs.
+    FetchPrekeys { mailbox_ids: Vec<String> },
+    /// Az admin gépén aláírt új csoportlista közzététele (a test: `AdminSignedDocs` JSON, csak
+    /// `groups_b64`). Ú: azt változtatja meg, ki kap adatot egy csoportos küldésben.
+    AdminPublishGroups { request_id: String, totp_code: String },
+    // ── 3f-2a: távoli import (képesség: `staff-import-v1`) ──
+    /// Dolgozók felvétele egy legfeljebb [`MAX_IMPORT_NAMES`] nevű kötegben, kötegen belül mindent vagy semmit
+    /// (`AdminImportBody`, a kódokkal). Mindenki `member`. A futás (`run_id`, 32 hex, a panel választja) első
+    /// kötegének egy új TOTP-kódot kell vinnie (`totp_code`, mint az Ú szintnél: elhasználódik); ez nyitja meg a
+    /// futás 5 perces ablakát, amin belül a további kötegek kód nélkül mennek. Lejárt ablaknál `totp_required`:
+    /// a következő köteg egy új kóddal megy, és újra megnyitja az ablakot (a futás számlálói maradnak). A
+    /// munkamenet 5 perces „friss kód” ablaka (S szint) ehhez NEM elég. Korlátok a szerveren: futásonként
+    /// legfeljebb [`IMPORT_RUN_CODES`] kód, a szerveren 24 óra alatt legfeljebb [`IMPORT_DAY_ROWS`] sor
+    /// (`admin_import_limit`), a `MAX_STAFF` (`quota_exceeded`), létező név (`admin_exists`), hibás név
+    /// (`bad_request`).
+    AdminStaffImport { request_id: String, run_id: String, totp_code: String, hours: u32, names: Vec<String> },
 }
 
 /// Tagsági feltöltés jelzése: üres token a feltöltői kérésekben. Ilyenkor a szerver a
@@ -188,6 +211,9 @@ pub struct Response {
     /// `PolicyGet`: a kiadott házirend változatszáma (csak abban a válaszban; a régi kliensek nem hívják).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_version: Option<u64>,
+    /// 3e-2 `GroupsGet`: a kiadott csoportlista változatszáma (csak abban a válaszban).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups_version: Option<u64>,
 }
 
 /// TOTP-állapot és -eredmény. A titok csak a `TotpEnrollBegin` válaszában van.
@@ -235,8 +261,20 @@ pub const CAP_TOTP: &str = "totp-v1";
 pub const CAP_POLICY: &str = "policy-v1";
 /// Képesség: távoli admin (3d: `Admin*` műveletek).
 pub const CAP_ADMIN: &str = "admin-v1";
+/// Képesség: csoportok (3e-2: `GroupsGet`, `FetchPrekeys`, `AdminPublishGroups`).
+pub const CAP_GROUPS: &str = "groups-v1";
+/// Képesség: távoli import (3f-2a: `AdminStaffImport`). A régebbi szerver az ismeretlen műveletre a kapcsolatot
+/// bontja, ezért a kliens előbb ezt nézi meg.
+pub const CAP_STAFF_IMPORT: &str = "staff-import-v1";
 /// Amit ez a szerver a `Ping` válaszában bejelent. Új műveletcsoport = új képesség (a meglévők nem változnak).
-pub const SERVER_CAPS: &[&str] = &[CAP_ORG, CAP_TOTP, CAP_POLICY, CAP_ADMIN];
+pub const SERVER_CAPS: &[&str] = &[CAP_ORG, CAP_TOTP, CAP_POLICY, CAP_ADMIN, CAP_GROUPS, CAP_STAFF_IMPORT];
+
+/// 3f-2a: egy importköteg legfeljebb ennyi név (a helyi import kötegmérete is ennyi).
+pub const MAX_IMPORT_NAMES: usize = 50;
+/// 3f-2a: egy importfutás legfeljebb ennyi kódot kap (f1 = (i); a 256 nyitott kód korlátja mellett).
+pub const IMPORT_RUN_CODES: usize = 256;
+/// 3f-2a: a szerveren 24 óra alatt távolról legfeljebb ennyi sor vehető fel (f2 = (i); memóriában).
+pub const IMPORT_DAY_ROWS: usize = 500;
 
 // Hibakódok (a válaszban és a kliens hibaüzeneteiben).
 pub const E_UNAUTHORIZED: &str = "unauthorized";
@@ -281,6 +319,8 @@ pub const E_ADMIN_REUSED: &str = "admin_request_reused";
 pub const E_ADMIN_TARGET_DISABLED: &str = "admin_target_disabled";
 /// 3d-2: ilyen nevű dolgozó már van.
 pub const E_ADMIN_EXISTS: &str = "admin_exists";
+/// 3f-2a: a távoli import 24 órás korlátja (`IMPORT_DAY_ROWS` sor) betelt; helyben (`staff import`) nincs ilyen.
+pub const E_ADMIN_IMPORT_LIMIT: &str = "admin_import_limit";
 /// 3d-2: a szerver állapota a panel utolsó frissítése óta megváltozott (pl. az eszköz más
 /// identitást küldött, mint amit az admin látott); frissíteni és újra ellenőrizni kell.
 pub const E_ADMIN_STALE: &str = "admin_stale";
@@ -406,6 +446,25 @@ pub struct AdminPublishInputs {
     /// A valaha kiadott legnagyobb házirend-változat.
     pub policy_high_water: u64,
     pub devices: Vec<AdminInputDevice>,
+    /// 3e-2: a kiadott, aláírt csoportlista (base64url), ha van.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups_b64: Option<String>,
+    /// 3e-2: a valaha kiadott legnagyobb csoportlista-változat.
+    #[serde(default)]
+    pub groups_high_water: u64,
+    /// 3e-2: a `staff.json` minden dolgozója (azonosító, név, letiltva), az eszköz nélküliek is: a
+    /// csoporttagok ezek közül valók, és a törölt dolgozó az újraaláíráskor kimarad a csoportokból.
+    #[serde(default)]
+    pub staff: Vec<AdminInputStaff>,
+}
+
+/// 3e-2: egy dolgozó a csoportokhoz.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AdminInputStaff {
+    pub id: String,
+    pub name: String,
+    pub disabled: bool,
 }
 
 /// 3d-2: az admin gépén aláírt dokumentumok (`AdminPublishDirectory` / `AdminPublishPolicy` teste).
@@ -414,6 +473,9 @@ pub struct AdminPublishInputs {
 pub struct AdminSignedDocs {
     pub directory_b64: Option<String>,
     pub policy_b64: Option<String>,
+    /// 3e-2: csoportlista (a könyvtár újraaláírásával együtt, vagy egyedül az `AdminPublishGroups`-ban).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups_b64: Option<String>,
 }
 
 /// 3d-2: a közzététel eredménye.
@@ -422,6 +484,38 @@ pub struct AdminSignedDocs {
 pub struct AdminPublishedBody {
     pub directory_version: Option<u64>,
     pub policy_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups_version: Option<u64>,
+}
+
+/// 3e-2: egy `FetchPrekeys` legfeljebb ennyi postaládát kérdez (a v8 fájl 256 bejegyzése).
+pub const MAX_FETCH_PREKEYS: usize = 256;
+/// 3e-2: a `FetchPrekeys` válasz testének felső korlátja (256 × 16 KiB).
+pub const MAX_FETCH_PREKEYS_BODY: u64 = (MAX_FETCH_PREKEYS as u64) * 16 * 1024;
+
+/// 3e-2: egy kiadott előkulcs (a kliens a címzett identitásával ellenőrzi az aláírását).
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct FetchedPrekey {
+    pub mailbox_id: String,
+    pub prekey: PrekeyPublic,
+}
+
+/// 3e-2: egy postaláda, ahonnan nem jött előkulcs. `reason`: `none` (elfogyott), `quota` (a napi
+/// korlát), `unknown` (nem aktív dolgozó postaládája).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MissingPrekey {
+    pub mailbox_id: String,
+    pub reason: String,
+}
+
+/// 3e-2: a `FetchPrekeys` választeste.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[serde(deny_unknown_fields)]
+pub struct FetchPrekeysBody {
+    pub prekeys: Vec<FetchedPrekey>,
+    pub missing: Vec<MissingPrekey>,
 }
 
 /// 3d-2: egy kiadott csatlakozási kód (`AdminStaffAdd`, `AdminStaffCode`). A kód csak ebben a
@@ -433,6 +527,32 @@ pub struct AdminCodeBody {
     pub name: String,
     pub code: String,
     pub expires_unix: u64,
+}
+
+/// 3f-2a: egy felvett dolgozó az importkötegből. A kód csak ebben a válaszban látszik; ha a futás kódkorlátja
+/// vagy a 256 nyitott kód betelt, `code` üres (később `AdminStaffCode`-dal kap).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AdminImportRow {
+    pub staff_id: String,
+    pub name: String,
+    pub code: Option<String>,
+    pub expires_unix: Option<u64>,
+}
+
+/// 3f-2a: az `AdminStaffImport` választeste.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AdminImportBody {
+    /// A felvett dolgozók, a kérés sorrendjében.
+    pub rows: Vec<AdminImportRow>,
+    /// A futás eddigi sorai és kódjai (ezzel a köteggel).
+    pub run_rows: u64,
+    pub run_codes: u64,
+    /// A futás ablakának vége (ezután a következő köteg új kódot kér).
+    pub window_until: u64,
+    /// Ennyi sor mehet még ma (24 óra) távolról.
+    pub day_rows_left: u64,
 }
 
 // ───────────────────────── Keretezés ─────────────────────────

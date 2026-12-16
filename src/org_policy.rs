@@ -22,6 +22,17 @@ const POLICY_DOMAIN: &[u8] = b"2BSecret-OrgPolicy-v1\0";
 /// Egy aláírt házirend legnagyobb mérete.
 pub const MAX_POLICY_BYTES: u64 = 64 * 1024;
 
+/// Figyelmeztetés az `allow_guests` kikapcsolása előtt (parancssor, helyi és távoli panel, ugyanaz a szöveg):
+/// a régi kliensek tokennel töltenek fel, a `policy_denied` hibát csak általános hibakódként látják.
+pub const OLD_CLIENTS_GUESTS_WARNING: &str = "Older apps (0.8.x) can then no longer send files (they upload with a \
+     token), and they only get a general error code ([policy_denied]). Update every employee to 0.9.0 first. Guests, \
+     invites and contacts who send with an upload token can no longer deliver files either.";
+
+/// Kikapcsolja-e ez a házirend a vendégeket (be → ki; házirend nélkül a vendégek engedélyezettek).
+pub fn turns_guests_off(current: Option<&PolicySettings>, next: &PolicySettings) -> bool {
+    !next.allow_guests && current.map(|p| p.allow_guests).unwrap_or(true)
+}
+
 /// Tartományok (a terv szerint; a felület és a parancssor is ezeket mutatja).
 pub const AUTOLOCK_MINUTES: (u32, u32) = (1, 240);
 pub const TOTP_EVERY_HOURS: (u32, u32) = (1, 72);

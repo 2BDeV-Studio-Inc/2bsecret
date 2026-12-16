@@ -1,0 +1,2 @@
+# Rögzített tesztvektorok: bájtra azonosak minden platformon (a SHA-256-juk a tesztben van), sorvég-átalakítás nélkül.
+tests/fixtures/** -text

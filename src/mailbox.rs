@@ -252,6 +252,9 @@ fn check_ok(r: Response) -> Result<Response> {
         Some(E_ADMIN_REUSED) => "This request was already sent with other content. Refresh and try again.",
         Some(E_ADMIN_TARGET_DISABLED) => "This employee is disabled: enable them first.",
         Some(E_ADMIN_EXISTS) => "An employee with this name already exists.",
+        Some(E_ADMIN_IMPORT_LIMIT) => "The remote import limit is reached: at most 500 employees per 24 hours can be \
+            added remotely. Continue later, or use the command line on the server (twobsecret-server staff import), \
+            which has no such limit.",
         Some(E_ADMIN_STALE) => "The server's state changed since your last refresh (for example a device sent a new key). \
             Refresh, check again, and repeat.",
         Some(E_POLICY) => "The company policy does not allow this.",
@@ -558,6 +561,32 @@ fn fetch_prekey_as(mailbox: &MailboxRef, member: Option<&MemberAuth>) -> Result<
         serde_json::from_slice(&body).map_err(|_| anyhow!("Invalid prekey from the server"))?;
     p.check_shape()?;
     Ok(Some(p))
+}
+
+/// 3e-2: kötegelt előkulcs-kérés (`FetchPrekeys`) kollégák postaládáiból egy már belépett
+/// kapcsolaton (a hívó nézi meg a `groups-v1` képességet). A válasz minden eleme a kért postaládák
+/// egyike, legfeljebb egyszer; az előkulcs alakja ellenőrzött, az aláírását a hívó a címzett
+/// identitásával ellenőrzi (`verify_prekey`). Hibás válasz: hiba (a hívó egyenként kér, vagy nem küld).
+pub(crate) fn fetch_prekeys_on(conn: &mut Conn, ids: &[String]) -> Result<FetchPrekeysBody> {
+    if ids.is_empty() || ids.len() > MAX_FETCH_PREKEYS {
+        return Err(anyhow!("Invalid number of mailboxes for one prekey request"));
+    }
+    let (resp, len) = conn.call_raw(&Request::FetchPrekeys { mailbox_ids: ids.to_vec() }, &[])?;
+    check_ok(resp)?;
+    let body = read_body(&mut conn.tls, len, MAX_FETCH_PREKEYS_BODY)?;
+    let out: FetchPrekeysBody =
+        serde_json::from_slice(&body).map_err(|_| anyhow!("Invalid prekey list from the server"))?;
+    let wanted: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let mut seen = std::collections::HashSet::new();
+    for id in out.prekeys.iter().map(|p| p.mailbox_id.as_str()).chain(out.missing.iter().map(|m| m.mailbox_id.as_str())) {
+        if !wanted.contains(id) || !seen.insert(id.to_string()) {
+            return Err(anyhow!("Invalid prekey list from the server"));
+        }
+    }
+    for p in &out.prekeys {
+        p.prekey.check_shape()?;
+    }
+    Ok(out)
 }
 
 /// Ha a szerveren kevés a prekey, új köteget generál és feltölt. A mesterjelszó
@@ -891,6 +920,13 @@ pub struct SendReport {
     pub original_deleted: bool,
     /// Előre titkosság miatt kihagyott címzettek (nincs prekey, vagy nincs postaláda).
     pub skipped_no_prekey: Vec<String>,
+    /// Vállalati mód: a cégkönyvtár által visszavont (letiltott, eltávolított, visszavont eszközű)
+    /// címzettek, „név (ok)” alakban. Nem kaptak bejegyzést a fájlban, és nem kaptak feltöltést.
+    pub skipped_withdrawn: Vec<String>,
+    /// 3e-2 csoportos küldés: a kihagyott tagok „név (ok)” alakban (a feloldáskor rögzítve).
+    pub skipped_members: Vec<String>,
+    /// 3e-2 csoportos küldés: a csoport, a csoportlista és a könyvtár változata.
+    pub group: Option<(GroupRefV8, u64)>,
 }
 
 struct DirGuard(PathBuf);
@@ -984,6 +1020,100 @@ pub fn send_via_server_opts_with(
     progress: &mut dyn FnMut(&str, u64, u64),
     cancel: &AtomicBool,
 ) -> Result<SendReport> {
+    let opts = SendOpts { include_self, sender_name, delete_original, fs, group: None };
+    send_core(input, device_dir, cred, recipients, &opts, progress, cancel)
+}
+
+/// 3e-2: egy feloldott csoport ([`resolve_group`]) címzettjeinek küld. A címzettkör a feloldáskor
+/// rögzült (6.4): a közben érkező új lista vagy könyvtár nem változtat rajta. Ha 256-nál több
+/// címzett lenne, semmi nem titkosítódik és nem töltődik fel (a hiba a tényleges számokkal).
+/// 64 címzett fölött a fájl v8, a csoport neve és a `g`/`d` változat a lezárt metaadatba kerül.
+#[allow(clippy::too_many_arguments)]
+pub fn send_to_group_with(
+    input: &Path,
+    device_dir: &Path,
+    cred: Credential<'_>,
+    group: &GroupResolution,
+    include_self: bool,
+    sender_name: &str,
+    delete_original: bool,
+    fs: ForwardSecrecy,
+    progress: &mut dyn FnMut(&str, u64, u64),
+    cancel: &AtomicBool,
+) -> Result<SendReport> {
+    if let Some(why) = group.too_many(include_self) {
+        return Err(anyhow!(why));
+    }
+    if group.recipients.is_empty() {
+        return Err(anyhow!(
+            "Nothing was sent: no member of the {} group has an approved device{}.",
+            group.group.name,
+            if group.skipped.is_empty() { String::new() } else { format!(" (skipped: {})", group.skipped.join(", ")) }
+        ));
+    }
+    let opts = SendOpts { include_self, sender_name, delete_original, fs, group: Some(group) };
+    send_core(input, device_dir, cred, &group.recipients, &opts, progress, cancel)
+}
+
+/// A küldés beállításai (a közös maghoz).
+struct SendOpts<'a> {
+    include_self: bool,
+    sender_name: &'a str,
+    delete_original: bool,
+    fs: ForwardSecrecy,
+    /// 3e-2: csoportos küldésnél a feloldott csoport.
+    group: Option<&'a GroupResolution>,
+}
+
+/// 3e-2: a kollégák előkulcsai egy kapcsolaton (`FetchPrekeys`). `None`: a szerver nem ismeri
+/// (`groups-v1` nélkül) vagy nem érhető el: a hívó egyenként kér, mint eddig.
+fn prefetch_member_prekeys(
+    member: &MemberAuth,
+    ids: &[String],
+) -> Option<HashMap<String, std::result::Result<Option<PrekeyPublic>, String>>> {
+    let mut conn = Conn::open(&member.profile.addr, &member.profile.pins).ok()?;
+    if !conn.server_caps().ok()?.iter().any(|c| c == CAP_GROUPS) {
+        return None;
+    }
+    conn.authenticate(&member.profile.mailbox_id, &member.mak).ok()?;
+    let mut out = HashMap::new();
+    for chunk in ids.chunks(MAX_FETCH_PREKEYS) {
+        match fetch_prekeys_on(&mut conn, chunk) {
+            Ok(body) => {
+                for p in body.prekeys {
+                    out.insert(p.mailbox_id, Ok(Some(p.prekey)));
+                }
+                for m in body.missing {
+                    let r = match m.reason.as_str() {
+                        "none" => Ok(None),
+                        "quota" => Err("Too many one-time keys were requested for this colleague today".to_string()),
+                        _ => Err("This colleague's mailbox is not active on the server (disabled or removed)".to_string()),
+                    };
+                    out.insert(m.mailbox_id, r);
+                }
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                for id in chunk {
+                    out.insert(id.clone(), Err(msg.clone()));
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_core(
+    input: &Path,
+    device_dir: &Path,
+    cred: Credential<'_>,
+    recipients: &[Contact],
+    opts: &SendOpts<'_>,
+    progress: &mut dyn FnMut(&str, u64, u64),
+    cancel: &AtomicBool,
+) -> Result<SendReport> {
+    let SendOpts { include_self, sender_name, delete_original, fs, group } = *opts;
     if recipients.is_empty() {
         return Err(anyhow!("Select at least one recipient"));
     }
@@ -993,6 +1123,43 @@ pub fn send_via_server_opts_with(
         return Err(anyhow!(why));
     }
     let fs = policy.clamp_fs(fs);
+    // 3e-2 (4e/4): a házirend fájlmérete a titkosítás ELŐTT (a szerver ettől függetlenül ellenőriz).
+    if let Some(s) = &policy.settings {
+        let limit = s.max_file_mb.saturating_mul(1024 * 1024);
+        let len = fs::metadata(input).with_context(|| format!("Cannot read {}", input.display()))?.len();
+        let est = encrypted_size_estimate(len, recipients.len() + usize::from(include_self));
+        if est > limit {
+            return Err(anyhow!(
+                "The encrypted file would be about {} MB, more than your company's limit of {} MB per file. \
+                 Nothing was encrypted or sent.",
+                est.div_ceil(1024 * 1024),
+                s.max_file_mb
+            ));
+        }
+    }
+    // A cégkönyvtár által visszavont címzett (letiltott dolgozó, visszavont eszköz) nem kap
+    // bejegyzést: akkor sem, ha egy korábbi (elavult) névjegylistából került a címzettek közé.
+    let withdrawn = org_withdrawn_fingerprints(device_dir);
+    let mut skipped_withdrawn: Vec<String> = Vec::new();
+    let kept: Vec<Contact> = recipients
+        .iter()
+        .filter(|c| match withdrawn.get(&c.fingerprint) {
+            Some(reason) => {
+                skipped_withdrawn.push(format!("{} ({reason})", c.label));
+                false
+            }
+            None => true,
+        })
+        .cloned()
+        .collect();
+    if kept.is_empty() {
+        return Err(anyhow!(
+            "Nothing was sent: no selected recipient may receive files any more. Removed from the company \
+             directory: {}",
+            skipped_withdrawn.join(", ")
+        ));
+    }
+    let recipients: &[Contact] = &kept;
     let stage = device_dir.join("outbox").join(random_hex_id());
     fs::create_dir_all(&stage)?;
     #[cfg(unix)]
@@ -1015,6 +1182,19 @@ pub fn send_via_server_opts_with(
         .any(|c| c.mailbox.as_ref().map(|m| m.member).unwrap_or(false))
         .then(|| MemberAuth::load(device_dir).ok())
         .flatten();
+    // 3e-2: a kollégák előkulcsai egy kapcsolaton (ha a szerver tudja), nem kollégánként egy-egy.
+    let mut prefetched = match (&member_auth, fs) {
+        (Some(m), ForwardSecrecy::Required | ForwardSecrecy::Preferred) => {
+            let ids: Vec<String> = recipients
+                .iter()
+                .filter_map(|c| c.mailbox.as_ref().filter(|mr| mr.member).map(|mr| mr.mailbox_id.clone()))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            if ids.is_empty() { None } else { prefetch_member_prekeys(m, &ids) }
+        }
+        _ => None,
+    };
     for c in recipients {
         if fs == ForwardSecrecy::Off {
             static_group.push(c);
@@ -1038,7 +1218,11 @@ pub fn send_via_server_opts_with(
             });
             continue;
         }
-        let got = fetch_prekey_as(mr, member_auth.as_ref()).and_then(|o| match o {
+        let fetched = match prefetched.as_mut().filter(|_| mr.member).and_then(|m| m.remove(&mr.mailbox_id)) {
+            Some(r) => r.map_err(|e| anyhow!(e)),
+            None => fetch_prekey_as(mr, member_auth.as_ref()),
+        };
+        let got = fetched.and_then(|o| match o {
             Some(p) => {
                 // A szerver nem hamisíthat: az aláírás a névjegy identitásával ellenőrzött.
                 verify_prekey(&c.bundle, &p, now)?;
@@ -1106,17 +1290,25 @@ pub fn send_via_server_opts_with(
         });
     };
 
+    // 3e-2: csoportos küldésnél a v8 fájl (64 címzett fölött) a csoport nevét és a változatokat is viszi.
+    let v8_with_group = |contacts: &[Contact], include_self: bool, prekeys: &[PrekeyTarget], out: &Path| {
+        let g = group.expect("only for group sends");
+        let r = V8Recipients {
+            contacts,
+            include_self,
+            prekeys,
+            group: Some(g.group.clone()),
+            directory_version: g.directory_version,
+        };
+        encrypt_v8_with(input, device_dir, cred, &r, sender_name, false, true, Some(out))
+    };
     if !fs_group.is_empty() {
         let targets: Vec<PrekeyTarget> = fs_group.iter().map(|(_, t)| t.clone()).collect();
-        let staged = encrypt_forward_secret_with(
-            input,
-            device_dir,
-            cred,
-            &targets,
-            sender_name,
-            true,
-            Some(&stage),
-        )?;
+        let staged = if group.is_some() && targets.len() > MAX_RECIPIENTS {
+            v8_with_group(&[], false, &targets, &stage)?
+        } else {
+            encrypt_forward_secret_with(input, device_dir, cred, &targets, sender_name, true, Some(&stage))?
+        };
         for (c, _) in &fs_group {
             upload_to("fs", c, &staged, true, &mut deliveries, &mut without_mailbox);
         }
@@ -1126,23 +1318,29 @@ pub fn send_via_server_opts_with(
         let owned: Vec<Contact> = static_group.iter().map(|c| (*c).clone()).collect();
         let static_stage = stage.join("static");
         fs::create_dir_all(&static_stage)?;
-        let staged = encrypt_for_contacts_to_with(
-            input,
-            device_dir,
-            cred,
-            &owned,
-            include_self && fs == ForwardSecrecy::Off,
-            sender_name,
-            false,
-            true,
-            Some(&static_stage),
-        )?;
+        let with_self = include_self && fs == ForwardSecrecy::Off;
+        let staged = if group.is_some() && crate::sharing::needs_v8(device_dir, &owned, with_self) {
+            v8_with_group(&owned, with_self, &[], &static_stage)?
+        } else {
+            encrypt_for_contacts_to_with(
+                input,
+                device_dir,
+                cred,
+                &owned,
+                with_self,
+                sender_name,
+                false,
+                true,
+                Some(&static_stage),
+            )?
+        };
         for c in &static_group {
             upload_to("static", c, &staged, false, &mut deliveries, &mut without_mailbox);
         }
         staged_files.push((staged, false));
     }
 
+    let skipped_members: Vec<String> = group.map(|g| g.skipped.clone()).unwrap_or_default();
     let all_ok = without_mailbox.is_empty()
         && skipped_no_prekey.is_empty()
         && !deliveries.is_empty()
@@ -1172,7 +1370,8 @@ pub fn send_via_server_opts_with(
         }
     }
     let mut original_deleted = false;
-    if all_ok && delete_original {
+    // Ha valaki a cégkönyvtár miatt kimaradt, az eredeti megmarad (a küldő dönt róla).
+    if all_ok && delete_original && skipped_withdrawn.is_empty() && skipped_members.is_empty() {
         secure_delete_file(input)
             .with_context(|| "Delivery succeeded, but securely deleting the original file failed")?;
         original_deleted = true;
@@ -1183,6 +1382,9 @@ pub fn send_via_server_opts_with(
         local_copy,
         original_deleted,
         skipped_no_prekey,
+        skipped_withdrawn,
+        skipped_members,
+        group: group.map(|g| (g.group.clone(), g.directory_version)),
     })
 }
 
@@ -1202,7 +1404,11 @@ const ORG_SEAL_DOMAIN: &[u8] = b"2BSecret org anchor seal v1\0";
 /// 3c: `version 2` (új mezők: `policy_version`, `policy`, `policy_fault`). Az 1-es állapotot
 /// betöltéskor átvesszük, a következő mentés már 2-esként írja (egyirányú: a 0.8.5 a 2-est
 /// nem olvassa).
-const ORG_STATE_VERSION: u32 = 2;
+/// 3e-2: `version 3` (új mezők: `groups_version`, `groups`, `groups_fault`); az 1-es és a 2-es
+/// állapot betöltéskor átjön, a következő mentés 3-asként írja (egyirányú).
+const ORG_STATE_VERSION: u32 = 3;
+/// Az `org.json` legnagyobb mérete (3e-2: a csoportlista miatt nagyobb; a teljes lista ≤ 1 MiB).
+const MAX_ORG_STATE_BYTES: usize = 2 * 1024 * 1024;
 /// A gyökér ujjlenyomata a vállalati csatlakozási kódból jön (ajánlott).
 pub const PIN_FROM_CODE: &str = "code";
 /// 1. fázisú eszköz: az ujjlenyomatot a szerver adta (TOFU); az adminnal egyeztetni kell.
@@ -1241,6 +1447,26 @@ pub struct OrgState {
     /// újabb nem jön, ez megmarad: a meglévő házirend él, ha nincs, a szigorú alapérték.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_fault: Option<String>,
+    /// 3e-2: az utoljára elfogadott csoportlista változata (0: még nincs).
+    #[serde(default)]
+    pub groups_version: u64,
+    /// 3e-2: az utoljára elfogadott (a horgonnyal ellenőrzött) csoportlista.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups: Option<StoredGroups>,
+    /// 3e-2: a szerver érvénytelen csoportlistát küldött; az utolsó érvényes marad (ha nincs,
+    /// csoportnak nem lehet küldeni).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups_fault: Option<String>,
+}
+
+/// 3e-2: az elfogadott csoportlista a helyi állapotban (a pecsét alatt).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StoredGroups {
+    pub issued_unix: u64,
+    /// Az aláírt bájtok SHA-256-ja: ugyanaz a változat más tartalommal = hiba.
+    pub digest: String,
+    pub groups: Vec<crate::org::groups::OrgGroup>,
 }
 
 /// Az elfogadott házirend a helyi állapotban (a pecsét alatt).
@@ -1397,7 +1623,7 @@ pub fn load_org_state(device_dir: &Path) -> Result<Option<OrgState>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(anyhow!("Cannot read {ORG_FILE}: {e}")),
     };
-    if data.len() > 256 * 1024 {
+    if data.len() > MAX_ORG_STATE_BYTES {
         return Err(anyhow!("{ORG_FILE} is too large"));
     }
     match crate::sharing::check_seal(&device_dir.join(ORG_SEAL_FILE), ORG_SEAL_DOMAIN, &data) {
@@ -1413,12 +1639,19 @@ pub fn load_org_state(device_dir: &Path) -> Result<Option<OrgState>> {
         }
     }
     let mut s: OrgState = serde_json::from_slice(&data).map_err(|_| anyhow!("{ORG_FILE} is damaged"))?;
-    // 1 → 2: a 2. fázisú állapot házirend nélkül; a következő mentés már 2-esként írja.
-    if s.version == 1 && s.policy_version == 0 && s.policy.is_none() && s.policy_fault.is_none() {
+    // 1 → 2: a 2. fázisú állapot házirend nélkül; 2 → 3: csoportlista nélkül. A következő mentés
+    // már 3-asként írja.
+    let no_groups = s.groups_version == 0 && s.groups.is_none() && s.groups_fault.is_none();
+    if s.version == 1 && s.policy_version == 0 && s.policy.is_none() && s.policy_fault.is_none() && no_groups {
+        s.version = 2;
+    }
+    if s.version == 2 && no_groups {
         s.version = ORG_STATE_VERSION;
     }
     if s.version != ORG_STATE_VERSION
         || (s.policy_version == 0) != s.policy.is_none()
+        || (s.groups_version == 0) != s.groups.is_none()
+        || s.groups.as_ref().map(|g| crate::org::groups::validate_groups(&g.groups).is_err()).unwrap_or(false)
         || s.policy.as_ref().map(|p| p.settings.validate().is_err()).unwrap_or(false)
         || s.anchor.roots.is_empty()
         || !s.anchor.roots.iter().all(|r| crate::org::is_fingerprint(r))
@@ -1485,6 +1718,9 @@ fn ensure_org_state(device_dir: &Path, profile: &ServerProfile) -> Result<OrgSta
         policy_version: 0,
         policy: None,
         policy_fault: None,
+        groups_version: 0,
+        groups: None,
+        groups_fault: None,
     };
     save_org_state(device_dir, &s)?;
     Ok(s)
@@ -1529,6 +1765,9 @@ pub fn adopt_server_org(device_dir: &Path) -> Result<Option<String>> {
         policy_version: 0,
         policy: None,
         policy_fault: None,
+        groups_version: 0,
+        groups: None,
+        groups_fault: None,
     };
     save_org_state(device_dir, &s)?;
     Ok(Some(fp))
@@ -1579,6 +1818,19 @@ pub struct OrgSyncReport {
     pub merge: OrgMerge,
     /// 3c: a házirend szinkronjának eredménye (a könyvtár sikeres szinkronja után).
     pub policy: std::result::Result<PolicySyncReport, String>,
+    /// 3e-2: a csoportlista szinkronjának eredménye (a házirend után).
+    pub groups: std::result::Result<GroupsSyncReport, String>,
+}
+
+/// 3e-2: a csoportlista-szinkron eredménye.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupsSyncReport {
+    /// A szerver ismeri-e a csoportokat (`groups-v1`).
+    pub supported: bool,
+    /// Volt-e új, elfogadott lista.
+    pub changed: bool,
+    /// Az elfogadott változat (0: nincs).
+    pub version: u64,
 }
 
 /// A házirend-szinkron eredménye.
@@ -1653,6 +1905,7 @@ pub fn sync_org_directory(device_dir: &Path) -> Result<OrgSyncReport> {
             own_cert: state.own_cert.as_ref().map(|c| c.not_after > now).unwrap_or(false),
             merge: OrgMerge::default(),
             policy: sync_org_policy(device_dir).map_err(|e| format!("{e:#}")),
+            groups: sync_org_groups(device_dir).map_err(|e| format!("{e:#}")),
         });
     }
     let bytes = read_body(&mut inbox.conn.tls, len, crate::org::MAX_DIRECTORY_BYTES)?;
@@ -1660,37 +1913,7 @@ pub fn sync_org_directory(device_dir: &Path) -> Result<OrgSyncReport> {
     let v = check_new_snapshot(&bytes, &state, resp.dir_version, now)?;
     let org_id = v.body.org_id.clone();
     // Több eszközös dolgozó: a címkében az eszköz sorszáma is (tanúsítvány-sorszám szerint).
-    let mut certs: Vec<&crate::org::OrgCert> = v.certs.iter().collect();
-    certs.sort_by_key(|c| (c.staff_id.clone(), c.serial));
-    let mut per_staff: HashMap<&str, usize> = HashMap::new();
-    for c in &certs {
-        *per_staff.entry(c.staff_id.as_str()).or_default() += 1;
-    }
-    let mut seen: HashMap<&str, usize> = HashMap::new();
-    let entries: Vec<OrgContact> = certs
-        .iter()
-        .map(|c| {
-            let k = seen.entry(c.staff_id.as_str()).or_default();
-            *k += 1;
-            let label = if per_staff[c.staff_id.as_str()] > 1 {
-                format!("{} (device {})", c.display_name, k)
-            } else {
-                c.display_name.clone()
-            };
-            OrgContact {
-                fingerprint: c.fingerprint.clone(),
-                label,
-                bundle: c.bundle.clone(),
-                mailbox: MailboxRef {
-                    addr: profile.addr.clone(),
-                    pins: profile.pins.clone(),
-                    mailbox_id: c.device_id.clone(),
-                    upload_token_b64: MEMBER_TOKEN.to_string(),
-                    member: true,
-                },
-            }
-        })
-        .collect();
+    let entries = org_entries(&v, &profile);
     let merge = apply_org_directory(device_dir, &org_id, &entries)?;
     write_file_atomic(&device_dir.join(ORG_SNAPSHOT_FILE), &bytes)?;
     state.anchor = v.anchor();
@@ -1715,6 +1938,7 @@ pub fn sync_org_directory(device_dir: &Path) -> Result<OrgSyncReport> {
         own_cert: state.own_cert.is_some(),
         merge,
         policy: sync_org_policy(device_dir).map_err(|e| format!("{e:#}")),
+        groups: sync_org_groups(device_dir).map_err(|e| format!("{e:#}")),
     })
 }
 
@@ -1798,6 +2022,104 @@ fn accept_fetched_policy(
                     "The last valid company policy stays in force."
                 } else {
                     "The strict default policy is in force until a valid one arrives."
+                }
+            ))
+        }
+    }
+}
+
+// ───────────────────────── 3e-2: aláírt csoportlista ─────────────────────────
+
+/// Egy a szervertől kapott csoportlista elfogadhatósága: aláírás a horgonnyal, a bejelentett
+/// változat, és szigorúan újabb, mint az elfogadott. Ugyanaz a változat más tartalommal: hiba
+/// (egy szerver nem cserélheti ki csendben). `Ok(None)`: ugyanaz, amit már elfogadtunk.
+fn check_new_groups(
+    bytes: &[u8],
+    state: &OrgState,
+    announced: Option<u64>,
+    now: u64,
+) -> Result<Option<crate::org::groups::VerifiedGroups>> {
+    let v = crate::org::groups::verify_groups(bytes, &state.anchor, now)?;
+    if announced != Some(v.body.version) {
+        return Err(anyhow!("The server announced a different group list version than it sent"));
+    }
+    if v.body.version == state.groups_version {
+        return match &state.groups {
+            Some(g) if g.digest == v.digest => Ok(None),
+            _ => Err(anyhow!(
+                "The server sent a different company group list under the version already accepted; \
+                 nothing was changed"
+            )),
+        };
+    }
+    if v.body.version < state.groups_version {
+        return Err(anyhow!(
+            "The server sent a company group list that is older than the one already accepted (possible \
+             rollback)"
+        ));
+    }
+    Ok(Some(v))
+}
+
+/// A csoportlista letöltése és ellenőrzése (3e-2), a házirend mintájára. Bármilyen hibánál az
+/// utolsó érvényes lista marad, a hiba a `groups_fault`-ba kerül; ha még nem volt érvényes,
+/// csoportnak nem lehet küldeni (egyénileg igen).
+pub fn sync_org_groups(device_dir: &Path) -> Result<GroupsSyncReport> {
+    let mut state = load_org_state(device_dir)?.ok_or_else(no_org_error)?;
+    if state.anchor.org_id.is_none() {
+        return Err(anyhow!("Sync the company directory before the group list."));
+    }
+    let mut report = GroupsSyncReport { supported: false, changed: false, version: state.groups_version };
+    let mut inbox = Inbox::open(device_dir)?;
+    if !inbox.conn.server_caps()?.iter().any(|c| c == CAP_GROUPS) {
+        return Ok(report);
+    }
+    report.supported = true;
+    let (resp, len) = inbox.conn.call_raw(&Request::GroupsGet { since: state.groups_version }, &[])?;
+    if !resp.ok && resp.error.as_deref() == Some(E_NOT_FOUND) {
+        return Ok(report);
+    }
+    let resp = check_ok(resp)?;
+    if len == 0 {
+        return Ok(report);
+    }
+    let bytes = read_body(&mut inbox.conn.tls, len, crate::org::groups::MAX_GROUPS_BYTES)?;
+    drop(inbox);
+    report.changed = accept_fetched_groups(device_dir, &mut state, &bytes, resp.groups_version, now_secs())?;
+    report.version = state.groups_version;
+    Ok(report)
+}
+
+/// A szervertől kapott csoportlista elfogadása vagy elutasítása (a hálózati résztől külön, hogy a
+/// rosszindulatú szerver minden válasza tesztelhető legyen). Vissza: változott-e.
+fn accept_fetched_groups(
+    device_dir: &Path,
+    state: &mut OrgState,
+    bytes: &[u8],
+    announced: Option<u64>,
+    now: u64,
+) -> Result<bool> {
+    match check_new_groups(bytes, state, announced, now) {
+        Ok(None) => Ok(false),
+        Ok(Some(v)) => {
+            state.groups_version = v.body.version;
+            state.groups = Some(StoredGroups { issued_unix: v.body.issued_unix, digest: v.digest, groups: v.body.groups });
+            state.groups_fault = None;
+            save_org_state(device_dir, state)?;
+            Ok(true)
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            if state.groups_fault.as_deref() != Some(msg.as_str()) {
+                state.groups_fault = Some(msg.clone());
+                save_org_state(device_dir, state)?;
+            }
+            Err(anyhow!(
+                "{msg}. {}",
+                if state.groups.is_some() {
+                    "The last valid company group list stays in use."
+                } else {
+                    "Sending to company groups is not possible until a valid group list arrives."
                 }
             ))
         }
@@ -1981,6 +2303,314 @@ pub fn load_org_people(device_dir: &Path) -> Result<OrgPeople> {
     let mut people: Vec<OrgPerson> = by_staff.into_values().collect();
     people.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     Ok(OrgPeople { people, own_other_devices: own_other, stale: state.stale(now), issued_unix: v.body.issued_unix })
+}
+
+/// Vállalati mód: a cégkönyvtár (az utoljára elfogadott, újraellenőrzött pillanatkép) által visszavont
+/// identitások ujjlenyomata → ok (`disabled`, `removed`, `revoked`, `key-changed`, `superseded`).
+/// Csak az számít, akinek most nincs érvényes tanúsítványa (egy újra engedélyezett dolgozó új
+/// tanúsítványt kap, a régi sorszáma a listán marad). Vállalati mód nélkül, vagy ha nincs érvényes
+/// pillanatkép, üres: ilyenkor a névjegyek szabályai érvényesek.
+pub fn org_withdrawn_fingerprints(device_dir: &Path) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    let Ok(Some(state)) = load_org_state(device_dir) else { return out };
+    let Ok(Some(v)) = verify_cached_snapshot(device_dir, &state, now_secs()) else { return out };
+    let valid: std::collections::HashSet<&str> = v.certs.iter().map(|c| c.fingerprint.as_str()).collect();
+    for r in &v.body.revocations {
+        if !valid.contains(r.fingerprint.as_str()) {
+            out.entry(r.fingerprint.clone()).or_insert_with(|| r.reason.clone());
+        }
+    }
+    out
+}
+
+/// 3e-2: a cég csoportjai ezen az eszközön (az utoljára elfogadott, aláírt lista).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OrgGroupsView {
+    /// Volt-e valaha érvényes lista. Ha nem, csoportnak nem lehet küldeni.
+    pub available: bool,
+    pub version: u64,
+    pub issued_unix: u64,
+    pub groups: Vec<crate::org::groups::OrgGroup>,
+    /// Régebbi, mint a megengedett kor (mint a könyvtárnál: figyelmeztetés és megerősítés).
+    pub stale: bool,
+    /// Az utolsó szinkron hibája (az utolsó érvényes lista ettől még él).
+    pub fault: Option<String>,
+}
+
+/// 3e-2: a csoportok ezen az eszközön. Személyes módban és sérült állapotnál üres.
+pub fn load_org_groups(device_dir: &Path) -> OrgGroupsView {
+    let Ok(Some(state)) = load_org_state(device_dir) else { return OrgGroupsView::default() };
+    let now = now_secs();
+    match &state.groups {
+        Some(g) => OrgGroupsView {
+            available: true,
+            version: state.groups_version,
+            issued_unix: g.issued_unix,
+            groups: g.groups.clone(),
+            stale: now.saturating_sub(g.issued_unix) > state.directory_max_age_secs(),
+            fault: state.groups_fault.clone(),
+        },
+        None => OrgGroupsView { fault: state.groups_fault.clone(), ..OrgGroupsView::default() },
+    }
+}
+
+/// 3e-2: egy tag a feloldott csoportban.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupMember {
+    pub name: String,
+    pub devices: usize,
+}
+
+/// 3e-2: egy csoport címzettköre a küldés pillanatában (6.4/2): csoport (`g`) → aktív tagok →
+/// érvényes tanúsítványú eszközök (`d` könyvtár) + a küldő többi eszköze, ujjlenyomat szerint
+/// egyszer, a helyben visszavont identitások nélkül. A küldés EZT használja, akkor is, ha közben
+/// új lista vagy könyvtár érkezik.
+#[derive(Debug, Clone)]
+pub struct GroupResolution {
+    pub group: GroupRefV8,
+    pub directory_version: u64,
+    /// A tagok (a küldő nélkül), akiknek van legalább egy eszközük.
+    pub members: Vec<GroupMember>,
+    /// A címzettek: a tagok eszközei, aztán a küldő többi eszköze.
+    pub recipients: Vec<Contact>,
+    pub own_other_devices: usize,
+    /// Kihagyott tagok, „név (ok)” alakban (letiltva, eltávolítva, nincs jóváhagyott eszköz…).
+    pub skipped: Vec<String>,
+    /// A küldő maga is tagja a csoportnak.
+    pub sender_is_member: bool,
+    /// A könyvtár vagy a csoportlista régebbi a megengedettnél (figyelmeztetés + megerősítés).
+    pub stale: bool,
+}
+
+impl GroupResolution {
+    /// A fájl címzettjeinek száma (a saját példánnyal, ha kéri).
+    pub fn total(&self, include_self: bool) -> usize {
+        self.recipients.len() + usize::from(include_self)
+    }
+
+    /// Az eszközök száma a tagoknál (a küldő többi eszköze nélkül).
+    pub fn member_devices(&self) -> usize {
+        self.members.iter().map(|m| m.devices).sum()
+    }
+
+    /// 4d: ha a fájl 256-nál több címzettnek szólna: a hibaszöveg a tényleges számokkal, és a
+    /// legtöbb eszközzel rendelkező tagokkal. Ilyenkor semmi nem titkosítódik és nem töltődik fel.
+    pub fn too_many(&self, include_self: bool) -> Option<String> {
+        let total = self.total(include_self);
+        if total <= MAX_RECIPIENTS_V8 {
+            return None;
+        }
+        let mut top = self.members.clone();
+        top.sort_by(|a, b| b.devices.cmp(&a.devices).then_with(|| a.name.cmp(&b.name)));
+        let top: Vec<String> = top.iter().take(5).map(|m| format!("{} ({})", m.name, m.devices)).collect();
+        let mut with = Vec::new();
+        if self.own_other_devices > 0 {
+            with.push(format!("your {} other device(s)", self.own_other_devices));
+        }
+        if include_self {
+            with.push("your own copy".to_string());
+        }
+        let count = if with.is_empty() {
+            format!(", that is {total} recipients")
+        } else {
+            format!("; with {} that makes {total} recipients", with.join(" and "))
+        };
+        Some(format!(
+            "The {} group's {} member(s) have {} device(s){count}. One file can go to at most \
+             {MAX_RECIPIENTS_V8} recipients. Nothing was sent. Send to two smaller groups, or ask the \
+             administrator to split the group. Members with the most devices: {}.",
+            self.group.name,
+            self.members.len(),
+            self.member_devices(),
+            top.join(", ")
+        ))
+    }
+}
+
+/// 3e-2: egy csoport a választóban: „név: N tag, M eszköz” (a mostani könyvtár szerint, a küldő
+/// saját eszközei nélkül).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupSummary {
+    pub id: String,
+    pub name: String,
+    pub members: usize,
+    pub devices: usize,
+}
+
+/// 3e-2: a csoportok összesítése a választóhoz (a könyvtárat egyszer ellenőrzi). Nincs érvényes
+/// lista vagy könyvtár: üres.
+pub fn org_group_summaries(device_dir: &Path) -> Vec<GroupSummary> {
+    let Ok(Some(state)) = load_org_state(device_dir) else { return Vec::new() };
+    let Some(stored) = &state.groups else { return Vec::new() };
+    let Ok(Some(v)) = verify_cached_snapshot(device_dir, &state, now_secs()) else { return Vec::new() };
+    let own_staff = state.own_cert.as_ref().map(|c| c.staff_id.as_str());
+    stored
+        .groups
+        .iter()
+        .map(|g| GroupSummary {
+            id: g.id.clone(),
+            name: g.name.clone(),
+            members: g.members.len(),
+            devices: v
+                .certs
+                .iter()
+                .filter(|c| Some(c.staff_id.as_str()) != own_staff && g.members.contains(&c.staff_id))
+                .count(),
+        })
+        .collect()
+}
+
+/// A cégkönyvtár eszközei névjegyként (a címkében több eszköznél az eszköz sorszáma). A szinkron és
+/// a csoport-feloldás ugyanezt használja.
+fn org_entries(v: &crate::org::VerifiedSnapshot, profile: &ServerProfile) -> Vec<OrgContact> {
+    let mut certs: Vec<&crate::org::OrgCert> = v.certs.iter().collect();
+    certs.sort_by_key(|c| (c.staff_id.clone(), c.serial));
+    let mut per_staff: HashMap<&str, usize> = HashMap::new();
+    for c in &certs {
+        *per_staff.entry(c.staff_id.as_str()).or_default() += 1;
+    }
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    certs
+        .iter()
+        .map(|c| {
+            let k = seen.entry(c.staff_id.as_str()).or_default();
+            *k += 1;
+            let label = if per_staff[c.staff_id.as_str()] > 1 {
+                format!("{} (device {})", c.display_name, k)
+            } else {
+                c.display_name.clone()
+            };
+            OrgContact {
+                fingerprint: c.fingerprint.clone(),
+                label,
+                bundle: c.bundle.clone(),
+                mailbox: MailboxRef {
+                    addr: profile.addr.clone(),
+                    pins: profile.pins.clone(),
+                    mailbox_id: c.device_id.clone(),
+                    upload_token_b64: MEMBER_TOKEN.to_string(),
+                    member: true,
+                },
+            }
+        })
+        .collect()
+}
+
+/// A visszavonás oka olvasható alakban.
+fn withdrawn_reason(reason: &str) -> &'static str {
+    match reason {
+        "disabled" => "disabled",
+        "removed" => "removed from the company",
+        "revoked" => "device revoked",
+        "key-changed" => "device key changed, waiting for approval",
+        "superseded" => "replaced",
+        _ => "removed from the company directory",
+    }
+}
+
+/// 3e-2: egy csoport címzettkörének feloldása (6.4/2). Hiba, ha nincs érvényes csoportlista
+/// (csoportnak ilyenkor nem lehet küldeni), a csoport már nincs a listán, vagy nincs érvényes könyvtár.
+/// A 256-os korlátot a [`GroupResolution::too_many`] mondja meg (a küldés is ellenőrzi).
+pub fn resolve_group(device_dir: &Path, group_id: &str) -> Result<GroupResolution> {
+    let state = load_org_state(device_dir)?.ok_or_else(no_org_error)?;
+    let stored = state.groups.as_ref().ok_or_else(|| {
+        anyhow!(
+            "Your company has no valid group list on this device yet, so you cannot send to a group. \
+             Sending to individual colleagues still works."
+        )
+    })?;
+    let group = crate::org::groups::find_group(&stored.groups, group_id)
+        .filter(|g| g.id == group_id)
+        .ok_or_else(|| anyhow!("This group is no longer in your company's group list. Sync and choose again."))?
+        .clone();
+    let now = now_secs();
+    let v = verify_cached_snapshot(device_dir, &state, now)?
+        .ok_or_else(|| anyhow!("Sync the company directory first."))?;
+    let profile = load_server_profile(device_dir)?
+        .ok_or_else(|| anyhow!("This device is not connected to the company server."))?;
+    let org_id = v.body.org_id.clone();
+    let own_fp = own_identity_fingerprint(device_dir).ok();
+    let own_staff = state.own_cert.as_ref().map(|c| c.staff_id.clone());
+    // Helyben visszavont identitás nem kaphat bejegyzést (fail closed: sérült lista = hiba).
+    let locally_revoked: std::collections::HashSet<String> =
+        list_revocations(device_dir)?.into_iter().map(|r| r.fingerprint).collect();
+    let entries: HashMap<String, OrgContact> =
+        org_entries(&v, &profile).into_iter().map(|e| (e.fingerprint.clone(), e)).collect();
+    let contacts = load_contacts(device_dir).unwrap_or_default();
+    let to_contact = |e: &OrgContact| Contact {
+        fingerprint: e.fingerprint.clone(),
+        label: e.label.clone(),
+        bundle: e.bundle.clone(),
+        verified: false,
+        added_unix: 0,
+        mailbox: Some(e.mailbox.clone()),
+        mailbox_unix: 0,
+        org: Some(org_id.clone()),
+    };
+    let mut res = GroupResolution {
+        group: GroupRefV8 { id: group.id.clone(), name: group.name.clone(), groups_version: state.groups_version },
+        directory_version: v.body.version,
+        members: Vec::new(),
+        recipients: Vec::new(),
+        own_other_devices: 0,
+        skipped: Vec::new(),
+        sender_is_member: own_staff.as_ref().map(|s| group.members.contains(s)).unwrap_or(false),
+        stale: state.stale(now) || now.saturating_sub(stored.issued_unix) > state.directory_max_age_secs(),
+    };
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for m in &group.members {
+        if Some(m) == own_staff.as_ref() {
+            continue;
+        }
+        let certs: Vec<&crate::org::OrgCert> = v.certs.iter().filter(|c| &c.staff_id == m).collect();
+        // A tag neve: a tanúsítványból; ha nincs, egy visszavont eszközének névjegyéből.
+        let revs: Vec<&crate::org::RevokedCert> = v.body.revocations.iter().filter(|r| &r.staff_id == m).collect();
+        let name = certs.first().map(|c| c.display_name.clone()).or_else(|| {
+            revs.iter().find_map(|r| contacts.iter().find(|c| c.fingerprint == r.fingerprint)).map(|c| {
+                let l = c.label.as_str();
+                l.rfind(" (device ").filter(|_| l.ends_with(')')).map(|i| l[..i].to_string()).unwrap_or_else(|| l.to_string())
+            })
+        });
+        let name = name.unwrap_or_else(|| format!("unknown employee {}", &m[..8.min(m.len())]));
+        if certs.is_empty() {
+            let reason = revs.iter().max_by_key(|r| r.revoked_unix).map(|r| withdrawn_reason(&r.reason)).unwrap_or("no approved device");
+            res.skipped.push(format!("{name} ({reason})"));
+            continue;
+        }
+        let mut devices = 0;
+        for c in certs {
+            if Some(&c.fingerprint) == own_fp.as_ref() {
+                continue;
+            }
+            let Some(e) = entries.get(&c.fingerprint) else { continue };
+            if locally_revoked.contains(&c.fingerprint) {
+                res.skipped.push(format!("{} (key revoked by its owner)", e.label));
+                continue;
+            }
+            if seen.insert(c.fingerprint.clone()) {
+                res.recipients.push(to_contact(e));
+                devices += 1;
+            }
+        }
+        if devices > 0 {
+            res.members.push(GroupMember { name, devices });
+        }
+    }
+    // A küldő többi eszköze (hogy ott is olvasható legyen), mint az egyéni küldésnél.
+    if let Some(own) = &own_staff {
+        for c in v.certs.iter().filter(|c| &c.staff_id == own && Some(&c.fingerprint) != own_fp.as_ref()) {
+            if locally_revoked.contains(&c.fingerprint) {
+                continue;
+            }
+            if let Some(e) = entries.get(&c.fingerprint) {
+                if seen.insert(c.fingerprint.clone()) {
+                    res.recipients.push(to_contact(e));
+                    res.own_other_devices += 1;
+                }
+            }
+        }
+    }
+    Ok(res)
 }
 
 /// Név szerinti keresés (kis- és nagybetű nem számít, részszó is jó).
@@ -3535,7 +4165,7 @@ mod phase2_tests {
         write_file_atomic(&org_file(&anna), &v1).unwrap();
         crate::sharing::write_seal(&anna.join(ORG_SEAL_FILE), ORG_SEAL_DOMAIN, &v1).unwrap();
         let migrated = load_org_state(&anna).unwrap().unwrap();
-        assert_eq!((migrated.version, migrated.policy_version, migrated.policy.is_none()), (2, 0, true));
+        assert_eq!((migrated.version, migrated.policy_version, migrated.policy.is_none()), (3, 0, true));
         // ellentmondásos állapot (változat házirend nélkül): sérült
         let mut bad = serde_json::to_value(&migrated).unwrap();
         bad["policy_version"] = 5.into();
@@ -3703,6 +4333,334 @@ mod phase2_tests {
         generate_device_identity(&dev, PW).unwrap();
         let p = connect_with_server_code(&dev, &code).unwrap();
         (dev, p)
+    }
+
+    /// 3e-2: a csoportlista a kliensen (szinkron, hibák, elavulás, `org.json` 2 → 3), a címzettkör
+    /// feloldása (letiltott tag kimarad, a saját többi eszköz bent van), a küldés előkulcsokkal egy
+    /// kapcsolaton, és a 6.4 négy esete: a küldés a feloldáskor rögzített körnek megy.
+    #[test]
+    fn org_groups_client_sync_resolution_and_membership_changes_with_real_keystore() {
+        use crate::org::groups::{self as gr, OrgGroup};
+        use crate::server::org as sorg;
+        use crate::server::staff;
+        let _g = KEYSTORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !keystore_available() {
+            return;
+        }
+        let env = Env::new(|s| s.max_connections_per_ip = 64);
+        let data = env.data.clone();
+        let root = tempfile::tempdir().unwrap();
+        let org_fp = sorg::init_org(&data, ORG_PW).unwrap();
+        let mut ids = HashMap::new();
+        let mut devs = HashMap::new();
+        for (tag, name) in [("anna", "Kiss Anna"), ("bela", "Nagy Béla"), ("cili", "Szabó Cili"), ("dora", "Tóth Dóra")] {
+            let (v, code) = staff::add_staff(&data, name, 3600).unwrap();
+            ids.insert(tag, v.id.clone());
+            devs.insert(tag, join(&env, root.path(), tag, &code));
+        }
+        let code2 = staff::issue_code(&data, &ids["anna"], 3600).unwrap();
+        devs.insert("anna2", join(&env, root.path(), "anna2", &code2));
+        for (dev, p) in devs.values() {
+            let fp = submit_org_identity(dev, PW).unwrap();
+            sorg::approve_device(&data, ORG_PW, &p.mailbox_id, &fp).unwrap();
+            crate::ensure_signing_keys(dev, PW).unwrap();
+        }
+        sorg::publish_directory(&data, ORG_PW).unwrap();
+        let dev = |t: &str| devs[t].0.clone();
+        let anna = dev("anna");
+        let publish = |groups: Vec<OrgGroup>| sorg::publish_groups_with(&data, sorg::OrgKeySource::Server, ORG_PW, groups).unwrap().version;
+        let id = |t: &str| ids[t].clone();
+
+        // ── még nincs csoportlista: csoportnak nem lehet küldeni ──
+        let r = sync_org_directory(&anna).unwrap();
+        assert_eq!(r.groups, Ok(GroupsSyncReport { supported: true, changed: false, version: 0 }));
+        assert!(!load_org_groups(&anna).available);
+        let e = format!("{:#}", resolve_group(&anna, &random_hex_id()).unwrap_err());
+        assert!(e.contains("no valid group list"), "{e}");
+
+        // ── kiadás és szinkron ──
+        let fin = OrgGroup { id: random_hex_id(), name: "Pénzügy".into(), members: vec![id("anna"), id("bela"), id("cili"), id("dora")] };
+        let jog = OrgGroup { id: random_hex_id(), name: "Jog".into(), members: vec![id("cili")] };
+        let g1 = publish(vec![fin.clone(), jog.clone()]);
+        let g1_bytes = fs::read(data.join("groups.json")).unwrap();
+        let r = sync_org_directory(&anna).unwrap();
+        assert_eq!(r.groups, Ok(GroupsSyncReport { supported: true, changed: true, version: g1 }));
+        let view = load_org_groups(&anna);
+        assert!(view.available && !view.stale && view.fault.is_none());
+        assert_eq!((view.version, view.groups.len()), (g1, 2));
+        // a változatlan lista újra: nincs változás
+        assert_eq!(sync_org_directory(&anna).unwrap().groups, Ok(GroupsSyncReport { supported: true, changed: false, version: g1 }));
+
+        // ── feloldás: tagok, a saját másik eszköz, a változatok ──
+        let st = load_org_state(&anna).unwrap().unwrap();
+        let res = resolve_group(&anna, &fin.id).unwrap();
+        let names: Vec<(String, usize)> = res.members.iter().map(|m| (m.name.clone(), m.devices)).collect();
+        assert_eq!(names, vec![("Nagy Béla".into(), 1), ("Szabó Cili".into(), 1), ("Tóth Dóra".into(), 1)]);
+        assert_eq!((res.own_other_devices, res.recipients.len(), res.sender_is_member), (1, 4, true));
+        assert_eq!((res.group.groups_version, res.directory_version), (g1, st.snapshot_version));
+        assert!(res.skipped.is_empty() && !res.stale && res.too_many(true).is_none());
+        assert!(res.recipients.iter().all(|c| c.mailbox.as_ref().map(|m| m.member).unwrap_or(false)));
+        assert!(format!("{:#}", resolve_group(&anna, &random_hex_id()).unwrap_err()).contains("no longer in your company"));
+
+        // ── letiltott tag: kimarad, név és ok szerint ──
+        staff::set_disabled(&data, &id("dora"), true).unwrap();
+        sorg::publish_directory(&data, ORG_PW).unwrap();
+        sync_org_directory(&anna).unwrap();
+        let res = resolve_group(&anna, &fin.id).unwrap();
+        assert_eq!(res.skipped, vec!["Tóth Dóra (disabled)".to_string()]);
+        assert_eq!(res.recipients.len(), 3);
+        assert!(res.group.groups_version > g1, "the directory re-sign re-signed the group list too");
+
+        // ── előre-titkos küldés: az előkulcsok egy kapcsolaton jönnek, mindenki előkulcsot kap ──
+        for t in ["bela", "cili", "anna2"] {
+            replenish_prekeys(&dev(t), PW).unwrap();
+        }
+        let before: Vec<usize> = ["bela", "cili"].iter().map(|t| Inbox::open(&dev(t)).unwrap().prekey_count().unwrap()).collect();
+        let tmp = tempfile::tempdir().unwrap();
+        let input = tmp.path().join("report.txt");
+        fs::write(&input, b"quarterly numbers").unwrap();
+        let send = |res: &GroupResolution, fs: ForwardSecrecy| {
+            send_to_group_with(&input, &anna, Credential::Password(PW), res, false, "Anna", false, fs, &mut |_, _, _| {}, &nocancel())
+                .unwrap()
+        };
+        let rep = send(&res, ForwardSecrecy::Required);
+        assert_eq!(rep.deliveries.len(), 3, "{rep:?}");
+        assert!(rep.deliveries.iter().all(|d| d.result.is_ok() && d.forward_secret), "{rep:?}");
+        assert_eq!(rep.skipped_members, vec!["Tóth Dóra (disabled)".to_string()]);
+        let after: Vec<usize> = ["bela", "cili"].iter().map(|t| Inbox::open(&dev(t)).unwrap().prekey_count().unwrap()).collect();
+        assert_eq!(after, before.iter().map(|n| n - 1).collect::<Vec<_>>());
+        let delivered_to = |rep: &SendReport| -> Vec<String> {
+            let mut v: Vec<String> = rep.deliveries.iter().filter(|d| d.result.is_ok()).map(|d| d.contact_label.clone()).collect();
+            v.sort();
+            v
+        };
+
+        // ── 6.4/1: akit a feloldás után letiltottak: a feltöltése elbukik, a jelentésben hiba ──
+        let res = resolve_group(&anna, &fin.id).unwrap();
+        staff::set_disabled(&data, &id("bela"), true).unwrap();
+        let rep = send(&res, ForwardSecrecy::Off);
+        let bela_d = rep.deliveries.iter().find(|d| d.contact_label == "Nagy Béla").unwrap();
+        assert!(bela_d.result.is_err(), "{rep:?}");
+        assert!(rep.local_copy.is_some(), "a failed delivery keeps the encrypted copy next to the input");
+        assert!(delivered_to(&rep).contains(&"Szabó Cili".to_string()));
+        staff::set_disabled(&data, &id("bela"), false).unwrap();
+
+        // ── 6.4/2: akit közben kivettek a csoportból, de aktív: megkapja (a fájl már rá is készült) ──
+        let res = resolve_group(&anna, &fin.id).unwrap();
+        let mut fin2 = fin.clone();
+        fin2.members.retain(|m| *m != id("cili"));
+        publish(vec![fin2.clone(), jog.clone()]);
+        sync_org_directory(&anna).unwrap(); // a háttérszinkron közben új listát hoz
+        let rep = send(&res, ForwardSecrecy::Off);
+        assert!(delivered_to(&rep).contains(&"Szabó Cili".to_string()), "{rep:?}");
+        assert!(!resolve_group(&anna, &fin.id).unwrap().recipients.iter().any(|c| c.label == "Szabó Cili"));
+
+        // ── 6.4/3: akit közben felvettek: nem kapja meg; egy új feloldás már tartalmazza ──
+        let res = resolve_group(&anna, &fin.id).unwrap();
+        let (v, code_e) = staff::add_staff(&data, "Varga Erik", 3600).unwrap();
+        let (erik, pe) = join(&env, root.path(), "erik", &code_e);
+        let fp = submit_org_identity(&erik, PW).unwrap();
+        sorg::approve_device(&data, ORG_PW, &pe.mailbox_id, &fp).unwrap();
+        let mut fin3 = fin2.clone();
+        fin3.members.push(v.id.clone());
+        publish(vec![fin3, jog.clone()]);
+        sync_org_directory(&anna).unwrap();
+        let rep = send(&res, ForwardSecrecy::Off);
+        assert!(!rep.deliveries.iter().any(|d| d.contact_label == "Varga Erik"), "{rep:?}");
+        assert_eq!(Inbox::open(&erik).unwrap().list().unwrap().len(), 0);
+        let fresh = resolve_group(&anna, &fin.id).unwrap();
+        assert!(fresh.recipients.iter().any(|c| c.label == "Varga Erik"));
+        assert!(fresh.group.groups_version > res.group.groups_version && fresh.directory_version > res.directory_version);
+
+        // ── a cég fájlméret-korlátja a titkosítás ELŐTT: semmi nem készül, semmi nem megy fel ──
+        let mut pol = crate::org::policy::PolicySettings::initial();
+        pol.max_file_mb = 1;
+        sorg::publish_policy_with(&data, sorg::OrgKeySource::Server, ORG_PW, pol).unwrap();
+        sync_org_directory(&anna).unwrap();
+        let big = tmp.path().join("big.bin");
+        fs::write(&big, vec![7u8; 3 << 19]).unwrap();
+        let inbox_count = |t: &str| Inbox::open(&dev(t)).unwrap().list().unwrap().len();
+        let before_b = inbox_count("bela");
+        let res = resolve_group(&anna, &fin.id).unwrap();
+        let e = format!(
+            "{:#}",
+            send_to_group_with(&big, &anna, Credential::Password(PW), &res, false, "Anna", false, ForwardSecrecy::Off, &mut |_, _, _| {}, &nocancel())
+                .unwrap_err()
+        );
+        assert!(e.contains("limit of 1 MB") && e.contains("Nothing was encrypted or sent"), "{e}");
+        assert_eq!(inbox_count("bela"), before_b);
+        let names: Vec<String> = fs::read_dir(tmp.path()).unwrap().map(|f| f.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert!(!names.iter().any(|n| n.starts_with("big") && n != "big.bin"), "{names:?}");
+        assert!(big.exists());
+
+        // ── rosszindulatú szerver: régebbi, ugyanaz a változat más tartalommal, idegen kulcs, újabb formátum ──
+        let now = now_secs();
+        let mut st = load_org_state(&anna).unwrap().unwrap();
+        let accepted = st.groups.clone();
+        let e = format!("{:#}", accept_fetched_groups(&anna, &mut st, &g1_bytes, Some(g1), now).unwrap_err());
+        assert!(e.contains("older") && e.contains("stays in use"), "{e}");
+        let signer = {
+            let f: crate::org::OrgKeyFile = serde_json::from_slice(&fs::read(data.join("org.key.json")).unwrap()).unwrap();
+            crate::org::unlock_org_key(&f, ORG_PW).unwrap()
+        };
+        let gv = st.groups_version;
+        let same_v = gr::sign_groups(&signer, &gr::new_groups_body(&org_fp, gv, now, vec![jog.clone()])).unwrap();
+        let e = format!("{:#}", accept_fetched_groups(&anna, &mut st, &same_v, Some(gv), now).unwrap_err());
+        assert!(e.contains("under the version already accepted"), "{e}");
+        let higher = gr::sign_groups(&signer, &gr::new_groups_body(&org_fp, gv + 5, now, vec![jog.clone()])).unwrap();
+        assert!(accept_fetched_groups(&anna, &mut st, &higher, Some(gv + 6), now).is_err(), "announced mismatch");
+        let evil = crate::org::unlock_org_key(&crate::org::create_org_key(ORG_PW).unwrap(), ORG_PW).unwrap();
+        let forged = gr::sign_groups(&evil, &gr::new_groups_body(&org_fp, gv + 100, now, vec![jog.clone()])).unwrap();
+        assert!(accept_fetched_groups(&anna, &mut st, &forged, Some(gv + 100), now).is_err());
+        let st_now = load_org_state(&anna).unwrap().unwrap();
+        assert_eq!(st_now.groups, accepted, "the last valid list stays");
+        assert!(st_now.groups_fault.is_some());
+        assert!(load_org_groups(&anna).fault.is_some() && load_org_groups(&anna).available);
+        // a hamis lista a szerveren: Anna az utolsó érvényeset tartja, Béla (még soha nem kapott érvényeset) nem küldhet csoportnak
+        fs::write(data.join("groups.json"), &forged).unwrap();
+        let r = sync_org_directory(&anna).unwrap();
+        assert!(r.groups.as_ref().unwrap_err().contains("stays in use"), "{:?}", r.groups);
+        assert!(resolve_group(&anna, &fin.id).is_ok());
+        let r = sync_org_directory(&dev("bela")).unwrap();
+        assert!(r.groups.as_ref().unwrap_err().contains("not possible until"), "{:?}", r.groups);
+        let vb = load_org_groups(&dev("bela"));
+        assert!(!vb.available && vb.fault.is_some());
+        assert!(resolve_group(&dev("bela"), &fin.id).is_err());
+        // jó lista után a hiba eltűnik
+        publish(vec![fin.clone(), jog.clone()]);
+        let r = sync_org_directory(&dev("bela")).unwrap();
+        assert!(r.groups.as_ref().unwrap().changed);
+        assert!(load_org_groups(&dev("bela")).fault.is_none());
+
+        // ── elavulás: figyelmeztetés (a feloldás is jelzi), elutasítás nincs ──
+        let mut st = load_org_state(&anna).unwrap().unwrap();
+        sync_org_directory(&anna).unwrap();
+        st = load_org_state(&anna).unwrap().unwrap_or(st);
+        if let Some(g) = st.groups.as_mut() {
+            g.issued_unix = now - 40 * 24 * 3600;
+        }
+        save_org_state(&anna, &st).unwrap();
+        assert!(load_org_groups(&anna).stale);
+        assert!(resolve_group(&anna, &fin.id).unwrap().stale);
+
+        // ── org.json 2 → 3 (egyirányú), és az ellentmondásos 3-as állapot sérült ──
+        let mut v2 = serde_json::to_value(load_org_state(&anna).unwrap().unwrap()).unwrap();
+        v2["version"] = 2.into();
+        for k in ["groups_version", "groups", "groups_fault"] {
+            v2.as_object_mut().unwrap().remove(k);
+        }
+        let write = |v: &serde_json::Value| {
+            let b = serde_json::to_vec_pretty(v).unwrap();
+            write_file_atomic(&org_file(&anna), &b).unwrap();
+            crate::sharing::write_seal(&anna.join(ORG_SEAL_FILE), ORG_SEAL_DOMAIN, &b).unwrap();
+        };
+        write(&v2);
+        let m = load_org_state(&anna).unwrap().unwrap();
+        assert_eq!((m.version, m.groups_version, m.groups.is_none()), (3, 0, true));
+        let mut bad = serde_json::to_value(&m).unwrap();
+        bad["groups_version"] = 9.into();
+        write(&bad);
+        assert!(load_org_state(&anna).is_err());
+        save_org_state(&anna, &m).unwrap();
+        let _ = pe;
+    }
+
+    /// Letiltott dolgozó és visszavont eszköz egy 67 címzettesnek indított (v8) küldésben: egy korábbi, elavult
+    /// névjegylistából is a címzettek közé kerülhetnek, de bejegyzést nem kapnak, feltöltést sem, a
+    /// jelentés név és ok szerint mutatja őket, és az eredeti megmarad.
+    #[test]
+    fn withdrawn_company_recipients_get_no_v8_entry_with_real_keystore() {
+        use crate::server::org as sorg;
+        use crate::server::staff;
+        use crate::sharing::{decrypt_v6, SenderPolicy};
+        let _g = KEYSTORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !keystore_available() {
+            return;
+        }
+        let env = Env::new(|_| {});
+        let data = env.data.clone();
+        let root = tempfile::tempdir().unwrap();
+        sorg::init_org(&data, ORG_PW).unwrap();
+        let mut devs = Vec::new();
+        for name in ["Kiss Anna", "Nagy Béla", "Szabó Cili", "Tóth Dóra"] {
+            let (_, code) = staff::add_staff(&data, name, 3600).unwrap();
+            let (dev, p) = join(&env, root.path(), &name.replace(' ', "_"), &code);
+            let fp = submit_org_identity(&dev, PW).unwrap();
+            sorg::approve_device(&data, ORG_PW, &p.mailbox_id, &fp).unwrap();
+            devs.push((dev, p));
+        }
+        let (anna, bela, cili, dora) = (&devs[0].0, &devs[1].0, &devs[2].0, &devs[3].0);
+        sync_org_directory(anna).unwrap();
+        // Az elavult lista: Béla, Cili és Dóra még tagsági postaládával.
+        let stale_list = load_contacts(anna).unwrap();
+        assert_eq!(stale_list.len(), 3);
+        assert!(stale_list.iter().all(|c| c.mailbox.is_some()));
+        assert!(org_withdrawn_fingerprints(anna).is_empty());
+
+        // Béla letiltva, Dóra eszköze visszavonva; Anna szinkronizál.
+        let bela_id = staff::find_staff(&data, "Béla").unwrap().id;
+        staff::set_disabled(&data, &bela_id, true).unwrap();
+        sorg::publish_directory(&data, ORG_PW).unwrap();
+        sorg::revoke_device(&data, ORG_PW, &devs[3].1.mailbox_id).unwrap();
+        sync_org_directory(anna).unwrap();
+        let withdrawn = org_withdrawn_fingerprints(anna);
+        assert_eq!(withdrawn.get(&own_identity_fingerprint(bela).unwrap()).map(String::as_str), Some("disabled"));
+        assert_eq!(withdrawn.get(&own_identity_fingerprint(dora).unwrap()).map(String::as_str), Some("revoked"));
+        assert!(!withdrawn.contains_key(&own_identity_fingerprint(cili).unwrap()));
+
+        // 64 személyes névjegy postaláda nélkül + az elavult lista 3 kollégája = 67 címzett; a 2 visszavont
+        // kiszűrése után 65 marad, ez v8.
+        let mut to: Vec<Contact> = (0..64)
+            .map(|i| {
+                let (b, _) = fake_identity();
+                Contact {
+                    fingerprint: b.fingerprint().unwrap(),
+                    label: format!("friend {i}"),
+                    bundle: b,
+                    verified: false,
+                    added_unix: 0,
+                    mailbox: None,
+                    mailbox_unix: 0,
+                    org: None,
+                }
+            })
+            .collect();
+        to.extend(stale_list.iter().cloned());
+        let tmp = tempfile::tempdir().unwrap();
+        let input = tmp.path().join("budget.xlsx");
+        fs::write(&input, b"numbers for everyone").unwrap();
+        let rep = send_via_server_opts(&input, anna, PW, &to, false, "Anna", true, ForwardSecrecy::Off, &mut |_, _, _| {}, &nocancel())
+            .unwrap();
+        let mut skipped = rep.skipped_withdrawn.clone();
+        skipped.sort();
+        assert_eq!(skipped, ["Nagy Béla (disabled)", "Tóth Dóra (revoked)"], "{rep:?}");
+        assert_eq!(rep.deliveries.len(), 1, "only Cili gets an upload: {rep:?}");
+        assert!(rep.deliveries[0].result.is_ok() && rep.deliveries[0].contact_label.contains("Cili"));
+        assert_eq!(rep.without_mailbox.len(), 64);
+        assert!(input.exists() && !rep.original_deleted, "the original stays when a recipient was withdrawn");
+        assert_eq!(Inbox::open(cili).unwrap().list().unwrap().len(), 1);
+        assert_eq!(Inbox::open(dora).unwrap().list().unwrap().len(), 0);
+        // A megőrzött másolat v8, 65 bejegyzéssel: Béla és Dóra nincs benne.
+        let copy = rep.local_copy.clone().unwrap();
+        assert_eq!(crate::sharing::peek_file_version(&copy).unwrap(), 8);
+        // n (u16) a fejléc 14. bájtjánál; a fejléc a fájl 13. bájtjánál kezdődik (MAGIC 8 + verzió 1 + H 4).
+        let bytes = fs::read(&copy).unwrap();
+        assert_eq!(u16::from_be_bytes([bytes[13 + 14], bytes[13 + 15]]), 65);
+        for (who, dev) in [("Béla", bela), ("Dóra", dora)] {
+            let e = format!("{:#}", decrypt_v6(&copy, dev, PW, SenderPolicy::AcceptUnknown).unwrap_err());
+            assert!(e.contains("not addressed to this identity"), "{who}: {e}");
+        }
+        let o = decrypt_v6(&copy, cili, PW, SenderPolicy::AcceptUnknown).unwrap();
+        assert_eq!(fs::read(&o.path).unwrap(), b"numbers for everyone");
+
+        // Ha csak visszavont címzett maradna: semmi nem titkosítódik, és a hiba megnevezi őket.
+        let only: Vec<Contact> = stale_list.iter().filter(|c| c.label.contains("Béla")).cloned().collect();
+        let e = format!(
+            "{:#}",
+            send_via_server_opts(&input, anna, PW, &only, false, "Anna", false, ForwardSecrecy::Off, &mut |_, _, _| {}, &nocancel())
+                .unwrap_err()
+        );
+        assert!(e.contains("Nothing was sent") && e.contains("Nagy Béla (disabled)"), "{e}");
     }
 
     #[test]
@@ -4147,6 +5105,19 @@ mod phase2_tests {
     mod admin3d {
         include!("mailbox_admin_tests.rs");
         include!("mailbox_admin2_tests.rs");
+        // 3e-2: csoportlista a szerveren (helyben és távolról), `GroupsGet`, `FetchPrekeys`.
+        include!("mailbox_groups_tests.rs");
+        // 3f-2a: távoli import (protokoll, szerver, kliens meghajtó felület nélkül).
+        mod import {
+            use super::*;
+            use crate::mailbox::remote_admin::{
+                import_journal_path, ImportCodeReason, RemoteAdmin,
+            };
+            include!("mailbox_import_tests.rs");
+            // 3f-2b: a távoli panel importja végponttól végpontig.
+            #[cfg(feature = "gui")]
+            include!("mailbox_import_panel_tests.rs");
+        }
 
         /// 3d-3: a távoli admin panel végponttól végpontig.
         #[cfg(feature = "gui")]

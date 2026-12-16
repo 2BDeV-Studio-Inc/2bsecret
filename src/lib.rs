@@ -61,6 +61,9 @@ pub mod server;
 pub mod staff_ui;
 #[cfg(feature = "gui")]
 pub mod remote_admin_ui;
+/// 3f-2b: CSV-import, a két admin panel közös felülete.
+#[cfg(feature = "gui")]
+pub(crate) mod import_ui;
 // Vállalati mód, 2. fázis: cégkulcs, cégkönyvtár.
 pub mod org;
 pub mod totp;
@@ -2304,7 +2307,7 @@ pub fn decrypt_on_this_device_with(
     // a biztonságos alapértelmezés (csak ismert névjegytől fogad el fájlt) él;
     // az ismeretlen feladó kezelését a hívó a `decrypt_v6` közvetlen hívásával
     // tudja másképp megoldani.
-    if matches!(peek_file_version(input)?, 6 | 7) {
+    if matches!(peek_file_version(input)?, 6..=8) {
         return decrypt_v6_with(input, device_dir, cred, SenderPolicy::ContactsOnly)
             .map(|outcome| outcome.path);
     }
@@ -2350,11 +2353,11 @@ pub fn decrypt_on_this_device_with(
     let mut version_buf = [0u8; 1];
     fin.read_exact(&mut version_buf)?;
     let file_version = version_buf[0];
-    if file_version > 7 {
-        // Újabb formátum (a v8 a 0.9.0-tól, 64-nél több címzettnél): a felhasználónak frissítenie kell.
+    if file_version > 8 {
+        // Újabb formátum, mint amit ez a verzió ismer (a v8-at a fenti 6..=8 ág már elvitte): frissíteni kell.
         return Err(anyhow!(
             "This file uses a newer format (v{file_version}) than 2BSecret {} can open. Update 2BSecret to the \
-             latest version to open it (files for more than 64 recipients need 0.9.0 or newer).",
+             latest version to open it.",
             env!("CARGO_PKG_VERSION")
         ));
     }
@@ -2785,8 +2788,8 @@ mod phase0_tests {
         assert_eq!(ok, Some(42));
     }
 
-    /// Egy újabb (7 fölötti) formátumú fájlnál a régi olvasó a frissítést kéri, kimeneti fájl nélkül;
-    /// a 3 alatti verziók szövege változatlan.
+    /// Egy újabb (8 fölötti) formátumú fájlnál az olvasó a frissítést kéri, kimeneti fájl nélkül; a 3 alatti
+    /// verziók szövege változatlan. (A 0.8.6-ban 7 fölött; a v8-at a 0.9.0 már olvassa.)
     #[test]
     fn newer_file_versions_ask_for_an_update() {
         let _g = KEYSTORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2798,7 +2801,7 @@ mod phase0_tests {
         generate_device_identity(&dev, GOOD_PASSWORD).unwrap();
         let files = root.path().join("files");
         fs::create_dir_all(&files).unwrap();
-        for v in [8u8, 9, 255] {
+        for v in [9u8, 255] {
             let p = files.join(format!("v{v}.2brecip"));
             let mut bytes = MAGIC.to_vec();
             bytes.push(v);
@@ -2806,7 +2809,7 @@ mod phase0_tests {
             fs::write(&p, &bytes).unwrap();
             let e = format!("{:#}", decrypt_on_this_device(&p, &dev, GOOD_PASSWORD).unwrap_err());
             assert!(e.contains(&format!("newer format (v{v})")), "{e}");
-            assert!(e.contains("Update 2BSecret") && e.contains("0.9.0 or newer"), "{e}");
+            assert!(e.contains("Update 2BSecret") && e.contains("latest version"), "{e}");
             assert!(e.contains(env!("CARGO_PKG_VERSION")), "{e}");
         }
         let p = files.join("v2.2brecip");
@@ -2815,7 +2818,7 @@ mod phase0_tests {
         fs::write(&p, &bytes).unwrap();
         let e = format!("{:#}", decrypt_on_this_device(&p, &dev, GOOD_PASSWORD).unwrap_err());
         assert!(e.contains("Unsupported file version 2; only v3, v4 and v5"), "{e}");
-        assert_eq!(fs::read_dir(&files).unwrap().count(), 4, "no output file was created");
+        assert_eq!(fs::read_dir(&files).unwrap().count(), 3, "no output file was created");
     }
 
     fn own_recipient(device_dir: &Path) -> RecipientPublic {

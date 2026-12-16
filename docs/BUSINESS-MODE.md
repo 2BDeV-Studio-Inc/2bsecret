@@ -28,6 +28,7 @@ Az admin felület és a parancssor ugyanazt a nyilvántartást kezeli, bármikor
 twobsecret-server --dir D staff list
 twobsecret-server --dir D staff add "Kiss Anna" [--hours 72]
 twobsecret-server --dir D staff code anna            # új eszköz
+twobsecret-server --dir D staff import dolgozok.csv  # tömeges felvétel (3f-1, lent); alapból csak ellenőriz
 twobsecret-server --dir D staff disable anna | enable anna
 twobsecret-server --dir D staff remove anna
 ```
@@ -172,6 +173,13 @@ directory…* gombot, és új (`v2`) kóddal csatlakozzon. Aki ezt a kockázatot
   a teljes könyvtárat elutasítja. Hiba esetén a kliens semmit nem változtat. **A szerver visszatarthatja a könyvtárat,
   de nem hamisíthatja.** A visszatartás ellen az elavulás-figyelmeztetés véd.
 * **Tagsági küldés:** a letiltott dolgozó jogai a szerveren azonnal megszűnnek, az újraaláírás előtt is.
+* **Visszavont címzett (2026-12-15):** akit az aláírt könyvtár visszavonási listája tartalmaz (letiltott vagy
+  eltávolított dolgozó, visszavont eszköz), és nincs érvényes tanúsítványa, az a küldésnél kimarad: nem kap
+  bejegyzést a fájlban (v6/v7/v8), és feltöltést sem. Ez akkor is így van, ha egy korábbi névjegylistából került
+  a címzettek közé. A küldési jelentés név és ok szerint mutatja („NOT sent to Nagy Béla (disabled)”), az eredeti
+  fájl ilyenkor nem törlődik, a választóban pedig nem jelölhető ki. Ha senki nem marad, semmi nem titkosítódik.
+  A helyben importált visszavonás (a címzett maga vonta vissza az identitását) ennél szigorúbb: a teljes küldés
+  hibával áll le, és a hiba megnevezi az identitást (`mailbox::org_withdrawn_fingerprints`, `ensure_none_revoked`).
 * **Zero-trust határ:** a [company] jelölés azt jelenti, hogy **a cég adminja** igazolta a kulcsot. Aki a céges
   adminban sem bízik meg, egyeztesse a biztonsági számot is (*[verified]*).
 * A könyvtár neveket tartalmaz: csak aktív dolgozó töltheti le, kívülálló postaláda nem.
@@ -215,7 +223,12 @@ Egy ellopott eszköz (a postaláda-kulcs) önmagában ne legyen elég a szerverh
 kódja is kell. **A TOTP a szerver felé azonosít, a helyi privát kulcsot nem védi**; azt a 3b (PIN) fogja.
 
 ## Bekapcsolás
-* Admin felület: *Require two-factor login* jelölőnégyzet; parancssor: `staff totp require on|off`.
+* Admin felület: *Require two-factor login* jelölőnégyzet; parancssor: `staff totp require on|off [--yes]`.
+* **Figyelmeztetés a régi kliensekről (bekapcsoláskor):** a 0.8.x kliensek ezután nem érik el a postaládájukat, és csak
+  általános hibakódot kapnak (`[totp_required]`); előbb mindenki frissítsen 0.9.0-ra. A parancssor kiírja, és
+  megerősítést kér (terminálon kérdez; nem interaktív bemenetnél `--yes` nélkül hibával áll meg, és nem változik
+  semmi); a helyi panel a jelölőnégyzet után külön megerősítő gombot mutat. A szöveg közös
+  (`server::twofa::OLD_CLIENTS_TOTP_WARNING`). A kikapcsolás nem kérdez. Távoli művelet erre nincs (3d: csak helyben).
 * A kapcsoló egy jelzőfájl (`totp/required`), a futó szerver újraindítás nélkül látja.
 * Kötelező TOTP mellett a **dolgozói** postaládák tulajdonosi műveletei (lista, letöltés, törlés, tokenek, előkulcsok,
   céges műveletek) és a **tagsági feltöltések** csak érvényes TOTP-munkamenettel mennek; addig a szerver
@@ -326,7 +339,7 @@ Minden mező kötelező, tartományellenőrzéssel; ismeretlen mező: elutasít�
 
 | Mező | Érték | Ki kényszeríti | Hatás |
 |---|---|---|---|
-| `allow_guests` | on/off | **szerver** | off: tokenes (vendég) feltöltés, előkulcs-kérés tokennel és új vendégtoken (`AddToken`) `policy_denied` hibával elutasítva, minden kliensverziónál: **a régi (0.8.x) kliensek tokenes feltöltése is azonnal megáll** (a megerősítésnél a parancssor és az admin felület is kiírja). A tagsági (dolgozók közötti) feltöltést nem érinti. Nem számít hibás próbának. |
+| `allow_guests` | on/off | **szerver** | off: tokenes (vendég) feltöltés, előkulcs-kérés tokennel és új vendégtoken (`AddToken`) `policy_denied` hibával elutasítva, minden kliensverziónál: **a régi (0.8.x) kliensek tokenes feltöltése is azonnal megáll**, és csak általános hibakódot kapnak. Kikapcsoláskor a parancssor, a helyi és a távoli panel ugyanazt a figyelmeztetést írja ki (`org::policy::OLD_CLIENTS_GUESTS_WARNING`); a parancssor a szokásos megerősítést kéri (`--yes`), a panelek külön jelölőnégyzetet („I understand: older apps stop sending”), enélkül nincs aláírás, illetve közzététel. A tagsági (dolgozók közötti) feltöltést nem érinti. Nem számít hibás próbának. |
 | `max_file_mb` | 1–16384 | **szerver** | Egy feltöltés legnagyobb mérete. A `config.json` `max_file_bytes` értékénél nem lehet nagyobb (a kisebbik érvényes). |
 | `retention_days` | 1–365 | **szerver** | A kézbesített fájlok megőrzése. A `config.json` `retention_secs` értékénél nem lehet hosszabb (a rövidebbik érvényes). Rövidítéskor a régebbi üzenetek törlődnek (lásd lent). |
 | `totp_every_hours` | 1–72 | **szerver** | A TOTP-munkamenet-jegy élettartama (alapból 12 óra). A `require_totp` kapcsoló továbbra is a `config.json`-ban van. |
@@ -663,3 +676,312 @@ Minden módosítás után a panel frissít (három olvasó kérés), és 60 más
   önmagán; szerepkör; sebességkorlát a tömeges kilépés szövegével; házirend; a kulcs 5 perc után zárol; a szerverre
   visszakerült kulcs → letiltott; member eszközzel semmi.
 
+
+# 3. fázis, 3e-2: csoportok
+
+A dolgozók egy lépésben küldhetnek fájlt egy névvel ellátott csoportnak (pl. „Pénzügy”). A tervet a
+`docs/PHASE3E-V8-PLAN.md` 4d, 4e és 6. része írja le; itt a működés és a kezelés.
+
+## A csoportlista
+
+* `groups.json` a szerver adatkönyvtárában: a cégkulccsal aláírt dokumentum (tartomány `2BSecret-OrgGroups-v1`),
+  saját, **szigorúan növekvő** változattal; a `groups.version` a szerver felső vízjele. Legfeljebb 128 csoport,
+  csoportonként legfeljebb 128 tag (dolgozó-azonosító), a név legfeljebb 64 karakter, kis- és nagybetűre
+  érzéketlenül egyedi. Mérete legfeljebb 1 MiB.
+* A szerver minden könyvtár-újraaláíráskor (jóváhagyás, visszavonás, közzététel, házirend) a csoportlistát is újra
+  aláírja, változatlan tartalommal, új változatszámmal. A közben törölt dolgozók ekkor kikerülnek a tagok közül.
+* A csoport tagjai dolgozók, nem eszközök: a küldés a tag minden érvényes tanúsítványú eszközének megy.
+
+## Kezelés
+
+* Parancssor: `twobsecret-server --dir D org groups` (lista eszközszámmal), `org groups add NÉV`,
+  `org groups rename CSOPORT ÚJNÉV`, `org groups remove CSOPORT`, `org groups add-member CSOPORT DOLGOZÓ…`,
+  `org groups remove-member CSOPORT DOLGOZÓ…`. A
+  dolgozó névvel vagy azonosítóval adható meg. Aláírás előtt kiírja a változásokat és az eszközszámot, `y/N`
+  kérdést tesz fel (`--yes` nélkül), a jelszót bekéri (`--password-file`, `--org-key FILE` is).
+* Helyi panel (`twobsecret-admin --dir`), *Company groups*: lista „név: N tag, M eszköz” formában, szerkesztés
+  (felvétel, átnevezés, törlés, tag hozzáadása és elvétele), aláírás előtti összefoglaló a nevekkel, aláírás az
+  admin jelszóval.
+* Távoli panel (`twobsecret-admin --server`), *Company groups*: a lista gombra töltődik be (a közzététel bemenetével
+  együtt, ami a teljes könyvtárat is hozza), a panel a saját horgonnyal ellenőrzi. Aláírás csak a helyben feloldott
+  cégkulccsal, a közzététel (`AdminPublishGroups`) **magas kockázatú (Ú): minden kéréshez új TOTP-kód**. A hibás
+  kód a munkamenetet is lezárja, ahogy a 3d-3 többi Ú műveleténél.
+* Mindhárom figyelmeztet, ha egy csoport tagjainak 252-nél több eszköze van: a küldő saját eszközeivel együtt a
+  küldés átlépheti a 256 címzettes korlátot, és a program elutasítja.
+
+## Ellenőrzés (fail-closed)
+
+* A szerver csak olyan listát fogad el (helyben és távolról), amelynek minden tagja a `staff.json` dolgozója, és a
+  változata nagyobb a mostaninál. Távolról ezen felül: a cégkulccsal aláírt, egy óránál frissebb. A könyvtár távoli
+  újraaláírásával csak a mostani lista (a törölt dolgozók nélkül) mehet, más tartalom csak `AdminPublishGroups`-szal.
+* A kliens (`GroupsGet { since }`, képesség `groups-v1`) elutasítja a régebbit, az azonos változatút eltérő
+  tartalommal, az idegen kulccsal aláírtat, az ismeretlen mezőjűt és az ismeretlen formátumút. Ilyenkor az utolsó
+  érvényes lista marad, a hiba a Server fülön látszik. Ha még soha nem volt érvényes lista, **csoportnak nem lehet
+  küldeni**; egyéni küldés működik.
+* Elavulás (a könyvtár `max_age_secs` szerint): figyelmeztetés és megerősítés a küldés előtt, elutasítás nincs.
+* `org.json` `version 3` (új mezők: `groups_version`, `groups`, `groups_fault`), a pecsét alatt. A 2-es (és az 1-es)
+  állapotot a program betöltéskor átveszi. **Egyirányú**, mint a 3c-nél.
+
+## Küldés csoportnak
+
+A Files fülön (vállalati módban) a *Send to a company group* rész: csoport kiválasztása, majd *Send selected file to
+the … group…*. A program:
+
+1. szinkronizálja a könyvtárat, a házirendet és a csoportlistát (ha nem sikerül, a helyi állapottal megy tovább, és
+   ezt kiírja);
+2. **egyszer feloldja a címzettkört**: tagok → érvényes tanúsítványú eszközök, + a küldő többi eszköze,
+   ujjlenyomat szerint ismétlés nélkül, a helyben visszavont identitások nélkül. A letiltott, visszavont vagy
+   jóváhagyott eszköz nélküli tagot kihagyja, és név szerint, okkal kiírja;
+3. megerősítést kér: darabszám, kihagyott tagok, a csoportlista és a könyvtár változata, a teljes feltöltési
+   mennyiség (becsült fájlméret × postaládák száma). 1 GiB fölött és elavult listánál külön jelölőnégyzet kell. Ha
+   a cég fájlméret-korlátját (`max_file_mb`) a titkosított fájl átlépné, a küldés nem indul;
+4. **256 címzett fölött nem küld**: a hibaüzenet a valódi számokat mondja (tagok, eszközök, a saját eszközök, összesen)
+   és a legtöbb eszközzel rendelkező tagokat;
+5. egyszer titkosít (64 címzett fölött v8, a csoport nevével és a két változatszámmal a lezárt metaadatban), és
+   postaládánként feltölt. Az előkulcsokat egy kapcsolaton, kötegben kéri le (`FetchPrekeys`, legfeljebb 256).
+
+Ha közben új lista vagy könyvtár érkezik, az a folyamatban lévő küldést nem változtatja meg. Akit közben letiltottak,
+annak a feltöltése elbukik (a jelentésben hiba, a titkosított példány a forrás mellett marad); akit közben kivettek
+a csoportból, de aktív, megkapja; akit közben felvettek, nem kapja meg, és a jelentés név szerint felajánlja az
+újraküldést. Ha egy tag kimaradt, az eredeti fájl akkor sem törlődik, ha a biztonságos törlés be volt kapcsolva.
+
+A címzett a visszafejtés után a „Group: …” sort látja (*as stated by the sender*): a csoportnevet és a változatokat
+a feladó írta alá, a cég nem.
+
+## Előre-titkosság csoportnál
+
+*Preferred* módban az előkulccsal rendelkező eszközök előre-titkos fájlt kapnak, a többiek egy külön, tartós kulcsos
+fájlt (két fájl, nem egy vegyes). *Required* módban az előkulcs nélküli eszköz kimarad, és a jelentés kiírja.
+
+## Régebbi szerver és kliens
+
+* `groups-v1` nélküli szerver: a kliens nem kér csoportlistát, a csoportos küldés nem érhető el. A kötegelt
+  előkulcs-lekérés helyett eszközönként kér.
+* 0.8.x kliens: a v8 fájlt nem nyitja meg (64-nél több címzett), lásd `SECURITY.md`. 64 címzettig a csoportos küldés
+  is v6/v7 fájlt ír, csoportnév nélkül.
+
+---
+
+# 3. fázis, 3f-1: dolgozók felvétele CSV-fájlból (helyben)
+
+Kód: `src/server_staff_import.rs` (`server::staff::csv_import`), tesztek: `src/server_staff_import_tests.rs`,
+fuzz cél: `fuzz/fuzz_targets/csv_import.rs`. Csak helyben, a szerver adatkönyvtárán (CLI); hálózat nincs benne. A
+távoli import (`twobsecret-admin --server`, kötegelt művelet a kvótával) a 3f-2, külön jóváhagyásra
+(`docs/PHASE3E-V8-PLAN.md` 8.3).
+
+```
+twobsecret-server --dir D staff import dolgozok.csv                                # száraz futás (alap)
+twobsecret-server --dir D staff import dolgozok.csv --yes --codes-out kodok.csv [--hours 72]
+twobsecret-server --dir D staff import dolgozok.csv --skip-existing --yes --codes-out kodok-2.csv   # a maradék
+```
+
+## A bemenet
+
+* **Szigorú CSV (RFC 4180):** UTF-8, az elválasztó a vessző, idézőjeles mező `"…"`, benne az idézőjel `""`. A fájl
+  elején a BOM és a CRLF vagy LF sorvég elfogadott. Hiba: nem UTF-8 fájl (a sorszámmal), magányos CR, idézőjel egy
+  nem idézőjellel kezdődő mezőben, szöveg a záró idézőjel után, lezáratlan idézőjel, a fejléctől eltérő mezőszám.
+  A pontosvessző nem elválasztó (egy `name;group` fejléc ismeretlen oszlop).
+* **Egyetlen oszlop: `name`** (a fejléc kis- és nagybetűje nem számít). Minden más oszlop hiba. A **`role` oszlop
+  külön hibát ad**: CSV-ből mindenki `member` lesz; admint csak a `staff role NAME admin` tehet valakiből (magas
+  kockázatú, egyenként).
+* **Név:** ugyanaz a szabály, mint a `staff add`-nál (a szélek levágása után 1–64 karakter, nincs vezérlőkarakter),
+  és ezen felül **nincs láthatatlan formázó karakter** (irányváltó jelek, nulla szélességű jelek, lágy kötőjel). Üres
+  sor = üres név = hiba. Ismétlődés kis- és nagybetűre érzéketlenül: a fájlon belül (melyik sor ismétli melyiket) és a
+  meglévő dolgozókkal szemben.
+* **Korlátok:** legfeljebb **1 MiB** és **1000 adatsor**. Egy legális sor legfeljebb kb. 260 bájt (64 karakter × 4
+  bájt, idézőjelek, sorvég), 1000 sor tehát kb. 260 KiB: az 1 MiB a szóközzel kitöltött exportoknak is bőven elég,
+  és a memóriában tartás is olcsó. A sorkorlát a `MAX_STAFF` (500) kétszerese: egy túl nagy fájlnál az előnézet még
+  pontosan megmondja, hány sorral több, mint amennyi befér (és ilyenkor semmi nem jön létre). Egy nyers mező legfeljebb
+  1024 bájt. A CLI a fájlból is legfeljebb 1 MiB + 1 bájtot olvas be.
+
+## Száraz futás és írás
+
+* **Alapból száraz futás:** kiírja, hány dolgozót venne fel, hányan kapnának most kódot és hányan nem, és **minden
+  hibát sorszámmal** (a fizikai sor; a fejléc az 1.). Nem ír semmit. Valódi írás csak `--yes` és `--codes-out FÁJL`
+  együtt.
+* **A hibás fájl semmit nem ír**, részlegesen sem: az ellenőrzés a teljes fájlra fut, az írás előtt; a kódfájl sem
+  jön létre.
+* **Kötegek:** 50 soronként, kötegenként egy `admin.lock` alatt, a kötegen belül mindent vagy semmit (először az
+  `enroll.json`, aztán a `staff.json`; ha a második írás elbukik, az első visszaáll). A rövid kötegek miatt a futó
+  szerver beléptetései nem várnak sokat, és a 20 mp-es „megragadt zár” határt sem érjük el. Minden köteg előtt a
+  program újraellenőrzi a neveket és a létszámkorlátot, mert az előnézet óta valaki felvehetett egy dolgozót. Ha egy
+  későbbi köteg elbukik (ritka: párhuzamos változás vagy lemezhiba), a hiba megmondja, hány dolgozó jött létre (az
+  adott sor előttiek), és hogy a kódjaik a `.partial` fájlban vannak.
+* **Idempotencia:** ugyanaz a fájl másodszor „already exists” hibákat ad a sorszámokkal, és semmit nem ír. Nincs
+  ismétlődő dolgozó.
+
+## Ha az import félbemaradt
+
+Ha egy köteg elbukik (párhuzamos változás, lemezhiba), az import megáll, és a hibaüzenet:
+
+* **név szerint** felsorolja, kik jöttek létre (a sorszámokkal: „Added before the stop (lines 2-151, 150
+  employees): …”), és hogy a kódjaik a `<FÁJL>.partial` fájlban vannak (0600; titkos, és meg kell tartani);
+* megmondja a folytatást: a fájlt nevezd át (pl. `kodok-part1.csv`), majd ugyanazt a CSV-t futtasd újra
+  **`--skip-existing`**-gel és egy új `--codes-out` fájllal.
+
+Ha a program meg sem tudta írni az üzenetet (áramszünet, leállított folyamat), a **következő indítás** mondja meg:
+ugyanazzal a `--codes-out`-tal a száraz futás és az írás is felismeri a megmaradt `.partial` fájlt, és név szerint
+kiírja, kiknek a kódja van benne (a kódokat nem). Felülírni soha nem írja felül.
+
+Ugyanaz a fájl kapcsoló nélkül a meglévő neveket továbbra is **hibának** veszi (sorszámmal), semmit nem ír, és a
+`--skip-existing`-et javasolja. A **`--skip-existing` soha nem alapértelmezett**, és csendes kihagyás nincs: a
+kihagyott sorokat a száraz futás és az írás is kiírja, sorszámmal, névvel és a dolgozó állapotával
+(`waiting for enrolment`, `active`, `disabled`, `no valid code`). A `no valid code` állapotú dolgozó létrejött, de
+nincs érvényes kódja (pl. a köteg után, a kód kiírása előtt állt le a program): neki `staff code NAME` ad kódot.
+A kapcsoló csak a meglévő nevet engedi el; a fájlon belüli ismétlődés és minden más hiba továbbra is hiba.
+* **256 nyitott kód (f1 = (i)):** egyszerre legfeljebb 256 fel nem használt kód lehet. Az import annyi kódot ad ki,
+  amennyi ebből még szabad (a lejártak nem számítanak); a többi dolgozó kód nélkül jön létre (állapota *no valid
+  code*), és később a `staff code NAME`-mel kap kódot, amikor a nyitott kódok elfogynak vagy lejárnak. Az előnézet ezt
+  előre kiírja.
+* A kódok érvényessége `--hours` (alap 72 óra, mint a `staff add`-nál). Jelszó nem kell az importhoz, és a program
+  semmilyen titkot nem vesz át a parancssorból.
+
+## A kódfájl
+
+* Új fájl **0600** joggal, `create_new` (O_EXCL): meglévő fájlt (szimbolikus linket sem) nem ír felül. Az import
+  előbb `<FÁJL>.partial` néven hozza létre, kötegenként azonnal beleírja a kódokat (`fsync`), és **csak a sikeres
+  import után** jelenik meg a végleges néven (hard link, ami szintén nem ír felül; utána a `.partial` törlődik).
+  Ha egy előző import `.partial` fájlja még ott van, az új import nem indul: nézd meg, és töröld.
+* Oszlopok: `name,code,expires_utc,note`. A kód nélküli dolgozó sorában a `note` mondja meg, mi a teendő.
+* **Képletbefecskendezés ellen:** minden `=`, `+`, `-`, `@`, tab vagy CR kezdetű mező elé `'` kerül, és a mező
+  idézőjelek közé (a fájlt valaki Excelben nyitja meg). Egy `=HYPERLINK(…)` nevű dolgozó a táblázatban szövegként
+  látszik. A többi mező RFC 4180 szerint idézett, ha vessző, idézőjel vagy sorvég van benne.
+* **A bemeneti CSV nem bizalmas** (csak nevek), **a kódfájl viszont igen**: úgy kell kezelni, mint egy jelszólistát.
+  Minden kódot csak a tulajdonosának adj át, egy megbízható csatornán, utána töröld a fájlt. A kód egyszer
+  használatos, lejár, és csak a szerverhez ad hozzáférést; a cégkönyvtárba az eszköz csak az admin jóváhagyása után
+  kerül. A `*.csv` és a `*.csv.partial` a `.gitignore`-ban van.
+
+## Ami nem része a 3f-1-nek
+
+* Távoli import: a protokoll és a szerver a 3f-2a, a két panel felülete a 3f-2b (lent).
+* Import a helyi admin panelen (`twobsecret-admin --dir`): a CLI-vel azonos függvényekre épülhet, ha kell.
+* `group` oszlop: a csoportokat a csoportszerkesztő vagy az `org groups …` kezeli.
+* A helyi importnak nincs kvótája és új szerveroldali állapota (a `staff.json` és az `enroll.json` a meglévő fájlok),
+  ezért nincs új sor a `docs/SCALING.md`-ben.
+
+# 3. fázis, 3f-2a: távoli import (protokoll és szerver, felület nélkül)
+
+Kód: a szerveren `src/server_admin.rs` (`op_admin_staff_import`), a kliensen `src/mailbox_remote_admin.rs`
+(`RemoteAdmin::import_csv`, `resume_import`, `import_batch`), tesztek: `src/mailbox_import_tests.rs`, fuzz:
+`admin_formats` (a kérés és a válasz). A panelek felülete a 3f-2b (lent). A sorok ellenőrzése **ugyanaz a kód**, mint a helyi importnál (`csv_import::check_batch_names`, `apply_batch`):
+a kliens az előnézetben, a szerver minden kötegnél lefuttatja.
+
+## Protokoll
+
+* Képesség: `staff-import-v1` (`CAP_STAFF_IMPORT`). Művelet: `AdminStaffImport { request_id, run_id, totp_code,
+  hours, names }`, legfeljebb 50 név; válasz: `AdminImportBody { rows: [{ staff_id, name, code, expires_unix }],
+  run_rows, run_codes, window_until, day_rows_left }`. Mindenki `member`.
+* **Régebbi szerver:** az ismeretlen műveletre a kapcsolatot bontja (szigorú kérésformátum). Ezért a kliens előbb a
+  képességet nézi, és ha nincs, semmit nem küld: „This server cannot import employees remotely (it runs an older
+  version). Use the command line on the server (`twobsecret-server staff import FILE.csv`), or update twobsecret-server.”
+* Hibakódok: `bad_request` (hibás vagy ismétlődő név, 0 vagy 50-nél több név, rossz `run_id` vagy óraszám, más admin
+  futása), `admin_exists` (meglévő név), `quota_exceeded` (`MAX_STAFF` = 500), `admin_import_limit` (új: a 24 órás
+  korlát), `totp_required` (nincs nyitott ablak), `unauthorized` (a kapu, rossz vagy lejárt kód), `admin_request_reused`.
+  Hibánál a kötegből semmi nem íródik (mindent vagy semmit, `admin.lock` alatt).
+
+## Kockázati szint: „Ú-val nyitott futás” (szigorúbb, mint az S)
+
+A tömeges fiókkészítés miatt az S szint (5 percen belül beírt kód) **nem elég**: annál a munkamenet-jegy hordozza a
+frissességet, így egy ellopott jegy a kódbeírás utáni 5 percben tömegesen vehetne fel dolgozókat. Ezért:
+
+* A futás első kötege **új, elhasználódó TOTP-kódot** visz a kérésben (mint az Ú szintnél). Ez nyitja meg a futás
+  5 perces ablakát, a futás (`run_id`) a nyitó adminhoz kötve. Az ablakon belül a további kötegek kód nélkül mennek:
+  **egy kód egy futásra**, ahogy a döntés kérte (500 sorhoz így nem kell 10 kód).
+* Lejárt ablaknál `totp_required`: a kliens új kódot kér, és az újranyitja ugyanazt a futást (a számlálók maradnak).
+* A munkamenet friss ablaka (`fresh_until`) az importnál nem számít. Egy ellopott munkamenet vagy jegy a telefon
+  nélkül nem indíthat importot, és egy más által nyitott futást sem folytathat (a futás az admin `staff_id`-jához
+  kötött; másik admin `bad_request`).
+* Ami marad: aki a kódbeírás után 5 percen belül ugyanazt a munkamenetet birtokolja, az a nyitott futásba küldhet. A
+  korlát ekkor is él: 500 sor / 24 óra, futásonként 256 kód, `MAX_STAFF`, admin nem lehet senki.
+
+## Korlátok (mind a szerveren)
+
+* **Futásonként legfeljebb 256 kód (f1):** a szerver adja ki a kódot, és futásonként számolja; a 257. sor kód
+  nélkül jön létre (`code` üres, „no code yet … `staff code`”). Emellett a 256 nyitott kód korlátja (`enroll.json`)
+  is él, mint helyben.
+* **500 sor / 24 óra / szerver (f2 = (i)):** memóriabeli számláló, újraindításkor nullázódik (`docs/SCALING.md`). A
+  kötegnél előre ellenőrzött: ha a köteg nem fér bele, `admin_import_limit`, és semmi nem íródik. A helyi `staff
+  import` nem számít bele, és nincs ilyen korlátja (a hibaüzenet ezt mondja).
+* A szokásos admin kvóta (120 kérés / 10 perc) kötegenként egyet számol.
+
+## Kódok, gyorsítótár, napló
+
+* A kódok csak a postaláda-kulccsal (MAK) hitelesített, rögzített kulcsú TLS-kapcsolaton mennek, a válasz testében.
+* Idempotencia: ugyanaz a `request_id` 10 percig ugyanazt a választ kapja (ugyanazokkal a kódokkal), kétszer nem jön
+  létre senki; más tartalommal `admin_request_reused`. A tárolt válasz csak memóriában van, `Zeroizing`, és a szerver
+  percenként, forgalom nélkül is törli a lejártakat. Az újrakérés kód nélkül is megy (a tárolt válasz a futás
+  ablaka után is visszajön), hogy a kliens egy elveszett választ pótolhasson.
+* Napló: a szerver nevet és kódot nem ír. A hibaüzenetek (amik verbose módban, illetve a kapcsolat hibájánál a
+  naplóba kerülhetnek) név nélküliek; az `admin-counters.json` csak `staff_import` darabszámot tart.
+
+## Kliens (a panel 3f-2b felülete ezt hívja: `plan_import` + `run_import`)
+
+* `import_csv`: előnézet a szerver dolgozólistájával (ugyanaz a CSV-ellenőrző, mint helyben; meglévő név: hiba
+  sorszámmal, vagy a `skip_existing` kapcsolóval kihagyva, és a kihagyottak kiírva). Hibánál semmi nem megy el.
+* A kódok kötegenként azonnal a `<kimenet>.partial` fájlba kerülnek (0600, új fájl, fsync); a kódfájl csak a sikeres
+  import után kerül a végleges nevére. Mellette a napló, `<kimenet>.import-journal` (0600, **kód nélkül**: kötegenként
+  a `request_id`, a nevek és az állapot), amibe a köteg elküldése előtt `pending` sor kerül.
+* Ha a kódfájl írása elbukik, a kliens ugyanazzal a `request_id`-vel újrakéri a választ, és újra írja.
+* Megszakadt import (hálózat, írás, áramszünet): `resume_import` a napló alapján. 10 percen belül a le nem zárt
+  kötegeket ugyanazzal a `request_id`-vel kéri újra, és a kódokat a kódfájlba írja. 10 perc után (a szerver már
+  elfelejtette a választ) a dolgozólistából **név szerint** megmondja, ki jött létre kód nélkül (új kód kell, `staff
+  code`) és ki nem (újra kell importálni). A maradék a `skip_existing` kapcsolóval importálható, a kihagyottak kiírva.
+
+# 3. fázis, 3f-2b: import a két admin panelen
+
+Kód: `src/import_ui.rs` (közös felület, mint a csoportszerkesztő), bekötve a helyi panelbe (`src/staff_ui.rs`,
+`twobsecret-admin --dir`) és a távoliba (`src/remote_admin_ui.rs`, `twobsecret-admin --server`). Tesztek:
+`src/import_ui_tests.rs` (kirajzolás, helyi panel), `src/mailbox_import_panel_tests.rs` (a távoli panel végponttól
+végpontig, valódi szerverrel).
+
+**A felületben nincs szabály.** Az előnézet a közös kódból jön: helyben `csv_import::plan_import`, távolról
+`RemoteAdmin::plan_import` (ugyanaz a `parse_staff_csv` / `split_existing` / `capacity_error`, plusz a távoli 500 soros
+korlát). A kódfájl helyét a közös `codes_out_problem` ellenőrzi (távolról `remote_codes_out_problem`, a naplóval). A
+futás a CLI-vel azonos `apply_import_with`, illetve a 3f-2a `run_import`.
+
+## Menet
+
+1. **Fájl:** „CSV file” + „Check file”. A panel legfeljebb 1 MiB + 1 bájtot olvas be; a túl nagy fájlt a közös
+   ellenőrzés utasítja el.
+2. **Előnézet:** hány dolgozót vesz fel, hányan kapnak most kódot, hányan nem (távolról ez becslés, a pontos számot
+   a szerver adja), hány dolgozó van már. **Minden hiba sorszámmal**; hibás fájlnál az „Import…” gomb meg sem jelenik.
+   A közös ellenőrzés előbb a fájl formai hibáit adja, a meglévő nevek ezek javítása után jönnek (mint a CLI-ben).
+3. **A kódfájl helye:** új fájl, 0600, `create_new`; meglévőt nem ír felül, és egy előző import `.partial` fájlját
+   név szerint jelenti.
+4. **Megerősítés:** „Confirm the import”: hány dolgozó, hány kód, melyik fájl.
+5. **Futás:** háttérszálon, előrehaladás-sávval („Batch 2 of 3: 100 of 120 employees added”). A futás alatt más
+   művelet nem indul a panelen.
+
+A meglévők kihagyása („Skip employees who already exist (they are listed)”) **alapból ki van kapcsolva**, és csak
+kifejezett bejelöléssel működik. Ha a beállítást az előnézet után változtatják, a panel új előnézetet kér. A
+kihagyottak sorszámmal, névvel és állapottal látszanak.
+
+## Távoli panel: TOTP
+
+* A futás elején a panel bekéri a kódot („Enter the code … to start the import”).
+* Ha a futás 5 perces ablaka lejár, újra kéri („The 5-minute window of this import closed …”), és a futás
+  ugyanazzal a köteggel folytatódik; az eddigiek megmaradnak.
+* Ha a beírt kód ebben a 30 másodperces lépésben már elhasználódott (`totp_code_used`): „This code was already used.
+  Wait for the next code in your app …”. A szerver ezt nem számolja hibás próbának.
+* Rossz kód: a 3d-3 viselkedése marad (a munkamenet véget ér, a panel új kódot kér); a kötegből semmi nem jön létre.
+* „Stop the import” a kódkérésnél: a futás megáll, és név szerint jelenti, mi készült el.
+
+## Megszakadás és folytatás
+
+* A panel ugyanazt mutatja, mint a CLI: kik jöttek létre (név szerint), hol a `.partial` kódfájl, és hogyan tovább.
+* **Távoli, „Resume”:** ha a napló megvan (`<kimenet>.import-journal`), a panel kiírja, hogy az import nem fejeződött
+  be. A 10 perces ablakon belül megmutatja a hátralévő időt; a „Resume” ugyanazzal a `request_id`-vel kéri vissza a
+  választ (kétszer senki nem jön létre), és a kódokat a fájlba írja. Az ablak után név szerint jelenti, kik jöttek
+  létre kód nélkül („New code” kell) és kik nem.
+* **A maradék felkínálása:** ha a folytatás után maradt felveendő rész (lejárt az ablak, vagy egy köteg el sem ment),
+  a panel felkínálja a maradék importját: a kihagyás jelölőnégyzetét az admin jelöli be (alapból ki), ugyanazzal a
+  CSV-vel és egy ÚJ kódfájllal; a kihagyottak név szerint látszanak.
+* **Helyben** nincs napló: a félbemaradt import `.partial` fájlját a közös üzenet név szerint jelenti, a maradék a
+  jelölőnégyzettel importálható.
+
+## Kódok
+
+A futás a kódokat közvetlenül a fájlba írja, és utána nullázza (helyben az `AddedStaff`, távolról az `AdminImportRow`
+kódjai, a kódfájl sorai `Zeroizing`-ben; a távoli válasz nyers bájtjai is). A felülethez csak darabszám, név és
+fájlnév jut: kódot nem mutat, nem tart, és vágólapra sem tesz (az import eredményénél nincs „Copy” gomb). A tesztek
+minden képkockán ellenőrzik, hogy kód nem jelenik meg.

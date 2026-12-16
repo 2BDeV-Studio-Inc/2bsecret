@@ -16,6 +16,9 @@
 //! Az 5. után (csak admin jut ide) jön az idempotencia: a módosító kérések `request_id`-je alapján
 //! egy újraküldött, már végrehajtott kérés a kész választ kapja, másodszor nem fut le.
 //!
+//! 3f-2a: az `AdminStaffImport` a 6. pontban saját szintet kap (lásd [`Level::ImportRun`]): a futást egy új,
+//! elhasználódó TOTP-kód nyitja meg 5 percre; a munkamenet „friss kód” ablaka ehhez nem elég.
+//!
 //! Napló NINCS (a 4. fázisig): csak műveletenkénti darabszám az `admin-counters.json`-ban, rögzített
 //! mezőkkel (`ok`, `denied`, `rate_limited`), név, azonosító és időpont nélkül. A szerver stderr-jére
 //! sem kerül személyhez köthető `Admin*` sor.
@@ -24,6 +27,7 @@ use super::*;
 use crate::org::{OrgCert, ROLE_ADMIN};
 use std::collections::BTreeMap;
 use std::time::SystemTime;
+use zeroize::Zeroizing;
 
 /// A távoli mód kapcsolója (jelzőfájl az adatkönyvtárban).
 const REMOTE_MARK: &str = "remote-admin";
@@ -45,6 +49,14 @@ pub const IDEMPOTENCY_SECS: u64 = 600;
 const MAX_IDEMPOTENCY_ENTRIES: usize = 1024;
 /// A csatlakozási kód érvényessége távolról: 1 óra – 30 nap.
 const CODE_HOURS: (u32, u32) = (1, 720);
+/// 3f-2a: egy importfutás ablaka a kód után (másodperc; ugyanannyi, mint az S szint „friss kód” ablaka).
+pub const IMPORT_WINDOW_SECS: u64 = twofa::FRESH_CODE_SECS;
+/// 3f-2a: egy importfutás állapota ennyi tétlenség után törlődik a memóriából (másodperc) …
+const IMPORT_RUN_KEEP_SECS: u64 = 3600;
+/// … és legfeljebb ennyi futás van nyilván egyszerre.
+const MAX_IMPORT_RUNS: usize = 256;
+/// 3f-2a: a 24 órás importkorlát ablaka (másodperc).
+pub const IMPORT_DAY_SECS: u64 = 24 * 3600;
 
 // ───────────────────────── A távoli mód kapcsolója (csak helyben) ─────────────────────────
 
@@ -144,11 +156,47 @@ fn stamp(path: &Path) -> FileStamp {
     fs::metadata(path).ok().map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()))
 }
 
-/// Egy idempotens kérés állapota: fut (`None`) vagy kész (a válasz).
+/// Egy idempotens kérés állapota: fut (`None`) vagy kész (a válasz). A válasz teste kódokat is tartalmazhat
+/// (`AdminStaffAdd`, `AdminStaffCode`, `AdminStaffImport`): csak memóriában, legfeljebb 10 percig, és a
+/// törléskor nullázódik (`Zeroizing`). Naplóba soha nem kerül.
 struct IdemEntry {
     params: [u8; 32],
     expires_unix: u64,
-    reply: Option<(Response, Vec<u8>)>,
+    reply: Option<(Response, Zeroizing<Vec<u8>>)>,
+}
+
+/// 3f-2a: egy távoli importfutás (memóriában; a szerver újraindításakor elvész, ilyenkor új kód kell).
+struct ImportRun {
+    /// Az admin, aki megnyitotta (más nem folytathatja).
+    staff_id: String,
+    /// Az ablak vége (a futást nyitó vagy újranyitó kód + 5 perc).
+    until: u64,
+    rows: usize,
+    codes: usize,
+    last_unix: u64,
+}
+
+/// 3f-2a: az importfutások és a 24 órás sorszámláló (csak időpont és darabszám, név nélkül).
+#[derive(Default)]
+struct ImportState {
+    runs: HashMap<String, ImportRun>,
+    /// (időpont, felvett sorok) a sikeres kötegekről.
+    day: Vec<(u64, usize)>,
+}
+
+impl ImportState {
+    fn purge(&mut self, now: u64) {
+        self.day.retain(|(t, _)| now.saturating_sub(*t) < IMPORT_DAY_SECS);
+        self.runs.retain(|_, r| r.until > now || now.saturating_sub(r.last_unix) < IMPORT_RUN_KEEP_SECS);
+        while self.runs.len() > MAX_IMPORT_RUNS {
+            let Some(oldest) = self.runs.iter().min_by_key(|(_, r)| r.last_unix).map(|(k, _)| k.clone()) else { break };
+            self.runs.remove(&oldest);
+        }
+    }
+
+    fn day_rows(&self) -> usize {
+        self.day.iter().map(|(_, n)| n).sum()
+    }
 }
 
 /// A letiltások és törlések időpontjai (sebességkorlát).
@@ -171,7 +219,21 @@ pub(super) struct AdminState {
     idem: Mutex<HashMap<(String, String), IdemEntry>>,
     /// 3d-2: a sebességkorlát időpontjai (csak időpont, név nélkül az összesítőben).
     destructive: Mutex<DestructiveLog>,
+    /// 3f-2a: importfutások és a 24 órás sorszámláló. A zár a köteg teljes idejére fogva marad, így a
+    /// párhuzamos kötegek sem léphetik túl a futás és a nap korlátját.
+    imports: Mutex<ImportState>,
+    /// Tesztekhez: elrejtett képességek (régebbi szerver utánzása).
+    #[cfg(test)]
+    pub(super) hidden_caps: Mutex<Vec<String>>,
+    /// Tesztekhez: a háttér-takarítás órájának eltolása (másodperc) és gyakorisága (ms; 0 = az éles 60 s).
+    #[cfg(test)]
+    purge_offset: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    purge_every_ms: std::sync::atomic::AtomicU64,
 }
+
+/// A háttér-takarítás (`admin_purge`) gyakorisága a szerver fő ciklusában.
+pub const ADMIN_PURGE_SECS: u64 = 60;
 
 /// A kapun átjutott admin.
 pub(super) struct AdminCtx {
@@ -189,6 +251,10 @@ enum Level {
     Fresh,
     /// Új kód a kérésben (magas kockázat).
     NewCode,
+    /// 3f-2a, tömeges fiókkészítés: a futás első kötege új, elhasználódó kódot visz (mint az Ú), és ez nyit
+    /// 5 perces ablakot a futás további kötegeinek. Egy ellopott munkamenet a telefon nélkül nem indíthat
+    /// importot (a munkamenet S ablaka itt nem számít).
+    ImportRun,
 }
 
 fn op_name(req: &Request) -> &'static str {
@@ -208,6 +274,8 @@ fn op_name(req: &Request) -> &'static str {
         Request::Admin2faReset { .. } => "totp_reset",
         Request::AdminPublishDirectory { .. } => "publish_directory",
         Request::AdminPublishPolicy { .. } => "publish_policy",
+        Request::AdminPublishGroups { .. } => "publish_groups",
+        Request::AdminStaffImport { .. } => "staff_import",
         _ => "other",
     }
 }
@@ -220,7 +288,9 @@ fn level_of(req: &Request) -> Level {
         | Request::AdminStaffSetRole { .. }
         | Request::Admin2faReset { .. }
         | Request::AdminPublishDirectory { .. }
-        | Request::AdminPublishPolicy { .. } => Level::NewCode,
+        | Request::AdminPublishPolicy { .. }
+        | Request::AdminPublishGroups { .. } => Level::NewCode,
+        Request::AdminStaffImport { .. } => Level::ImportRun,
         _ => Level::Session,
     }
 }
@@ -233,7 +303,8 @@ fn totp_code_of(req: &Request) -> &str {
         | Request::AdminStaffSetRole { totp_code, .. }
         | Request::Admin2faReset { totp_code, .. }
         | Request::AdminPublishDirectory { totp_code, .. }
-        | Request::AdminPublishPolicy { totp_code, .. } => totp_code,
+        | Request::AdminPublishPolicy { totp_code, .. }
+        | Request::AdminPublishGroups { totp_code, .. } => totp_code,
         _ => "",
     }
 }
@@ -250,7 +321,9 @@ fn idem_key(req: &Request, body: &[u8]) -> Option<(String, [u8; 32])> {
         | Request::AdminStaffSetRole { request_id, .. }
         | Request::Admin2faReset { request_id, .. }
         | Request::AdminPublishDirectory { request_id, .. }
-        | Request::AdminPublishPolicy { request_id, .. } => request_id.clone(),
+        | Request::AdminPublishPolicy { request_id, .. }
+        | Request::AdminPublishGroups { request_id, .. }
+        | Request::AdminStaffImport { request_id, .. } => request_id.clone(),
         _ => return None,
     };
     let mut v = serde_json::to_value(req).ok()?;
@@ -414,7 +487,161 @@ impl ServerState {
             Level::Fresh if now_unix() <= sess.fresh_until => Ok(()),
             Level::Fresh => Err(E_TOTP_REQUIRED),
             Level::NewCode => self.consume_admin_code(sess, &ctx.staff_id, totp_code_of(req)),
+            // a művelet maga ellenőrzi (a futás állapotával együtt, egy zár alatt)
+            Level::ImportRun => Ok(()),
         }
+    }
+
+    /// A lejárt idempotencia-bejegyzések (bennük kódok) és importfutások törlése. A szerver percenként
+    /// hívja, forgalom nélkül is; a törölt válasz-testek nullázódnak.
+    pub(super) fn admin_purge(&self) {
+        #[cfg(test)]
+        let now = now_unix() + self.admin.purge_offset.load(std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(test))]
+        let now = now_unix();
+        self.admin_purge_at(now);
+    }
+
+    /// Milyen gyakran fusson a háttér-takarítás (élesben `ADMIN_PURGE_SECS`).
+    pub(super) fn admin_purge_every(&self) -> std::time::Duration {
+        #[cfg(test)]
+        {
+            let ms = self.admin.purge_every_ms.load(std::sync::atomic::Ordering::SeqCst);
+            if ms > 0 {
+                return std::time::Duration::from_millis(ms);
+            }
+        }
+        std::time::Duration::from_secs(ADMIN_PURGE_SECS)
+    }
+
+    /// Tesztekhez: a háttér-takarítás `offset` másodperccel későbbi órával, `every_ms` gyakorisággal fut
+    /// (kérés nélkül, a fő ciklusból), így a 10 perces lejárat várakozás nélkül próbálható.
+    #[cfg(test)]
+    pub(crate) fn admin_purge_simulate(&self, offset: u64, every_ms: u64) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.admin.purge_offset.store(offset, SeqCst);
+        self.admin.purge_every_ms.store(every_ms, SeqCst);
+    }
+
+    pub(super) fn admin_purge_at(&self, now: u64) {
+        self.admin.idem.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, e| e.expires_unix > now);
+        self.admin.imports.lock().unwrap_or_else(|e| e.into_inner()).purge(now);
+    }
+
+    /// Tesztekhez: hány bejegyzés van az idempotencia-tárban, és hányban van kész válasz.
+    #[cfg(test)]
+    pub(crate) fn idem_counts(&self) -> (usize, usize) {
+        let m = self.admin.idem.lock().unwrap_or_else(|e| e.into_inner());
+        (m.len(), m.values().filter(|e| e.reply.is_some()).count())
+    }
+
+    /// Tesztekhez: az idő múlásának utánzása a tisztításnál.
+    #[cfg(test)]
+    pub(crate) fn admin_purge_after(&self, secs: u64) {
+        self.admin_purge_at(now_unix() + secs);
+    }
+
+    /// Tesztekhez: a nap korlátjából ennyi sort „elhasznál” (a 500. és 501. sor próbájához).
+    #[cfg(test)]
+    pub(crate) fn import_day_preset(&self, rows: usize) {
+        let mut st = self.admin.imports.lock().unwrap_or_else(|e| e.into_inner());
+        st.day = vec![(now_unix(), rows)];
+    }
+
+    /// Tesztekhez: a futás eddig kiadott kódjainak száma (a 256-os futáskorlát próbájához sok sor nélkül).
+    #[cfg(test)]
+    pub(crate) fn import_run_preset_codes(&self, run_id: &str, codes: usize) {
+        let mut st = self.admin.imports.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(r) = st.runs.get_mut(run_id) {
+            r.codes = codes;
+        }
+    }
+
+    /// Tesztekhez: minden futás ablakának lezárása (mintha lejárt volna az 5 perc).
+    #[cfg(test)]
+    pub(crate) fn import_expire_windows(&self) {
+        let mut st = self.admin.imports.lock().unwrap_or_else(|e| e.into_inner());
+        for r in st.runs.values_mut() {
+            r.until = 0;
+        }
+    }
+
+    /// 3f-2a: egy importköteg. A sorok ellenőrzése ugyanaz a kód, mint a helyi importnál
+    /// (`csv_import::check_batch_names`, `apply_batch`). Hibánál semmi nem íródik, és a válasz csak hibakód
+    /// (név nincs benne, a naplóba sem kerül).
+    fn op_admin_staff_import(&self, sess: &mut Session, ctx: &AdminCtx, req: Request) -> Result<Reply> {
+        let Request::AdminStaffImport { run_id, totp_code, hours, names, .. } = req else {
+            return reply(Response::err(E_BAD_REQUEST));
+        };
+        if !is_hex_id(&run_id) || !(CODE_HOURS.0..=CODE_HOURS.1).contains(&hours) {
+            return reply(Response::err(E_BAD_REQUEST));
+        }
+        let Ok(rows) = staff::csv_import::check_batch_names(&names) else {
+            return reply(Response::err(E_BAD_REQUEST));
+        };
+        let mut st = self.admin.imports.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now_unix();
+        st.purge(now);
+        if st.runs.get(&run_id).is_some_and(|r| r.staff_id != ctx.staff_id) {
+            return reply(Response::err(E_BAD_REQUEST));
+        }
+        // 6. a futás szintje: új kód nyitja (vagy újranyitja) az ablakot; kód nélkül csak a nyitott ablakon belül
+        if totp_code.trim().is_empty() {
+            if !st.runs.get(&run_id).is_some_and(|r| now <= r.until) {
+                return reply(Response::err(E_TOTP_REQUIRED));
+            }
+        } else {
+            if let Err(e) = self.consume_admin_code(sess, &ctx.staff_id, &totp_code) {
+                return reply(Response::err(e));
+            }
+            let run = st.runs.entry(run_id.clone()).or_insert(ImportRun {
+                staff_id: ctx.staff_id.clone(),
+                until: 0,
+                rows: 0,
+                codes: 0,
+                last_unix: now,
+            });
+            run.until = now + IMPORT_WINDOW_SECS;
+        }
+        // 7. kvóta (egy köteg = egy egység), majd a nap korlátja
+        if let Err(e) = self.admin_quota(&ctx.staff_id) {
+            return reply(Response::err(e));
+        }
+        let day_used = st.day_rows();
+        if day_used + rows.len() > IMPORT_DAY_ROWS {
+            return reply(Response::err(E_ADMIN_IMPORT_LIMIT));
+        }
+        let run_codes = st.runs.get(&run_id).map(|r| r.codes).unwrap_or(0);
+        let max_codes = IMPORT_RUN_CODES.saturating_sub(run_codes);
+        let added = match staff::csv_import::apply_batch(&self.dir, &rows, hours as u64 * 3600, max_codes)? {
+            Ok(a) => a,
+            Err(staff::csv_import::BatchRefusal::Exists { .. }) => return reply(Response::err(E_ADMIN_EXISTS)),
+            Err(staff::csv_import::BatchRefusal::Full) => return reply(Response::err(E_QUOTA)),
+        };
+        let codes = added.iter().filter(|a| a.code.is_some()).count();
+        st.day.push((now, added.len()));
+        let run = st.runs.get_mut(&run_id).ok_or_else(|| anyhow!("import run missing"))?;
+        run.rows += added.len();
+        run.codes += codes;
+        run.last_unix = now;
+        let body = AdminImportBody {
+            run_rows: run.rows as u64,
+            run_codes: run.codes as u64,
+            window_until: run.until,
+            day_rows_left: IMPORT_DAY_ROWS.saturating_sub(day_used + added.len()) as u64,
+            rows: added
+                .into_iter()
+                .map(|a| AdminImportRow {
+                    staff_id: a.id,
+                    name: a.name,
+                    expires_unix: a.code.as_ref().map(|c| c.1),
+                    code: a.code.map(|c| c.0),
+                })
+                .collect(),
+        };
+        // A test az idempotencia-tárba `Zeroizing`-ként kerül (ott él 10 percig); ez a példány a TLS-írás után
+        // felszabadul.
+        Ok((Response::ok(), serde_json::to_vec(&body)?))
     }
 
     fn idem_begin(&self, staff_id: &str, id: &str, params: [u8; 32]) -> Idem {
@@ -424,7 +651,9 @@ impl ServerState {
         let key = (staff_id.to_string(), id.to_string());
         match m.get(&key) {
             Some(e) if e.params != params => return Idem::Reused,
-            Some(IdemEntry { reply: Some(r), .. }) => return Idem::Done(Box::new(r.clone())),
+            Some(IdemEntry { reply: Some((resp, body)), .. }) => {
+                return Idem::Done(Box::new((resp.clone(), body.to_vec())))
+            }
             Some(_) => return Idem::Reused,
             None => {}
         }
@@ -443,7 +672,7 @@ impl ServerState {
         match r {
             Ok((resp, body)) if resp.ok => {
                 if let Some(e) = m.get_mut(&key) {
-                    e.reply = Some((resp.clone(), body.clone()));
+                    e.reply = Some((resp.clone(), Zeroizing::new(body.clone())));
                     e.expires_unix = now_unix() + IDEMPOTENCY_SECS;
                 }
             }
@@ -490,11 +719,15 @@ impl ServerState {
                 Idem::Reused => return self.admin_refuse(op, E_ADMIN_REUSED),
             }
         }
-        // 6. TOTP-szint, 7. kvóta
-        let checked = self.admin_level(sess, &ctx, &req).and_then(|_| self.admin_quota(&ctx.staff_id));
-        let r = match checked {
-            Err(code) => reply(Response::err(code)),
-            Ok(()) => self.admin_dispatch(&ctx, req, &body),
+        // 6. TOTP-szint, 7. kvóta (az importnál a művelet maga, a futás állapotával egy zár alatt)
+        let r = if matches!(req, Request::AdminStaffImport { .. }) {
+            self.op_admin_staff_import(sess, &ctx, req)
+        } else {
+            let checked = self.admin_level(sess, &ctx, &req).and_then(|_| self.admin_quota(&ctx.staff_id));
+            match checked {
+                Err(code) => reply(Response::err(code)),
+                Ok(()) => self.admin_dispatch(&ctx, req, &body),
+            }
         };
         if let Some((id, _)) = &idem {
             self.idem_end(&ctx.staff_id, id, &r);
@@ -553,6 +786,7 @@ impl ServerState {
             Request::AdminPublishPolicy { delete_expired, .. } => {
                 self.op_admin_publish(body, org::RemoteDocKind::Policy { delete_expired })
             }
+            Request::AdminPublishGroups { .. } => self.op_admin_publish(body, org::RemoteDocKind::Groups),
             _ => reply(Response::err(E_BAD_REQUEST)),
         }
     }
