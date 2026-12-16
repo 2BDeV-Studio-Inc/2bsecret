@@ -312,6 +312,24 @@ impl ServerState {
         self.legacy_ping.store(on, Ordering::Relaxed);
     }
 
+    /// A bejelentett képességek (tesztben egyesek elrejthetők, mint egy régebbi szervernél).
+    fn caps(&self) -> Vec<String> {
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut caps: Vec<String> = SERVER_CAPS.iter().map(|c| c.to_string()).collect();
+        #[cfg(test)]
+        {
+            let hidden = self.admin.hidden_caps.lock().unwrap_or_else(|e| e.into_inner());
+            caps.retain(|c| !hidden.contains(c));
+        }
+        caps
+    }
+
+    /// Tesztekhez: egy régebbi szerver utánzása, amely ezeket a képességeket még nem ismeri.
+    #[cfg(test)]
+    pub(crate) fn emulate_without_caps(&self, caps: &[&str]) {
+        *self.admin.hidden_caps.lock().unwrap_or_else(|e| e.into_inner()) = caps.iter().map(|c| c.to_string()).collect();
+    }
+
     fn mailbox_dir(&self, mid: &str) -> PathBuf {
         self.dir.join("mailboxes").join(mid)
     }
@@ -597,10 +615,7 @@ impl ServerState {
                 if self.legacy_ping.load(Ordering::Relaxed) {
                     return reply(Response::ok());
                 }
-                reply(Response {
-                    caps: Some(SERVER_CAPS.iter().map(|c| c.to_string()).collect()),
-                    ..Response::ok()
-                })
+                reply(Response { caps: Some(self.caps()), ..Response::ok() })
             }
             Request::Enroll { token_b64, mak_pub_b64 } => self.op_enroll(sess, &token_b64, &mak_pub_b64),
             Request::AuthBegin { mailbox_id } => self.op_auth_begin(sess, &mailbox_id),
@@ -700,7 +715,8 @@ impl ServerState {
             | Request::Admin2faReset { .. }
             | Request::AdminPublishDirectory { .. }
             | Request::AdminPublishPolicy { .. }
-            | Request::AdminPublishGroups { .. } => self.op_admin(sess, req, body_len, input),
+            | Request::AdminPublishGroups { .. }
+            | Request::AdminStaffImport { .. } => self.op_admin(sess, req, body_len, input),
         }
     }
 
@@ -1629,7 +1645,13 @@ pub fn start(data_dir: &Path, listen_override: Option<&str>) -> Result<RunningSe
     let (st, sp) = (state.clone(), stop.clone());
     let handle = std::thread::spawn(move || {
         let mut last_sweep = Instant::now() - Duration::from_secs(3600);
+        let mut last_purge = Instant::now();
         while !sp.load(Ordering::SeqCst) {
+            if last_purge.elapsed() >= st.admin_purge_every() {
+                // 3f-2a: a memóriában tartott admin-válaszok (kódokkal) 10 perc után törlődnek, forgalom nélkül is.
+                st.admin_purge();
+                last_purge = Instant::now();
+            }
             if last_sweep.elapsed() >= Duration::from_secs(300) {
                 // Külön szálon, hogy a takarítás ne tartsa fel az új kapcsolatok fogadását.
                 let st3 = st.clone();

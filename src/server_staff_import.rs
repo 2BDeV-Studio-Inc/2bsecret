@@ -25,11 +25,13 @@ pub const MAX_CSV_BYTES: usize = 1 << 20;
 /// megmondhassa, mennyivel több, de ilyenkor semmi nem jön létre.
 pub const MAX_CSV_ROWS: usize = 1000;
 /// Egy köteg legfeljebb ennyi sor (egy `admin.lock` alatt, mindent vagy semmit).
-pub const BATCH_ROWS: usize = 50;
+pub const BATCH_ROWS: usize = crate::proto::MAX_IMPORT_NAMES;
 /// Egy nyers mező felső korlátja bájtban (a név 64 karakteres korlátja ezen belül külön hiba).
 const MAX_FIELD_BYTES: usize = 1024;
 /// A kimenet oszlopai.
-const OUT_HEADER: &str = "name,code,expires_utc,note";
+pub(crate) const OUT_HEADER: &str = "name,code,expires_utc,note";
+/// A kód nélküli sor megjegyzése a kódfájlban.
+pub(crate) const NO_CODE_NOTE: &str = "no code yet (256 open codes): issue one later with `staff code`";
 
 /// Egy hiba a bemenetben; a `line` a fizikai sor (1 = fejléc), 0 = a fájl egésze.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -348,6 +350,30 @@ fn too_many(existing: usize, adding: usize) -> CsvError {
     )
 }
 
+/// A meglévő nevek kezelése (a helyi és a távoli előnézet közös része): kapcsoló nélkül hiba sorszámmal,
+/// `skip_existing` mellett kihagyott sor (névvel és állapottal). `existing`: (név, állapot) párok.
+pub fn split_existing(
+    rows: Vec<(usize, String)>,
+    existing: &[(String, &'static str)],
+    skip_existing: bool,
+) -> (Vec<(usize, String)>, Vec<SkippedRow>, Vec<CsvError>) {
+    let have: HashMap<String, &(String, &'static str)> = existing.iter().map(|e| (name_key(&e.0), e)).collect();
+    let (mut keep, mut skipped, mut errors) = (Vec::new(), Vec::new(), Vec::new());
+    for (line, name) in rows {
+        match have.get(&name_key(&name)) {
+            Some((old, status)) if skip_existing => skipped.push(SkippedRow { line, name: old.clone(), status }),
+            Some((old, _)) => errors.push(err(line, format!("an employee named \"{old}\" already exists"))),
+            None => keep.push((line, name)),
+        }
+    }
+    (keep, skipped, errors)
+}
+
+/// A létszámkorlát ellenőrzése az előnézethez (`None`: belefér).
+pub fn capacity_error(existing: usize, adding: usize) -> Option<CsvError> {
+    (existing + adding > MAX_STAFF).then(|| too_many(existing, adding))
+}
+
 /// Száraz futás: mit csinálna az import. Nem ír semmit. `skip_existing`: a már meglévő nevű sorok nem hibák,
 /// hanem kihagyottak (a [`ImportPlan::skipped`] listában, az állapotukkal); csak kifejezett kapcsolóval.
 pub fn plan_import(dir: &Path, data: &[u8], skip_existing: bool) -> Result<ImportPlan> {
@@ -361,14 +387,8 @@ pub fn plan_import(dir: &Path, data: &[u8], skip_existing: bool) -> Result<Impor
             return Ok(plan);
         }
     };
-    let views: HashMap<String, StaffView> = list_staff(dir)?.into_iter().map(|v| (name_key(&v.name), v)).collect();
-    for (line, name) in rows {
-        match views.get(&name_key(&name)) {
-            Some(v) if skip_existing => plan.skipped.push(SkippedRow { line, name: v.name.clone(), status: v.status() }),
-            Some(v) => plan.errors.push(err(line, format!("an employee named \"{}\" already exists", v.name))),
-            None => plan.rows.push((line, name)),
-        }
-    }
+    let existing: Vec<(String, &'static str)> = list_staff(dir)?.into_iter().map(|v| (v.name.clone(), v.status())).collect();
+    (plan.rows, plan.skipped, plan.errors) = split_existing(rows, &existing, skip_existing);
     if sf.staff.len() + plan.rows.len() > MAX_STAFF {
         plan.errors.push(too_many(sf.staff.len(), plan.rows.len()));
     }
@@ -393,7 +413,7 @@ pub fn csv_out_field(s: &str) -> String {
     }
 }
 
-fn csv_out_line(fields: &[&str]) -> String {
+pub(crate) fn csv_out_line(fields: &[&str]) -> String {
     let mut l = fields.iter().map(|f| csv_out_field(f)).collect::<Vec<_>>().join(",");
     l.push_str("\r\n");
     l
@@ -423,7 +443,7 @@ pub fn partial_path(out: &Path) -> PathBuf {
 }
 
 /// Új fájl 0600 joggal, `create_new` (O_EXCL): meglévőt soha nem ír felül, szimbolikus linket sem követ.
-fn create_private(path: &Path) -> Result<fs::File> {
+pub(crate) fn create_private(path: &Path) -> Result<fs::File> {
     let mut o = fs::OpenOptions::new();
     o.write(true).create_new(true);
     #[cfg(unix)]
@@ -440,7 +460,7 @@ fn create_private(path: &Path) -> Result<fs::File> {
     })
 }
 
-fn append_synced(f: &mut fs::File, text: &str) -> Result<()> {
+pub(crate) fn append_synced(f: &mut fs::File, text: &str) -> Result<()> {
     f.write_all(text.as_bytes())?;
     f.flush()?;
     f.sync_all()?;
@@ -448,7 +468,7 @@ fn append_synced(f: &mut fs::File, text: &str) -> Result<()> {
 }
 
 /// A partial fájl a végleges nevén: hard link (meglévő fájlt nem ír felül), majd a partial törlése.
-fn publish_codes(partial: &Path, out: &Path) -> Result<()> {
+pub(crate) fn publish_codes(partial: &Path, out: &Path) -> Result<()> {
     match fs::hard_link(partial, out) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -608,7 +628,7 @@ fn codes_lines(done: &[AddedStaff]) -> String {
                 &a.name,
                 "",
                 "",
-                "no code yet (256 open codes): issue one later with `staff code`",
+                NO_CODE_NOTE,
             ])),
         }
     }

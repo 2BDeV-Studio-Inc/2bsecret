@@ -62,8 +62,10 @@ Jelmagyarázat a „Több példánynál” oszlophoz:
 | `admin.certs` (tanúsítvány-gyorsítótár) | ellenőrzött könyvtár-tanúsítványok a 3d kapuhoz | példányonkénti gyorsítótár, fájlbélyeggel; helyes |
 | `admin.quota` (dolgozó → ablak, darab) | 120 admin kérés / 10 perc | példányonkénti; több példánynál a kvóta szorzódik, közös számláló kell |
 | `admin.counters` (mutex) | a számlálófájl írásainak sorosítása | csak egy példányon sorosít |
-| `admin.idem` (3d-2) | idempotencia: (admin, `request_id`) → a kérés lenyomata és a kész válasz, 10 percig, legfeljebb 1024 bejegyzés; a csatlakozási kódot tartalmazó választ is tartja (memóriában, lejáratig) | **csak egy példány**: másik példányon egy újraküldött kérés újra lefutna (pl. második kód). Több példánynál közös tár kell (titkosítva, a kódok miatt), vagy ragadós munkamenet adminonként |
+| `admin.idem` (3d-2) | idempotencia: (admin, `request_id`) → a kérés lenyomata és a kész válasz, 10 percig, legfeljebb 1024 bejegyzés; a csatlakozási kódot tartalmazó választ is tartja (memóriában, lejáratig; 3f-2a: az importköteg válasza akár 50 kóddal). 3f-2a-tól a válasz-test `Zeroizing`, és a szerver percenként, forgalom nélkül is törli a lejártakat (`admin_purge`); újraindításkor elvész | **csak egy példány**: másik példányon egy újraküldött kérés újra lefutna (pl. második kód). Több példánynál közös tár kell (titkosítva, a kódok miatt), vagy ragadós munkamenet adminonként |
 | `admin.destructive` (3d-2) | sebességkorlát: letiltás + törlés időpontjai adminonként (5 / óra) és összesen (10 / 24 óra); újraindításkor nullázódik | **csak egy példány**: több példánynál a korlát a példányszámmal szorzódik; közös számláló kell (5.2) |
+| `admin.imports.runs` (3f-2a) | távoli importfutások: `run_id` → az admin `staff_id`-ja, az 5 perces ablak vége, a futás sorai és kiadott kódjai (futásonként legfeljebb 256 kód); egy óra tétlenség után, legfeljebb 256 futás; név és kód nincs benne; **újraindításkor nullázódik** (a futás új kóddal újraindul, a 256-os futáskorlát újrakezdődik, de a 256 nyitott kód korlátja az `enroll.json`-ból marad) | **csak egy példány**: másik példányon a futás ismeretlen → `totp_required`, új kód kell (biztonságos irányba hibázik); a futáskorlát példányonként számol. Kiút: ragadós munkamenet adminonként, vagy közös tár (5.2) |
+| `admin.imports.day` (3f-2a) | a távoli import 24 órás korlátja (f2 = (i): 500 sor / 24 óra / szerver): (időpont, sorok száma) párok a sikeres kötegekről, név nélkül; **újraindításkor nullázódik** (egy újraindítással a korlát újrakezdődik; a `MAX_STAFF` = 500 és a 256 nyitott kód korlátja fájlból jön, az marad) | **csak egy példány**: több példánynál a korlát a példányszámmal szorzódik; közös számláló kell (5.2). A helyi `staff import` nem számít bele |
 | `FetchPrekeys` (3e-2) | kötegelt előkulcs-kiadás egy kapcsolaton; **nem hoz új állapotot**: postaládánként ugyanazt a `prekeys/` mappát és tagsági kvótát (`mailbox.json`) használja, mint a `FetchPrekey`, a `lock` alatt | mint a `prekeys/` sor: a felhasználás nem futhat két példányon egyszerre |
 | kapcsolatonkénti `Session` | bejelentkezés, TOTP-munkamenet (`step_up`, `step_up_staff`, 3d-2: `fresh_until`), kihívás, TLS-exporter | a kapcsolathoz kötött (egy TLS-kapcsolat egy példányon fut), helyes |
 
@@ -73,8 +75,9 @@ Jelmagyarázat a „Több példánynál” oszlophoz:
    átnevezést és megbízható zárat ad. Az egy-mutexes modellt tranzakciók váltják fel; az egyszer használatos
    dolgok (előkulcs, beléptető kód, TOTP-kód) feltételes törléssel/frissítéssel („csak ha még megvan”).
 2. **Fájltároló:** a titkosított üzenetek objektumtárba is mehetnek (a szerver úgyis csak titkosított blobot lát).
-3. **Közös számlálók:** `throttle`, `admin.quota`, `admin.destructive` és a TOTP-hibaszámláló egy helyen,
-   különben a korlátok a példányszámmal szorzódnak. Az idempotencia-tár (`admin.idem`) is közös kell legyen.
+3. **Közös számlálók:** `throttle`, `admin.quota`, `admin.destructive`, `admin.imports.day` és a TOTP-hibaszámláló
+   egy helyen, különben a korlátok a példányszámmal szorzódnak. Az idempotencia-tár (`admin.idem`, kódokkal: csak
+   titkosítva) és az importfutások (`admin.imports.runs`) is közösek kell legyenek, vagy ragadós munkamenet adminonként.
 4. **TOTP-jegyek:** vagy sticky munkamenet, vagy közös tár (csak hash, mint most a memóriában).
 5. **TLS-kulcs:** minden példány ugyanazt a tanúsítványt és kulcsot használja (SPKI-pinelés), és ugyanabból
    származik a TOTP-titkok kulcsa; a kulcsváltás a 4. fázis root/TLS-rotációjával együtt tervezendő.

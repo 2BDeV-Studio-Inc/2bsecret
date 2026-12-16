@@ -141,6 +141,17 @@ pub enum Request {
     /// Az admin gépén aláírt új csoportlista közzététele (a test: `AdminSignedDocs` JSON, csak
     /// `groups_b64`). Ú: azt változtatja meg, ki kap adatot egy csoportos küldésben.
     AdminPublishGroups { request_id: String, totp_code: String },
+    // ── 3f-2a: távoli import (képesség: `staff-import-v1`) ──
+    /// Dolgozók felvétele egy legfeljebb [`MAX_IMPORT_NAMES`] nevű kötegben, kötegen belül mindent vagy semmit
+    /// (`AdminImportBody`, a kódokkal). Mindenki `member`. A futás (`run_id`, 32 hex, a panel választja) első
+    /// kötegének egy új TOTP-kódot kell vinnie (`totp_code`, mint az Ú szintnél: elhasználódik); ez nyitja meg a
+    /// futás 5 perces ablakát, amin belül a további kötegek kód nélkül mennek. Lejárt ablaknál `totp_required`:
+    /// a következő köteg egy új kóddal megy, és újra megnyitja az ablakot (a futás számlálói maradnak). A
+    /// munkamenet 5 perces „friss kód” ablaka (S szint) ehhez NEM elég. Korlátok a szerveren: futásonként
+    /// legfeljebb [`IMPORT_RUN_CODES`] kód, a szerveren 24 óra alatt legfeljebb [`IMPORT_DAY_ROWS`] sor
+    /// (`admin_import_limit`), a `MAX_STAFF` (`quota_exceeded`), létező név (`admin_exists`), hibás név
+    /// (`bad_request`).
+    AdminStaffImport { request_id: String, run_id: String, totp_code: String, hours: u32, names: Vec<String> },
 }
 
 /// Tagsági feltöltés jelzése: üres token a feltöltői kérésekben. Ilyenkor a szerver a
@@ -252,8 +263,18 @@ pub const CAP_POLICY: &str = "policy-v1";
 pub const CAP_ADMIN: &str = "admin-v1";
 /// Képesség: csoportok (3e-2: `GroupsGet`, `FetchPrekeys`, `AdminPublishGroups`).
 pub const CAP_GROUPS: &str = "groups-v1";
+/// Képesség: távoli import (3f-2a: `AdminStaffImport`). A régebbi szerver az ismeretlen műveletre a kapcsolatot
+/// bontja, ezért a kliens előbb ezt nézi meg.
+pub const CAP_STAFF_IMPORT: &str = "staff-import-v1";
 /// Amit ez a szerver a `Ping` válaszában bejelent. Új műveletcsoport = új képesség (a meglévők nem változnak).
-pub const SERVER_CAPS: &[&str] = &[CAP_ORG, CAP_TOTP, CAP_POLICY, CAP_ADMIN, CAP_GROUPS];
+pub const SERVER_CAPS: &[&str] = &[CAP_ORG, CAP_TOTP, CAP_POLICY, CAP_ADMIN, CAP_GROUPS, CAP_STAFF_IMPORT];
+
+/// 3f-2a: egy importköteg legfeljebb ennyi név (a helyi import kötegmérete is ennyi).
+pub const MAX_IMPORT_NAMES: usize = 50;
+/// 3f-2a: egy importfutás legfeljebb ennyi kódot kap (f1 = (i); a 256 nyitott kód korlátja mellett).
+pub const IMPORT_RUN_CODES: usize = 256;
+/// 3f-2a: a szerveren 24 óra alatt távolról legfeljebb ennyi sor vehető fel (f2 = (i); memóriában).
+pub const IMPORT_DAY_ROWS: usize = 500;
 
 // Hibakódok (a válaszban és a kliens hibaüzeneteiben).
 pub const E_UNAUTHORIZED: &str = "unauthorized";
@@ -298,6 +319,8 @@ pub const E_ADMIN_REUSED: &str = "admin_request_reused";
 pub const E_ADMIN_TARGET_DISABLED: &str = "admin_target_disabled";
 /// 3d-2: ilyen nevű dolgozó már van.
 pub const E_ADMIN_EXISTS: &str = "admin_exists";
+/// 3f-2a: a távoli import 24 órás korlátja (`IMPORT_DAY_ROWS` sor) betelt; helyben (`staff import`) nincs ilyen.
+pub const E_ADMIN_IMPORT_LIMIT: &str = "admin_import_limit";
 /// 3d-2: a szerver állapota a panel utolsó frissítése óta megváltozott (pl. az eszköz más
 /// identitást küldött, mint amit az admin látott); frissíteni és újra ellenőrizni kell.
 pub const E_ADMIN_STALE: &str = "admin_stale";
@@ -504,6 +527,32 @@ pub struct AdminCodeBody {
     pub name: String,
     pub code: String,
     pub expires_unix: u64,
+}
+
+/// 3f-2a: egy felvett dolgozó az importkötegből. A kód csak ebben a válaszban látszik; ha a futás kódkorlátja
+/// vagy a 256 nyitott kód betelt, `code` üres (később `AdminStaffCode`-dal kap).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AdminImportRow {
+    pub staff_id: String,
+    pub name: String,
+    pub code: Option<String>,
+    pub expires_unix: Option<u64>,
+}
+
+/// 3f-2a: az `AdminStaffImport` választeste.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AdminImportBody {
+    /// A felvett dolgozók, a kérés sorrendjében.
+    pub rows: Vec<AdminImportRow>,
+    /// A futás eddigi sorai és kódjai (ezzel a köteggel).
+    pub run_rows: u64,
+    pub run_codes: u64,
+    /// A futás ablakának vége (ezután a következő köteg új kódot kér).
+    pub window_until: u64,
+    /// Ennyi sor mehet még ma (24 óra) távolról.
+    pub day_rows_left: u64,
 }
 
 // ───────────────────────── Keretezés ─────────────────────────
