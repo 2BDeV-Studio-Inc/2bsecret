@@ -195,8 +195,12 @@ tagság a cégkönyvtárral összevetve, csoportmódosítás Ú szinten (távolr
   `AdminStaffImport` + `staff-import-v1`, kockázati szint: egy új TOTP-kóddal nyitott futás (5 perces ablak, egy
   kód a futásra; a munkamenet S ablaka nem elég), 50 soros kötegek mindent vagy semmit, futásonként 256 kód és
   500 sor / 24 óra a szerveren (memóriában, `docs/SCALING.md`), `MAX_STAFF`, idempotens `request_id` (a kódokkal,
-  10 perc, nullázva), kliens: 0600 kódfájl + kód nélküli napló, folytatás név szerint. Hátra: 3f-2b a panel
-  felülete (távoli és helyi), jóváhagyásra.
+  10 perc, nullázva), kliens: 0600 kódfájl + kód nélküli napló, folytatás név szerint.
+  **[3f-2b KÉSZ 2026-12-16, `phase3e` ág: import a helyi és a távoli panelen]** közös felület (`src/import_ui.rs`),
+  szabály nélkül: előnézet a közös kódból (minden hiba sorszámmal, hibás fájlnál nincs gomb), 0600-s kódfájl,
+  megerősítés, köteg-előrehaladás; távolról kódkérés az indításkor, a lejárt ablaknál és az elhasznált kódnál,
+  rossz kód = 3d-3; „Resume” a 10 perces ablakban ugyanazzal a `request_id`-vel, utána név szerint, és a maradék
+  felkínálása a (alapból kikapcsolt) kihagyás jelölőnégyzetével. A kód nem jelenik meg, nem marad a memóriában.
 
 ### 3.7 Vállalati kliens felület
 Üdvözlő képernyő ("Név + egyszeri kód"), TOTP beállítás, PIN beállítás, címtár (keresés, csoportok), "Új fájl titkosítása" egyszerű folyamattal:

@@ -848,7 +848,7 @@ A kapcsoló csak a meglévő nevet engedi el; a fájlon belüli ismétlődés é
 
 ## Ami nem része a 3f-1-nek
 
-* Távoli import: a protokoll és a szerver a 3f-2a (lent); a panel felülete a 3f-2b, külön jóváhagyásra.
+* Távoli import: a protokoll és a szerver a 3f-2a, a két panel felülete a 3f-2b (lent).
 * Import a helyi admin panelen (`twobsecret-admin --dir`): a CLI-vel azonos függvényekre épülhet, ha kell.
 * `group` oszlop: a csoportokat a csoportszerkesztő vagy az `org groups …` kezeli.
 * A helyi importnak nincs kvótája és új szerveroldali állapota (a `staff.json` és az `enroll.json` a meglévő fájlok),
@@ -858,8 +858,7 @@ A kapcsoló csak a meglévő nevet engedi el; a fájlon belüli ismétlődés é
 
 Kód: a szerveren `src/server_admin.rs` (`op_admin_staff_import`), a kliensen `src/mailbox_remote_admin.rs`
 (`RemoteAdmin::import_csv`, `resume_import`, `import_batch`), tesztek: `src/mailbox_import_tests.rs`, fuzz:
-`admin_formats` (a kérés és a válasz). A panel felülete (`twobsecret-admin --server`) és az import a helyi panelen a
-3f-2b. A sorok ellenőrzése **ugyanaz a kód**, mint a helyi importnál (`csv_import::check_batch_names`, `apply_batch`):
+`admin_formats` (a kérés és a válasz). A panelek felülete a 3f-2b (lent). A sorok ellenőrzése **ugyanaz a kód**, mint a helyi importnál (`csv_import::check_batch_names`, `apply_batch`):
 a kliens az előnézetben, a szerver minden kötegnél lefuttatja.
 
 ## Protokoll
@@ -910,7 +909,7 @@ frissességet, így egy ellopott jegy a kódbeírás utáni 5 percben tömegesen
 * Napló: a szerver nevet és kódot nem ír. A hibaüzenetek (amik verbose módban, illetve a kapcsolat hibájánál a
   naplóba kerülhetnek) név nélküliek; az `admin-counters.json` csak `staff_import` darabszámot tart.
 
-## Kliens (a panel 3f-2b felülete ezt hívja)
+## Kliens (a panel 3f-2b felülete ezt hívja: `plan_import` + `run_import`)
 
 * `import_csv`: előnézet a szerver dolgozólistájával (ugyanaz a CSV-ellenőrző, mint helyben; meglévő név: hiba
   sorszámmal, vagy a `skip_existing` kapcsolóval kihagyva, és a kihagyottak kiírva). Hibánál semmi nem megy el.
@@ -922,3 +921,62 @@ frissességet, így egy ellopott jegy a kódbeírás utáni 5 percben tömegesen
   kötegeket ugyanazzal a `request_id`-vel kéri újra, és a kódokat a kódfájlba írja. 10 perc után (a szerver már
   elfelejtette a választ) a dolgozólistából **név szerint** megmondja, ki jött létre kód nélkül (új kód kell, `staff
   code`) és ki nem (újra kell importálni). A maradék a `skip_existing` kapcsolóval importálható, a kihagyottak kiírva.
+
+# 3. fázis, 3f-2b: import a két admin panelen
+
+Kód: `src/import_ui.rs` (közös felület, mint a csoportszerkesztő), bekötve a helyi panelbe (`src/staff_ui.rs`,
+`twobsecret-admin --dir`) és a távoliba (`src/remote_admin_ui.rs`, `twobsecret-admin --server`). Tesztek:
+`src/import_ui_tests.rs` (kirajzolás, helyi panel), `src/mailbox_import_panel_tests.rs` (a távoli panel végponttól
+végpontig, valódi szerverrel).
+
+**A felületben nincs szabály.** Az előnézet a közös kódból jön: helyben `csv_import::plan_import`, távolról
+`RemoteAdmin::plan_import` (ugyanaz a `parse_staff_csv` / `split_existing` / `capacity_error`, plusz a távoli 500 soros
+korlát). A kódfájl helyét a közös `codes_out_problem` ellenőrzi (távolról `remote_codes_out_problem`, a naplóval). A
+futás a CLI-vel azonos `apply_import_with`, illetve a 3f-2a `run_import`.
+
+## Menet
+
+1. **Fájl:** „CSV file” + „Check file”. A panel legfeljebb 1 MiB + 1 bájtot olvas be; a túl nagy fájlt a közös
+   ellenőrzés utasítja el.
+2. **Előnézet:** hány dolgozót vesz fel, hányan kapnak most kódot, hányan nem (távolról ez becslés, a pontos számot
+   a szerver adja), hány dolgozó van már. **Minden hiba sorszámmal**; hibás fájlnál az „Import…” gomb meg sem jelenik.
+   A közös ellenőrzés előbb a fájl formai hibáit adja, a meglévő nevek ezek javítása után jönnek (mint a CLI-ben).
+3. **A kódfájl helye:** új fájl, 0600, `create_new`; meglévőt nem ír felül, és egy előző import `.partial` fájlját
+   név szerint jelenti.
+4. **Megerősítés:** „Confirm the import”: hány dolgozó, hány kód, melyik fájl.
+5. **Futás:** háttérszálon, előrehaladás-sávval („Batch 2 of 3: 100 of 120 employees added”). A futás alatt más
+   művelet nem indul a panelen.
+
+A meglévők kihagyása („Skip employees who already exist (they are listed)”) **alapból ki van kapcsolva**, és csak
+kifejezett bejelöléssel működik. Ha a beállítást az előnézet után változtatják, a panel új előnézetet kér. A
+kihagyottak sorszámmal, névvel és állapottal látszanak.
+
+## Távoli panel: TOTP
+
+* A futás elején a panel bekéri a kódot („Enter the code … to start the import”).
+* Ha a futás 5 perces ablaka lejár, újra kéri („The 5-minute window of this import closed …”), és a futás
+  ugyanazzal a köteggel folytatódik; az eddigiek megmaradnak.
+* Ha a beírt kód ebben a 30 másodperces lépésben már elhasználódott (`totp_code_used`): „This code was already used.
+  Wait for the next code in your app …”. A szerver ezt nem számolja hibás próbának.
+* Rossz kód: a 3d-3 viselkedése marad (a munkamenet véget ér, a panel új kódot kér); a kötegből semmi nem jön létre.
+* „Stop the import” a kódkérésnél: a futás megáll, és név szerint jelenti, mi készült el.
+
+## Megszakadás és folytatás
+
+* A panel ugyanazt mutatja, mint a CLI: kik jöttek létre (név szerint), hol a `.partial` kódfájl, és hogyan tovább.
+* **Távoli, „Resume”:** ha a napló megvan (`<kimenet>.import-journal`), a panel kiírja, hogy az import nem fejeződött
+  be. A 10 perces ablakon belül megmutatja a hátralévő időt; a „Resume” ugyanazzal a `request_id`-vel kéri vissza a
+  választ (kétszer senki nem jön létre), és a kódokat a fájlba írja. Az ablak után név szerint jelenti, kik jöttek
+  létre kód nélkül („New code” kell) és kik nem.
+* **A maradék felkínálása:** ha a folytatás után maradt felveendő rész (lejárt az ablak, vagy egy köteg el sem ment),
+  a panel felkínálja a maradék importját: a kihagyás jelölőnégyzetét az admin jelöli be (alapból ki), ugyanazzal a
+  CSV-vel és egy ÚJ kódfájllal; a kihagyottak név szerint látszanak.
+* **Helyben** nincs napló: a félbemaradt import `.partial` fájlját a közös üzenet név szerint jelenti, a maradék a
+  jelölőnégyzettel importálható.
+
+## Kódok
+
+A futás a kódokat közvetlenül a fájlba írja, és utána nullázza (helyben az `AddedStaff`, távolról az `AdminImportRow`
+kódjai, a kódfájl sorai `Zeroizing`-ben; a távoli válasz nyers bájtjai is). A felülethez csak darabszám, név és
+fájlnév jut: kódot nem mutat, nem tart, és vágólapra sem tesz (az import eredményénél nincs „Copy” gomb). A tesztek
+minden képkockán ellenőrzik, hogy kód nem jelenik meg.

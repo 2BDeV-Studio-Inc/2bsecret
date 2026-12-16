@@ -176,8 +176,16 @@ Plan: `docs/PHASE3-PLAN.md`. Stop points: report after each part; permission mat
   runs every 60 s in the accept loop. Client `RemoteAdmin::import_csv` (caps check first: old server = clear error,
   nothing sent), `<out>.partial` 0600 + `<out>.import-journal` (0600, no codes, `pending` before each send),
   `resume_import` (≤10 min same request_id, else names: need new code / not created). SCALING rows `admin.imports.*`.
-  Next: 3f-2b (remote panel UI + local panel import) only after owner approval.
-Planned: 3f-2b panel UI for the import; later: parallel client upload, fan-out variant B; phase 4 hash-chained
+  3f-2b DONE 2026-12-16 (branch `phase3e`): `src/import_ui.rs` (`import_ui`, gui) = shared import UI for both panels
+  (`ImportDraft`, `import_editor`, `ImportJob` worker thread + events, `start_local`/`start_remote`/`start_resume`);
+  NO rules in the UI: preview from `csv_import::plan_import` / `RemoteAdmin::plan_import`, out path via shared
+  `codes_out_problem` / `remote_codes_out_problem`, run via `apply_import_with` (progress) / `run_import`. Skip box
+  `PANEL_SKIP_LABEL`, off by default; after a resume that leaves rows the panel offers it (`offer_rest`). Codes are
+  wiped after writing (`wipe_codes`, `Zeroizing`), never shown or copied. Remote import test hooks live in
+  `RemoteAdmin::hooks` (worker thread), not thread-locals. Tests: `src/import_ui_tests.rs`,
+  `src/mailbox_import_panel_tests.rs`.
+  Next: phase 3 close (0.9.0 readiness report) only after owner approval.
+Planned: phase 3 close; later: parallel client upload, fan-out variant B; phase 4 hash-chained
 metadata log, optional company recovery (Shamir), hardware keys/passkeys, root rotation tooling, packaging, threat model, SBOM.
 Recovery key for the company is OPTIONAL and must be visible in the UI when on (it breaks zero-trust).
 
