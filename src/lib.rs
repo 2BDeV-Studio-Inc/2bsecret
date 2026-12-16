@@ -61,6 +61,9 @@ pub mod server;
 pub mod staff_ui;
 #[cfg(feature = "gui")]
 pub mod remote_admin_ui;
+/// 3f-2b: CSV-import, a két admin panel közös felülete.
+#[cfg(feature = "gui")]
+pub(crate) mod import_ui;
 // Vállalati mód, 2. fázis: cégkulcs, cégkönyvtár.
 pub mod org;
 pub mod totp;

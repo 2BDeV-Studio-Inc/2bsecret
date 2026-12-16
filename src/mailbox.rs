@@ -5114,6 +5114,9 @@ mod phase2_tests {
                 import_journal_path, ImportCodeReason, RemoteAdmin,
             };
             include!("mailbox_import_tests.rs");
+            // 3f-2b: a távoli panel importja végponttól végpontig.
+            #[cfg(feature = "gui")]
+            include!("mailbox_import_panel_tests.rs");
         }
 
         /// 3d-3: a távoli admin panel végponttól végpontig.

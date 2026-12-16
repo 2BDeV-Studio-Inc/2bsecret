@@ -77,6 +77,8 @@ pub struct AdminApp {
     groups_draft: Option<GroupsDraft>,
     /// Aláírás előtti összefoglaló (a változások listája).
     confirm_groups: Option<Vec<String>>,
+    // ── 3f-2b: CSV-import (a távoli panellel közös felület) ──
+    pub(crate) import: crate::import_ui::ImportDraft,
 }
 
 /// 3e-2: egy dolgozó a csoportszerkesztőhöz (a helyi és a távoli panel közös formája).
@@ -349,6 +351,7 @@ impl AdminApp {
             groups_info: Ok(None),
             groups_draft: None,
             confirm_groups: None,
+            import: crate::import_ui::ImportDraft::new(false),
         };
         a.refresh();
         a
@@ -984,8 +987,50 @@ impl AdminApp {
         self.refresh();
     }
 
+    /// 3f-2b: a CSV-import (közös felület; a sorokat a közös `csv_import` kód ellenőrzi és veszi fel).
+    pub(crate) fn import_ui(&mut self, ui: &mut egui::Ui) {
+        use crate::import_ui::{import_editor, ImportAction};
+        match import_editor(ui, &mut self.import, false) {
+            Some(ImportAction::Preview) => self.import_preview(),
+            Some(ImportAction::Start) => self.import_start(),
+            // helyben nincs napló: a félbemaradt import `.partial` fájlját a közös üzenet név szerint jelenti
+            Some(ImportAction::Resume) | None => {}
+        }
+    }
+
+    /// A „Check file” gomb: a fájl beolvasása és az előnézet a közös kóddal (`plan_import`).
+    pub(crate) fn import_preview(&mut self) {
+        let path = PathBuf::from(self.import.csv_path.trim());
+        let skip = self.import.skip_existing;
+        match crate::import_ui::read_csv_file(&path)
+            .and_then(|data| staff::csv_import::plan_import(&self.dir, &data, skip).map(|plan| (data, plan)))
+        {
+            Ok((data, plan)) => self.import.set_preview(data, plan, skip),
+            Err(e) => {
+                self.import.preview = None;
+                self.import.load_error = Some(format!("{e:#}"));
+            }
+        }
+    }
+
+    /// A „Confirm import” gomb.
+    pub(crate) fn import_start(&mut self) {
+        if self.import.can_start() {
+            crate::import_ui::start_local(&mut self.import, self.dir.clone());
+        }
+    }
+
     /// Egy képkocka kirajzolása (a program és a tesztek is ezt hívják).
     pub fn show(&mut self, ctx: &egui::Context) {
+        if self.import.running() {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+        if self.import.job.is_some() {
+            self.import.poll();
+            if self.import.job.is_none() {
+                self.refresh();
+            }
+        }
         if self.last_refresh.elapsed() > REFRESH {
             self.refresh();
         }
@@ -1036,6 +1081,13 @@ impl AdminApp {
                 let color = if *good { egui::Color32::from_rgb(40, 150, 70) } else { egui::Color32::from_rgb(200, 60, 60) };
                 ui.colored_label(color, msg);
             }
+            ui.separator();
+
+            let mut header = egui::CollapsingHeader::new("Import employees from a CSV file").id_source("csv_import");
+            if self.import.running() || self.import.preview.is_some() || self.import.result.is_some() {
+                header = header.open(Some(true));
+            }
+            header.show(ui, |ui| self.import_ui(ui));
             ui.separator();
 
             ui.strong(format!("Employees ({})", self.staff.len()));

@@ -127,6 +127,8 @@ pub(crate) enum Done {
     Published(anyhow::Result<AdminPublishedBody>),
     /// 3e-2: a közzététel bemenetei és a csoportlista (a saját horgonnyal ellenőrizve).
     Groups(anyhow::Result<(AdminPublishInputs, Result<Vec<OrgGroup>, String>)>),
+    /// 3f-2b: az import előnézete (a fájl, a közös kód terve, a kihagyás akkori állása).
+    ImportPlan(anyhow::Result<(Vec<u8>, crate::server::staff::csv_import::ImportPlan, bool)>),
 }
 
 type Job = Box<dyn FnOnce(&RemoteAdmin) -> Done + Send>;
@@ -180,6 +182,8 @@ pub struct RemoteAdminApp {
     pub(crate) pin_confirmed: bool,
     /// A megerősítő jelölőnégyzet.
     pub(crate) pin_ack: bool,
+    // ── 3f-2b: CSV-import (a helyi panellel közös felület) ──
+    pub(crate) import: crate::import_ui::ImportDraft,
 }
 
 impl RemoteAdminApp {
@@ -222,6 +226,7 @@ impl RemoteAdminApp {
             groups_draft: None,
             pin_confirmed: false,
             pin_ack: false,
+            import: crate::import_ui::ImportDraft::new(true),
         };
         if a.ra.needs_pin_confirmation() {
             // Szervertől rögzített cégkulcs: előbb az admin összeveti; addig semmi nem megy ki.
@@ -266,7 +271,8 @@ impl RemoteAdminApp {
     /// Háttérművelet indítása (egyszerre egy). Megerősítetlen, szervertől rögzített ujjlenyomattal
     /// semmi nem indul (minden hálózati ellenőrzés erre az ujjlenyomatra támaszkodna).
     fn run(&mut self, what: &'static str, job: impl FnOnce(&RemoteAdmin) -> Done + Send + 'static) {
-        if self.busy.is_some() {
+        // egyszerre egy művelet; egy futó import alatt sem indul más (a frissítés is megvárja)
+        if self.busy.is_some() || self.import.running() {
             return;
         }
         if self.pin_unconfirmed() {
@@ -412,6 +418,13 @@ impl RemoteAdminApp {
                 self.groups_inputs = Some(inputs);
                 self.groups_view = Some(view);
             }
+            Done::ImportPlan(Ok((data, plan, skip))) => self.import.set_preview(data, plan, skip),
+            Done::ImportPlan(Err(e)) => {
+                // régebbi szerver, hálózat vagy a kapu: a szöveg az importnál is látszik
+                self.import.preview = None;
+                self.import.load_error = Some(format!("{e:#}"));
+                self.fail(e);
+            }
             Done::Published(Ok(b)) => {
                 let mut parts = Vec::new();
                 if let Some(v) = b.groups_version {
@@ -459,6 +472,7 @@ impl RemoteAdminApp {
         self.risky_code = Zeroizing::new(String::new());
         self.planned_code = Zeroizing::new(String::new());
         self.planned = None;
+        self.import.code = Zeroizing::new(String::new());
     }
 
     /// Időzítők: legfeljebb 5 perc a titkoknak, automatikus frissítés.
@@ -670,10 +684,70 @@ impl RemoteAdminApp {
 
     // ── kirajzolás ──
 
+    /// 3f-2b: a futó import eseményei. A futás hibája, ha a szerver elutasította, a 3d-3 szerint hat (pl.
+    /// rossz kódnál a munkamenet véget ér, új kód kell); a név szerinti jelentés az importnál látszik.
+    pub(crate) fn poll_import(&mut self) {
+        if self.import.job.is_none() {
+            return;
+        }
+        let failed = self.import.poll();
+        if self.import.job.is_none() {
+            if let Some(e) = failed {
+                if ra::refusal_code(&e).is_some() {
+                    self.fail(e);
+                }
+            }
+            self.refresh();
+        }
+    }
+
+    /// 3f-2b: a CSV-import (közös felület; előnézet és futás a kliens közös kódjával).
+    fn import_ui(&mut self, ui: &mut egui::Ui) {
+        use crate::import_ui::{import_editor, ImportAction};
+        ui.strong("Import employees from a CSV file");
+        match import_editor(ui, &mut self.import, self.busy.is_some()) {
+            Some(ImportAction::Preview) => self.import_preview(),
+            Some(ImportAction::Start) => self.import_start(),
+            Some(ImportAction::Resume) => self.import_resume(),
+            None => {}
+        }
+    }
+
+    /// A „Check file” gomb: a fájl beolvasása itt, az előnézet a szerver dolgozólistájával (a kliens közös
+    /// kódja, `RemoteAdmin::plan_import`; régebbi szervernél érthető hiba).
+    pub(crate) fn import_preview(&mut self) {
+        let path = PathBuf::from(self.import.csv_path.trim());
+        let skip = self.import.skip_existing;
+        match crate::import_ui::read_csv_file(&path) {
+            Ok(data) => self.run("Checking the file", move |ra| {
+                Done::ImportPlan(ra.plan_import(&data, skip).map(|plan| (data, plan, skip)))
+            }),
+            Err(e) => {
+                self.import.preview = None;
+                self.import.load_error = Some(format!("{e:#}"));
+            }
+        }
+    }
+
+    /// A „Confirm import” gomb (háttérszálon; a kódot a felülettől kéri).
+    pub(crate) fn import_start(&mut self) {
+        if self.import.can_start() && self.busy.is_none() {
+            crate::import_ui::start_remote(&mut self.import, self.ra.clone());
+        }
+    }
+
+    /// A „Resume” gomb: egy be nem fejezett távoli import folytatása (kódot nem kér).
+    pub(crate) fn import_resume(&mut self) {
+        if self.import.unfinished && !self.import.running() && self.busy.is_none() {
+            crate::import_ui::start_resume(&mut self.import, self.ra.clone());
+        }
+    }
+
     pub fn show(&mut self, ctx: &egui::Context) {
         self.poll();
+        self.poll_import();
         self.tick();
-        if self.busy.is_some() || self.signer.is_some() || self.fresh_left() > 0 {
+        if self.busy.is_some() || self.signer.is_some() || self.fresh_left() > 0 || self.import.running() {
             ctx.request_repaint_after(Duration::from_millis(500));
         } else {
             ctx.request_repaint_after(Duration::from_secs(5));
@@ -834,6 +908,8 @@ impl RemoteAdminApp {
         self.key_ui(ui);
         ui.separator();
         self.staff_ui(ui);
+        ui.separator();
+        self.import_ui(ui);
         ui.separator();
         self.devices_ui(ui);
         ui.separator();
