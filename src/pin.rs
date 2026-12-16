@@ -13,8 +13,10 @@
 //! végigpróbálható, ezért a PIN-burok csak a borssal együtt ad védelmet. Ha a bors nem érhető el,
 //! a PIN nem használható (zárt hiba), a mesterjelszó igen.
 //!
-//! **Hibás-próba számláló:** `pin_state.json`, a borsból képzett HMAC-kal védve, Linuxon/macOS-en
-//! a kulcstárban is tükrözve; a kettő közül a nagyobbik számít (a fájl egymagában visszaállítható).
+//! **Hibás-próba számláló:** `pin_state.json`, a borsból képzett HMAC-kal védve, és az
+//! OS-kulcstárban is tükrözve (Linux: Secret Service, macOS: Keychain, Windows:
+//! Hitelesítőadat-kezelő); a kettő közül a nagyobbik számít (a fájl egymagában visszaállítható).
+//! Tükör nélkül (kulcstár nélküli build) a PIN nem használható.
 //! A számlálót a próba ELŐTT növeljük, így a program megölése a próba közben sem nullázza. Sérült
 //! vagy hamisított számláló: zárt hiba (kimerültnek számít). [`MAX_PIN_FAILS`] hibás PIN után a
 //! PIN-burok és a bors törlődik; a mesterjelszóval tovább lehet lépni és új PIN-t beállítani.
@@ -161,40 +163,80 @@ pub fn check_pin_rules(pin: &str) -> Result<()> {
 
 // ───────────────────────── Bors és számláló-tükör (OS) ─────────────────────────
 
-/// Kulcstár nélküli build (GUI nélküli szerver): a PIN nem használható (zárt hiba).
-#[cfg(all(not(target_os = "windows"), not(feature = "keystore")))]
-mod os {
+/// A számláló tükre az OS-kulcstárban, MINDEN platformon a `keyring` crate-tel: Linuxon a Secret
+/// Service, macOS-en a Keychain, Windowson a Hitelesítőadat-kezelő (Credential Manager, általános
+/// hitelesítő adat, `pin-fails-<ujjlenyomat>.2bsecret`). A tükör a készülékmappán kívül van, így a
+/// mappa (vagy csak a `pin_state.json`) régebbi példányának visszamásolása nem ad vissza próbákat.
+#[cfg(feature = "keystore")]
+mod mirror {
+    use super::*;
+    use keyring::Entry;
+
+    pub(super) fn entry(kind: &str, fp: &str) -> Result<Entry> {
+        Entry::new("2bsecret", &format!("{kind}-{fp}")).map_err(|e| anyhow!("Keyring access error: {e}"))
+    }
+
+    /// A számláló kulcstárbeli tükre: `wrap_id:fails`.
+    pub fn mirror_get(fp: &str) -> Result<Option<(String, u32)>> {
+        match entry("pin-fails", fp)?.get_password() {
+            Ok(s) => {
+                let (id, n) = s.split_once(':').ok_or_else(|| anyhow!("Corrupt PIN counter in the keyring"))?;
+                let n: u32 = n.parse().map_err(|_| anyhow!("Corrupt PIN counter in the keyring"))?;
+                Ok(Some((id.to_string(), n)))
+            }
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(anyhow!("The OS keyring is not available ({e})")),
+        }
+    }
+
+    pub fn mirror_set(fp: &str, wrap_id: &str, fails: u32) -> Result<()> {
+        entry("pin-fails", fp)?
+            .set_password(&format!("{wrap_id}:{fails}"))
+            .map_err(|e| anyhow!("Cannot store the PIN counter in the OS keyring: {e}"))
+    }
+
+    pub const HAS_MIRROR: bool = true;
+}
+
+/// Kulcstár nélküli build (GUI nélküli szerver): tükör nincs, ezért a PIN nem használható (zárt
+/// hiba; tükör nélkül a számlálófájl visszamásolható lenne).
+#[cfg(not(feature = "keystore"))]
+mod mirror {
     use super::*;
 
-    fn unavailable() -> anyhow::Error {
+    pub(super) fn unavailable() -> anyhow::Error {
         anyhow!("PIN unlock needs the OS key store; this build was made without it")
     }
-    pub fn pepper_store(_dir: &Path, _fp: &str, _pepper: &[u8]) -> Result<()> {
-        Err(unavailable())
-    }
-    pub fn pepper_load(_dir: &Path, _fp: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
-        Err(unavailable())
-    }
-    pub fn pepper_delete(_dir: &Path, _fp: &str) {}
     pub fn mirror_get(_fp: &str) -> Result<Option<(String, u32)>> {
         Err(unavailable())
     }
     pub fn mirror_set(_fp: &str, _wrap_id: &str, _fails: u32) -> Result<()> {
         Err(unavailable())
     }
-    pub fn mirror_delete(_fp: &str) {}
 
     pub const HAS_MIRROR: bool = false;
 }
 
-#[cfg(all(not(target_os = "windows"), feature = "keystore"))]
+/// Kulcstár nélküli build (GUI nélküli szerver): a PIN nem használható (zárt hiba).
+#[cfg(all(not(target_os = "windows"), not(feature = "keystore")))]
 mod os {
     use super::*;
-    use keyring::Entry;
+    pub use super::mirror::{mirror_get, mirror_set, HAS_MIRROR};
 
-    fn entry(kind: &str, fp: &str) -> Result<Entry> {
-        Entry::new("2bsecret", &format!("{kind}-{fp}")).map_err(|e| anyhow!("Keyring access error: {e}"))
+    pub fn pepper_store(_dir: &Path, _fp: &str, _pepper: &[u8]) -> Result<()> {
+        Err(super::mirror::unavailable())
     }
+    pub fn pepper_load(_dir: &Path, _fp: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        Err(super::mirror::unavailable())
+    }
+    pub fn pepper_delete(_dir: &Path, _fp: &str) {}
+}
+
+#[cfg(all(not(target_os = "windows"), feature = "keystore"))]
+mod os {
+    use super::mirror::entry;
+    use super::*;
+    pub use super::mirror::{mirror_get, mirror_set, HAS_MIRROR};
 
     pub fn pepper_store(_dir: &Path, fp: &str, pepper: &[u8]) -> Result<()> {
         let enc = Zeroizing::new(B64.encode(pepper));
@@ -223,40 +265,15 @@ mod os {
             let _ = e.delete_credential();
         }
     }
-
-    /// A számláló kulcstárbeli tükre: `wrap_id:fails`.
-    pub fn mirror_get(fp: &str) -> Result<Option<(String, u32)>> {
-        match entry("pin-fails", fp)?.get_password() {
-            Ok(s) => {
-                let (id, n) = s.split_once(':').ok_or_else(|| anyhow!("Corrupt PIN counter in the keyring"))?;
-                let n: u32 = n.parse().map_err(|_| anyhow!("Corrupt PIN counter in the keyring"))?;
-                Ok(Some((id.to_string(), n)))
-            }
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(anyhow!("The OS keyring is not available ({e})")),
-        }
-    }
-
-    pub fn mirror_set(fp: &str, wrap_id: &str, fails: u32) -> Result<()> {
-        entry("pin-fails", fp)?
-            .set_password(&format!("{wrap_id}:{fails}"))
-            .map_err(|e| anyhow!("Cannot store the PIN counter in the OS keyring: {e}"))
-    }
-
-    pub fn mirror_delete(fp: &str) {
-        if let Ok(e) = entry("pin-fails", fp) {
-            let _ = e.delete_credential();
-        }
-    }
-
-    pub const HAS_MIRROR: bool = true;
 }
 
-/// Windows: a bors DPAPI-val védett fájlban van; kulcstár-tükör nincs, ott a számlálót csak a
-/// borsból képzett MAC védi (a fájl régebbi, érvényes változata visszamásolható: SECURITY.md).
+/// Windows: a bors DPAPI-val védett fájlban van a készülékmappában; a számláló tükre a
+/// Hitelesítőadat-kezelőben (lásd `mirror`). 0.9.0 előtt itt nem volt tükör, és a számlálófájl
+/// régebbi, érvényes példányának visszamásolása visszaadta a próbákat.
 #[cfg(target_os = "windows")]
 mod os {
     use super::*;
+    pub use super::mirror::{mirror_get, mirror_set, HAS_MIRROR};
     use windows_dpapi::{decrypt_data, encrypt_data, Scope};
 
     fn pepper_path(dir: &Path) -> PathBuf {
@@ -284,16 +301,6 @@ mod os {
     pub fn pepper_delete(dir: &Path, _fp: &str) {
         let _ = fs::remove_file(pepper_path(dir));
     }
-
-    pub fn mirror_get(_fp: &str) -> Result<Option<(String, u32)>> {
-        Ok(None)
-    }
-    pub fn mirror_set(_fp: &str, _wrap_id: &str, _fails: u32) -> Result<()> {
-        Ok(())
-    }
-    pub fn mirror_delete(_fp: &str) {}
-
-    pub const HAS_MIRROR: bool = false;
 }
 
 // ───────────────────────── Kulcsok ─────────────────────────
@@ -385,12 +392,16 @@ fn write_fails(dir: &Path, f: &PinFile, pepper: &[u8], fails: u32) -> Result<()>
     write_file_atomic(&state_path(dir), &serde_json::to_vec_pretty(&st)?)
 }
 
-/// A PIN-burok és minden hozzá tartozó adat törlése (zárolás vagy kikapcsolás).
-fn wipe(dir: &Path, fp: &str) {
+/// A PIN-burok és minden hozzá tartozó adat törlése (zárolás vagy kikapcsolás). A tükör NEM
+/// törlődik: ennek a beállításnak a `wrap_id`-jére kimerült értéket kap (sírkő). Ha valaki a
+/// készülékmappa régebbi példányát visszamásolja (Windowson a bors is ott van, DPAPI-fájlban), a
+/// visszaállított burok kimerült számlálót lát, és nem kap új próbákat. Új PIN új `wrap_id`-t kap,
+/// és felülírja a sírkövet.
+fn wipe(dir: &Path, f: &PinFile) {
+    let _ = os::mirror_set(&f.fingerprint, &f.wrap_id, MAX_PIN_FAILS);
     let _ = fs::remove_file(pin_path(dir));
     let _ = fs::remove_file(state_path(dir));
-    os::pepper_delete(dir, fp);
-    os::mirror_delete(fp);
+    os::pepper_delete(dir, &f.fingerprint);
 }
 
 fn load_pin_file(dir: &Path) -> Result<Option<PinFile>> {
@@ -449,7 +460,7 @@ pub fn set_pin(dir: &Path, master_password: &[u8], pin: &str) -> Result<()> {
     check_key_material(&secret, &identity.public_key_b64, &identity.ml_kem_public_key_b64)?;
     let fp = identity.fingerprint.clone();
     if let Ok(Some(old)) = load_pin_file(dir) {
-        wipe(dir, &old.fingerprint);
+        wipe(dir, &old);
     }
 
     let mut pepper = Zeroizing::new([0u8; PEPPER_LEN]);
@@ -487,7 +498,7 @@ pub fn set_pin(dir: &Path, master_password: &[u8], pin: &str) -> Result<()> {
     // Kör-ellenőrzés a számláló érintése nélkül.
     let back = open_wrap(&f, pin, pepper.as_ref())?;
     if back.as_slice() != secret.as_slice() {
-        wipe(dir, &fp);
+        wipe(dir, &f);
         return Err(anyhow!("Self-check failed: the PIN wrap could not be opened again"));
     }
     Ok(())
@@ -510,7 +521,7 @@ fn open_wrap(f: &PinFile, pin: &str, pepper: &[u8]) -> Result<Zeroizing<Vec<u8>>
 /// A PIN kikapcsolása (a mesterjelszó marad).
 pub fn remove_pin(dir: &Path) -> Result<()> {
     if let Some(f) = load_pin_file(dir).ok().flatten() {
-        wipe(dir, &f.fingerprint);
+        wipe(dir, &f);
     } else {
         let _ = fs::remove_file(pin_path(dir));
         let _ = fs::remove_file(state_path(dir));
@@ -571,7 +582,7 @@ pub fn unlock_with_pin(dir: &Path, pin: &str) -> Result<UnlockedIdentity> {
     let pepper = os::pepper_load(dir, &f.fingerprint)?.ok_or_else(missing_pepper)?;
     let fails = read_fails(dir, &f, &pepper)?;
     if fails >= MAX_PIN_FAILS {
-        wipe(dir, &f.fingerprint);
+        wipe(dir, &f);
         return Err(PinError::LockedOut.into());
     }
     // A próba ELŐTT növelünk: a program megölése a próba közben sem ad ingyen próbát.
@@ -583,14 +594,14 @@ pub fn unlock_with_pin(dir: &Path, pin: &str) -> Result<UnlockedIdentity> {
             Ok(unlocked)
         }
         Err(_) if fails + 1 >= MAX_PIN_FAILS => {
-            wipe(dir, &f.fingerprint);
+            wipe(dir, &f);
             Err(PinError::LockedOut.into())
         }
         Err(_) => Err(PinError::Wrong { remaining: MAX_PIN_FAILS - (fails + 1) }.into()),
     }
 }
 
-/// Van-e kulcstár-tükör ezen a rendszeren (Windowson nincs).
+/// Van-e kulcstár-tükör ebben a buildben (kulcstár nélküli buildben nincs, ott a PIN sem megy).
 pub fn has_counter_mirror() -> bool {
     os::HAS_MIRROR
 }
@@ -611,7 +622,27 @@ mod tests {
         const PW: &[u8] = b"correct horse battery staple 42";
         const PIN: &str = "135790";
 
-        fn setup() -> Option<(std::sync::MutexGuard<'static, ()>, tempfile::TempDir, std::path::PathBuf)> {
+        /// A kulcstár-zár, és a végén a tesztidentitás kulcstár-bejegyzéseinek (bors, számláló-tükör
+        /// vagy sírkő) törlése: a valódi kulcstárban ne maradjon szemét a tesztek után.
+        struct Guard {
+            fp: String,
+            _lock: std::sync::MutexGuard<'static, ()>,
+        }
+
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                #[cfg(feature = "keystore")]
+                for kind in ["pin-pepper", "pin-fails"] {
+                    if let Ok(e) = crate::pin::mirror::entry(kind, &self.fp) {
+                        let _ = e.delete_credential();
+                    }
+                }
+                #[cfg(not(feature = "keystore"))]
+                let _ = &self.fp;
+            }
+        }
+
+        fn setup() -> Option<(Guard, tempfile::TempDir, std::path::PathBuf)> {
             let g = KEYSTORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             if !keystore_available() {
                 return None;
@@ -620,7 +651,8 @@ mod tests {
             let dev = t.path().join("dev");
             generate_device_identity(&dev, PW).unwrap();
             crate::ensure_signing_keys(&dev, PW).unwrap();
-            Some((g, t, dev))
+            let fp = load_identity(&dev).unwrap().fingerprint;
+            Some((Guard { fp, _lock: g }, t, dev))
         }
 
         fn sample(dev: &Path) -> PathBuf {
@@ -730,6 +762,72 @@ mod tests {
             f.wrap_id = "f".repeat(32); // a tükörrel sem egyezik: zárt hiba
             fs::write(pin_path(&dev), serde_json::to_vec(&f).unwrap()).unwrap();
             assert!(unlock_with_pin(&dev, PIN).is_err());
+            remove_pin(&dev).unwrap();
+        }
+
+        /// A készülékmappa PIN-hez tartozó fájljai (Windowson a DPAPI-s bors is itt van).
+        fn pin_files(dev: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+            fs::read_dir(dev)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("pin_"))
+                .map(|e| (e.path(), fs::read(e.path()).unwrap()))
+                .collect()
+        }
+
+        fn restore(dev: &Path, snap: &[(PathBuf, Vec<u8>)]) {
+            for (p, _) in pin_files(dev) {
+                fs::remove_file(p).unwrap();
+            }
+            for (p, d) in snap {
+                fs::write(p, d).unwrap();
+            }
+        }
+
+        /// A támadás valódi kulcstáron (Windowson Hitelesítőadat-kezelő + DPAPI): a mappa régebbi
+        /// példányának visszamásolása sem a hibás próbák, sem a kikapcsolás, sem a zárolás után
+        /// nem ad vissza próbákat. Tükör nélkül (Windows 0.9.0 előtt) itt 10 próba jött vissza.
+        #[test]
+        fn restoring_an_old_copy_of_the_pin_files_gives_no_attempts_back() {
+            let Some((_g, _t, dev)) = setup() else { return };
+            set_pin(&dev, PW, PIN).unwrap();
+            let snap = pin_files(&dev);
+            assert!(snap.iter().any(|(p, _)| p == &pin_path(&dev)) && snap.iter().any(|(p, _)| p == &state_path(&dev)));
+            if cfg!(target_os = "windows") {
+                assert_eq!(snap.len(), 3, "the DPAPI pepper file is part of the snapshot");
+            }
+            for _ in 0..3 {
+                unlock_with_pin(&dev, "246813").unwrap_err();
+            }
+            restore(&dev, &snap);
+            assert_eq!(pin_status(&dev).remaining, Some(MAX_PIN_FAILS - 3));
+            assert_eq!(remaining(unlock_with_pin(&dev, "246813").unwrap_err()), Some(MAX_PIN_FAILS - 4));
+
+            // Kikapcsolás, majd a régi fájlok vissza: a jó PIN sem nyit (sírkő a tükörben, vagy
+            // Linuxon/macOS-en a kulcstárból törölt bors).
+            remove_pin(&dev).unwrap();
+            restore(&dev, &snap);
+            assert!(unlock_with_pin(&dev, PIN).is_err(), "restored PIN files opened after the PIN was turned off");
+            assert_ne!(pin_status(&dev).remaining, Some(MAX_PIN_FAILS));
+
+            // Zárolás, majd a régi fájlok vissza: ugyanígy.
+            set_pin(&dev, PW, PIN).unwrap();
+            let snap = pin_files(&dev);
+            for _ in 1..MAX_PIN_FAILS {
+                unlock_with_pin(&dev, "246813").unwrap_err();
+            }
+            let e = unlock_with_pin(&dev, "246813").unwrap_err();
+            assert!(matches!(e.downcast_ref::<PinError>(), Some(PinError::LockedOut)), "{e:#}");
+            restore(&dev, &snap);
+            let e = unlock_with_pin(&dev, PIN).expect_err("restored PIN files opened after the lockout");
+            if cfg!(target_os = "windows") {
+                // A bors a visszamásolt mappában van: a tükör sírköve zár.
+                assert!(matches!(e.downcast_ref::<PinError>(), Some(PinError::LockedOut)), "{e:#}");
+            }
+            // Új PIN új wrap_id-vel: a sírkő nem zavarja.
+            set_pin(&dev, PW, PIN).unwrap();
+            assert_eq!(pin_status(&dev).remaining, Some(MAX_PIN_FAILS));
+            unlock_with_pin(&dev, PIN).unwrap();
             remove_pin(&dev).unwrap();
         }
 

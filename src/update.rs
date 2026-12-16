@@ -633,6 +633,49 @@ pub(crate) mod tests {
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
+    /// A futó rendszer programfájljának fejléce a tesztek hamis „programjához”: Linuxon ELF,
+    /// Windowson PE (`MZ`), macOS-en 64 bites Mach-O. A termék ellenőrzése ettől nem lazul:
+    /// a többi rendszer fejlécét elutasítja (`only_this_systems_program_header_is_installed`).
+    pub(crate) fn native_program_header() -> &'static [u8] {
+        if cfg!(target_os = "windows") {
+            b"MZ\x90\x00"
+        } else if cfg!(target_os = "macos") {
+            &[0xcf, 0xfa, 0xed, 0xfe]
+        } else {
+            b"\x7fELF"
+        }
+    }
+
+    #[test]
+    fn only_this_systems_program_header_is_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, head: &[u8]| {
+            let p = dir.path().join(name);
+            let mut d = head.to_vec();
+            d.extend_from_slice(&[0u8; 64]);
+            fs::write(&p, d).unwrap();
+            p
+        };
+        assert!(looks_like_executable(&write("native", native_program_header())));
+        let known: [(&str, &[u8]); 4] = [
+            ("linux", b"\x7fELF"),
+            ("windows", b"MZ\x90\x00"),
+            ("macos", &[0xcf, 0xfa, 0xed, 0xfe]),
+            ("macos", &[0xca, 0xfe, 0xba, 0xbe]),
+        ];
+        let os = std::env::consts::OS;
+        if ["linux", "windows", "macos"].contains(&os) {
+            for (i, (for_os, head)) in known.iter().enumerate() {
+                let p = write(&format!("h{i}"), head);
+                assert_eq!(looks_like_executable(&p), *for_os == os, "{for_os} header on {os}");
+            }
+            assert!(!looks_like_executable(&write("script", b"#!/bin/sh\nrm -rf ~")));
+            assert!(!looks_like_executable(&write("zeros", &[0u8; 4])));
+            fs::write(dir.path().join("short"), b"MZ").unwrap();
+            assert!(!looks_like_executable(&dir.path().join("short")));
+        }
+    }
+
     fn keys() -> (ReleaseKeys, Vec<TrustedKey>) {
         let k = generate_release_keys().unwrap();
         let t = trusted_key_from_b64(&k.ed25519_pk_b64, &k.ml_dsa_pk_b64).unwrap();
@@ -866,7 +909,7 @@ pub(crate) mod tests {
         let (k, trust) = keys();
         let srv = TestServer::start();
         let program: Vec<u8> = {
-            let mut v = b"\x7fELF".to_vec();
+            let mut v = native_program_header().to_vec();
             v.extend((0..200_000u32).map(|i| (i % 251) as u8));
             v
         };

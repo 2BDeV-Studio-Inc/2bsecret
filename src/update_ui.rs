@@ -530,7 +530,8 @@ mod tests {
         let k = generate_release_keys().unwrap();
         let keys = vec![trusted_key_from_b64(&k.ed25519_pk_b64, &k.ml_dsa_pk_b64).unwrap()];
         let srv = TestServer::start();
-        let mut program = b"\x7fELF".to_vec();
+        // A futó rendszer fejléce: a telepítő csak ilyet fogad el (Linux ELF, Windows MZ, macOS Mach-O).
+        let mut program = update::tests::native_program_header().to_vec();
         program.extend((0..50_000u32).map(|i| (i % 249) as u8));
         let art = UpdateArtifact {
             target: update::platform_target(),
@@ -579,7 +580,16 @@ mod tests {
         wait_idle(&mut app, &ctx);
         assert!(matches!(app.ui_state.upd.phase, Phase::Installed { .. }), "{}", app.status);
         assert_eq!(fs::read(&exe).unwrap(), program);
-        assert_eq!(fs::read_dir(dir.path()).unwrap().filter(|e| e.as_ref().unwrap().file_name() != "dev" && e.as_ref().unwrap().file_name() != "updater.json").count(), 1);
+        // Nincs szemét; Windowson a régi program `.exe.old` néven marad a következő indulásig
+        // (a futó exe nem törölhető; `cleanup_leftovers` takarítja).
+        let mut left: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "dev" && n != "updater.json")
+            .collect();
+        left.sort();
+        let want: &[&str] = if cfg!(windows) { &["twobsecret", "twobsecret.exe.old"] } else { &["twobsecret"] };
+        assert_eq!(left, want);
         frame(&mut app);
 
         // hamis fájl a szerveren: a telepítés elbukik, a futó program érintetlen

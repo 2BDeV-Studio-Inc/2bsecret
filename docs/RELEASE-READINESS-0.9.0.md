@@ -44,6 +44,20 @@ nem jut át a fejléc hosszképletén. A befagyasztott v8 vektorokkal mint kezd�
 ezekkel a vektorokkal indul (`-max_len=400000`), és a 3f-1 óta hiányzó `csv_import` cél bekerült a mátrixba;
 minden cél `-timeout=5`-tel fut (mint helyben). A lépést helyben, a repó gyökeréből kipróbáltam (v8_header cov 276 már 10 s alatt).
 
+**Windows tesztbuild (GitHub, `x86_64-pc-windows-msvc`), 2026-12-16:** 219 átment, 2 bukott, mindkettő javítva:
+
+* `pin::…::counter_survives_file_restore_and_tampering_fails_closed`: **valódi hiba, nem a futtató korlátja.**
+  Windowson nem volt kulcstár-tükör (`mirror_get` mindig `None`), így a `pin_state.json` régebbi példányának
+  visszamásolása minden Windows-gépen visszaadta a próbákat (10 maradt 7 helyett). Javítás: a tükör Windowson a
+  Hitelesítőadat-kezelőben (`keyring` `windows-native`), és a kikapcsolás és a zárolás nem törli, hanem kimerült
+  értéket (sírkő) hagy benne, mert Windowson a bors (DPAPI-fájl) a visszamásolt mappával együtt visszajön. Új teszt:
+  `restoring_an_old_copy_of_the_pin_files_gives_no_attempts_back` (a valódi kulcstáron, Windowson DPAPI-val és
+  Hitelesítőadat-kezelővel). Ellenpróba helyben: ha a bors túléli a törlést, sírkő nélkül a teszt bukik.
+* `update_ui::…::full_update_flow_consent_check_install`: a teszt hamis „programja” ELF-fejlécű volt, a termék
+  Windowson `MZ`-t, macOS-en Mach-O-t vár (az ellenőrzés nem lazult). A teszt a futó rendszer fejlécét használja
+  (`update::tests::native_program_header`), és Windowson a megmaradó `.exe.old`-ot is várja; új teszt:
+  `only_this_systems_program_header_is_installed`. macOS-en ugyanez a teszt ugyanígy bukott volna.
+
 ## 2. Protokollváltozások (0.8.5 → 0.9.0)
 
 Csak **új** műveletek és új, opcionális válaszmezők az új műveletek válaszában; a meglévő kérések és válaszok
@@ -125,7 +139,7 @@ csak utána `staff totp require on`, `allow_guests = false`, és a csoportos (v8
 `admin.imports.runs`, `admin.imports.day` (500 sor / 24 óra).
 
 **Kliensen:** `org.json` v3 (lepecsételve), `pin_unlock.json`, `pin_state.json`, kulcstár: `pin-pepper-<fp>`,
-`pin-fails-<fp>` (Windowson DPAPI-fájl); memóriában: TOTP-jegy (12 óra), feloldott identitás (`Zeroizing`, 15 perc
+`pin-fails-<fp>` (Windowson a bors DPAPI-fájl, a tükör a Hitelesítőadat-kezelőben); memóriában: TOTP-jegy (12 óra), feloldott identitás (`Zeroizing`, 15 perc
 tétlenség vagy a házirend). Admin gépén import közben: `<kimenet>.partial` és `.import-journal` (0600).
 
 ## 5. Amit élesben még nem teszteltünk
@@ -134,7 +148,9 @@ tétlenség vagy a házirend). Admin gépén import közben: `<kimenet>.partial`
   implementációnk és az RFC 6238 tesztvektorai ellenőrzik; a titok kézi beírása (base32), az `otpauth://` hivatkozás
   és az óraeltérés valódi telefonnal nem. QR-kódot a 0.9.0 nem mutat.
 * **PIN valódi kulcstárral, ember kezében:** a tesztek valódi gnome-keyringgel futnak, de a GUI-folyamat (beállítás,
-  10 hibás próba, kulcstár zárolása közben) kézzel nem volt végigjátszva; Windows DPAPI-borsóval egyáltalán nem.
+  10 hibás próba, kulcstár zárolása közben) kézzel nem volt végigjátszva; Windowson (DPAPI-bors, a számláló tükre a
+  Hitelesítőadat-kezelőben) csak a CI Windows-tesztje fut, kézzel nem. A Windows-ágat helyben nem lehet fordítani
+  (nincs Windows célplatform a gépen): a 2026-12-16-i javítást (tükör + sírkő) a CI Windows-futása igazolja.
 * **Két valódi kliens egy tesztszerveren, hálózaton át** (két gép vagy VM): a tesztek egy folyamatban, localhoston
   futnak; valódi TLS-útvonal, NAT, újracsatlakozás, 15 perces szinkron és lejárt könyvtár kézzel nem.
 * **Windows natív build** (MSVC): a `tests_windows_gui.rs` létezik, de 0.9.0 kóddal nem futott; a valódi Windows
@@ -165,6 +181,9 @@ Mindegyik lépésnél: a várt eredmény, és ha nem az, megállni.
    rossz kód → hiba; ugyanaz a kód kétszer → „already used”; 5 rossz kód → 15 perc zár.
 7. **PIN:** B-n *Set up PIN…*, kilépés, *Unlock with PIN*; 3 rossz PIN után a mesterjelszó még nyit; *Turn off PIN*.
    Kulcstár zárolása közben (képernyőzár) próbálni: érthető hiba, nincs összeomlás.
+   **Windowson is:** PIN beállítása után a Hitelesítőadat-kezelőben (*Windows-hitelesítő adatok → Általános*) van egy
+   `pin-fails-<ujjlenyomat>.2bsecret` bejegyzés; a `pin_state.json` és a `pin_pepper.dpapi` mentése, 3 rossz PIN, a
+   mentés visszamásolása után a program 7 hátralévő próbát mutat, nem 10-et.
 8. **Házirend:** `org policy set autolock_minutes=2 --yes`; B szinkron után 2 perc tétlenség → zár.
    `allow_guests=false`: vendégtoken-feltöltés elutasítva, a tagsági küldés működik.
 9. **Csoport:** `org groups …` (vagy a panel) 3 fős csoport; A a *Files* fülön csoportnak küld; a fájl v8

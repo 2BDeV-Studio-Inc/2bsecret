@@ -102,6 +102,10 @@ assets = [
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-dpapi = "0.2"
+# A PIN hibás-próba számlálójának tükre a Hitelesítőadat-kezelőben (src/pin.rs `mirror`):
+# nélküle a számlálófájl régebbi példánya visszamásolható volt. A privát kulcs Windowson
+# továbbra is DPAPI-val védett; a keyring itt csak a tükröt tárolja.
+keyring = { version = "3.6.3", default-features = false, features = ["windows-native"], optional = true }
 
 # FONTOS: a `keyring` cratenak NINCS "default" feature-listaja — a puszta
 # `keyring = "3"` (feature-ek nelkul) sem Linuxon, sem macOS-en NEM linkel be

@@ -289,10 +289,13 @@ Kód: `src/pin.rs`; felület: `src/ui.rs` (fejléc, Settings → *PIN unlock*). 
   A mesterjelszós burkolás (`identity.json`) nem változik; a PIN beállításához és cseréjéhez a mesterjelszó kell.
 * **PIN-szabály:** 6–12 számjegy; az ismételt számjegy, a növekvő és csökkenő sorozat és a rövid ismétlődő minta
   (`123456`, `000000`, `121212`, `123123`) tiltva. A 3c házirendje szigoríthat.
-* **Számláló:** `pin_state.json`, a borsból képzett HMAC-kal; Linuxon és macOS-en a kulcstárban is
-  (`pin-fails-<ujjlenyomat>`), a nagyobbik számít. A próba előtt nő, sikerre nullázódik. A fejléc és a Settings
+* **Számláló:** `pin_state.json`, a borsból képzett HMAC-kal; az OS-kulcstárban is (`pin-fails-<ujjlenyomat>`;
+  Linuxon Secret Service, macOS-en Keychain, Windowson Hitelesítőadat-kezelő), a nagyobbik számít. Kulcstár nélküli
+  buildben nincs tükör, ott a PIN nem használható (zárt hiba). A próba előtt nő, sikerre nullázódik. A fejléc és a Settings
   mutatja a hátralévő próbákat. Sérült vagy hamisított számláló: zárt hiba.
-* **Zárolás:** 10 hibás PIN után a PIN-burok, a számláló és a bors törlődik. A mesterjelszóval tovább lehet lépni,
+* **Zárolás:** 10 hibás PIN után a PIN-burok, a számláló és a bors törlődik; a kulcstár-tükör erre a beállításra
+  kimerült értéket őriz (sírkő; a kikapcsolás is ezt teszi), így a fájlok régebbi példányának visszamásolása
+  (Windowson a DPAPI-s borssal együtt) sem ad vissza próbákat. Új PIN új `wrap_id`-t kap. A mesterjelszóval tovább lehet lépni,
   és új PIN állítható be. Újra-beléptetés nem kell, mert a mesterjelszós burkolás mindig megvan.
 * **Munkamenet:** a PIN-es feloldás egy kifejezett `UnlockedIdentity` objektumot ad (a titok `Zeroizing`-ban, az
   ujjlenyomathoz kötve); rejtett globális állapot nincs. A felület tartja a kezében, és `Credential::Unlocked`-ként adja
@@ -301,7 +304,7 @@ Kód: `src/pin.rs`; felület: `src/ui.rs` (fejléc, Settings → *PIN unlock*). 
   házirend `autolock_minutes` értéke) és kilépéskor a kulcs törlődik a memóriából; a beírt jelszavak a régi, 5 perces szabály
   szerint mennek. A **mesterjelszó cseréje, az identitás mentése és a visszavonási tanúsítvány** a mesterjelszót kéri.
 * **Biztonsági modell:** `SECURITY.md` (bors nélkül a PIN értelmetlen; a kulcstárhoz hozzáférő helyi támadó ellen a
-  számláló nem véd; Windowson nincs kulcstár-tükör).
+  számláló nem véd).
 
 # 3. fázis, 3c: aláírt házirend (`OrgPolicy v1`)
 
