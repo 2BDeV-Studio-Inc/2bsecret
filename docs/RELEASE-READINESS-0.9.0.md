@@ -240,10 +240,14 @@ Cégeknek: a kötelező kétlépcsős belépés és a vendégek tiltása előtt 
    üzenetet kapjanak, és legyen pár nap a terjedésére. A 0.8.6 átmeneti kiadás (a régi kulcs még megvan).
 1. **Ágak összefésülése** (a tulajdonos, a 10. szakasz szerint): `release/0.8.6` → `main`, majd
    `phase3e` → `main`; az ütközések feloldása ott leírva, utána teljes tesztcsomag.
-2. **Verzióemelés** egy commitban: `Cargo.toml` 0.9.0, `cargo update -p twobsecret --offline` (a `Cargo.lock`
-   sora), README „legutóbbi kiadás”, SECURITY.md: a 0.9.0 a támogatott és az átmeneti időszakban biztonságos
-   verziók közé (különben a 0.8.2/0.8.3 felhasználók a „ne telepítsd” szabályt olvassák rá), `notes.txt` és
+2. **Verzióemelés** egy commitban (az `integrate/0.9.0` ágon, ami most 0.8.6): `Cargo.toml` 0.9.0,
+   `cargo update -p twobsecret --offline` (a `Cargo.lock` sora), README „legutóbbi kiadás”, `notes.txt` és
    `warnings.txt` a 8. szakaszból, CLAUDE.md verziószáma.
+2a. **A kiadás napján, a feltöltéssel egy időben: SECURITY.md „biztonságos verziók”.** A 0.9.0 kerüljön be
+   (magyarul és angolul): az „Átmeneti időszak” sorba („A 0.8.4, 0.8.5, 0.8.6 és 0.9.0 jegyzékét …”), a
+   „beépített frissítő … biztonságos, ha a felajánlott verzió …” pontba és a támogatott verziók táblájába
+   („legutóbb: 0.9.0”). Előbb nem, mert addig a 0.9.0 nincs kiadva; később sem, mert különben a 0.8.2/0.8.3
+   felhasználók a „ne telepítsd, ha nem szerepel itt” szabályt olvassák rá a felajánlott 0.9.0-ra.
 3. **Kézi tesztlista** (6. szakasz) a verzióemelt builddel.
 4. **Kiadás:** `bash release/kiadas.sh --old-glibc` (a tulajdonos futtatja; teszt + konténeres build + .deb +
    ellenőrzés + aláírás). Amíg `~/release-old.key` létezik, a kiadás **átmeneti**: a `latest.json`-t a régi
@@ -293,3 +297,9 @@ a 0.8.6 is átmeneti és biztonságos verzió, „legutóbbi: 0.8.6”, `warning
 
 Javasolt sorrend: (1) `release/0.8.6` kiadása; (2) `release/0.8.6` → `main`; (3) `phase3e` → `main` a fenti
 feloldásokkal és a teszt igazításával; (4) teljes tesztcsomag; (5) verzióemelés (9. szakasz, 2. lépés).
+
+**Elvégezve helyben (2026-12-16), az `integrate/0.9.0` ágon** (a `main`-ből; a `main`, a `phase3e` és az
+`origin/main` nem változott): `dc804a4` (`release/0.8.6` → itt), `644803f` (`phase3e` → itt), a fenti
+feloldásokkal. A `--union` feloldás a `src/lib.rs` két tesztjénél egy közös záró `}`-t hagyott volna (az egyik
+teszt a másikba ágyazódott), ezt kézzel külön függvényekre bontottam. `Cargo.toml` 0.8.6. A tulajdonos
+döntése: a `main`-be fésüli (fast-forward) vagy újra elvégzi a leírás szerint.
