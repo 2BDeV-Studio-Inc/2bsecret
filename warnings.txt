@@ -1,1 +1,1 @@
-A 0.8.2 már v7 fájlokat is ír.
+A 0.9.0-tól 64-nél több címzettes fájl új formátumban készül; megnyitásához 0.9.0 vagy újabb kell. / From 0.9.0, files for more than 64 recipients use a new format that needs 0.9.0 or newer to open.

@@ -2350,6 +2350,14 @@ pub fn decrypt_on_this_device_with(
     let mut version_buf = [0u8; 1];
     fin.read_exact(&mut version_buf)?;
     let file_version = version_buf[0];
+    if file_version > 7 {
+        // Újabb formátum (a v8 a 0.9.0-tól, 64-nél több címzettnél): a felhasználónak frissítenie kell.
+        return Err(anyhow!(
+            "This file uses a newer format (v{file_version}) than 2BSecret {} can open. Update 2BSecret to the \
+             latest version to open it (files for more than 64 recipients need 0.9.0 or newer).",
+            env!("CARGO_PKG_VERSION")
+        ));
+    }
     if !(3..=5).contains(&file_version) {
         return Err(anyhow!(
             "Unsupported file version {}; only v3, v4 and v5 are supported",
@@ -2775,6 +2783,39 @@ mod phase0_tests {
         // Válaszoló szonda: az eredmény változatlanul visszajön (feloldott eset).
         let ok = probe_with_timeout(|| 42u32, std::time::Duration::from_secs(5));
         assert_eq!(ok, Some(42));
+    }
+
+    /// Egy újabb (7 fölötti) formátumú fájlnál a régi olvasó a frissítést kéri, kimeneti fájl nélkül;
+    /// a 3 alatti verziók szövege változatlan.
+    #[test]
+    fn newer_file_versions_ask_for_an_update() {
+        let _g = KEYSTORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !keystore_available() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let dev = root.path().join("dev");
+        generate_device_identity(&dev, GOOD_PASSWORD).unwrap();
+        let files = root.path().join("files");
+        fs::create_dir_all(&files).unwrap();
+        for v in [8u8, 9, 255] {
+            let p = files.join(format!("v{v}.2brecip"));
+            let mut bytes = MAGIC.to_vec();
+            bytes.push(v);
+            bytes.extend_from_slice(&[0u8; 64]);
+            fs::write(&p, &bytes).unwrap();
+            let e = format!("{:#}", decrypt_on_this_device(&p, &dev, GOOD_PASSWORD).unwrap_err());
+            assert!(e.contains(&format!("newer format (v{v})")), "{e}");
+            assert!(e.contains("Update 2BSecret") && e.contains("0.9.0 or newer"), "{e}");
+            assert!(e.contains(env!("CARGO_PKG_VERSION")), "{e}");
+        }
+        let p = files.join("v2.2brecip");
+        let mut bytes = MAGIC.to_vec();
+        bytes.push(2);
+        fs::write(&p, &bytes).unwrap();
+        let e = format!("{:#}", decrypt_on_this_device(&p, &dev, GOOD_PASSWORD).unwrap_err());
+        assert!(e.contains("Unsupported file version 2; only v3, v4 and v5"), "{e}");
+        assert_eq!(fs::read_dir(&files).unwrap().count(), 4, "no output file was created");
     }
 
     fn own_recipient(device_dir: &Path) -> RecipientPublic {
