@@ -848,10 +848,77 @@ A kapcsoló csak a meglévő nevet engedi el; a fájlon belüli ismétlődés é
 
 ## Ami nem része a 3f-1-nek
 
-* Távoli import (3f-2: `AdminStaffImport`, `admin-import-v1`, napló a kimenet mellett, 500 sor / 24 óra szerveroldali
-  korlát a `docs/SCALING.md`-ben) – külön jóváhagyásra.
+* Távoli import: a protokoll és a szerver a 3f-2a (lent); a panel felülete a 3f-2b, külön jóváhagyásra.
 * Import a helyi admin panelen (`twobsecret-admin --dir`): a CLI-vel azonos függvényekre épülhet, ha kell.
 * `group` oszlop: a csoportokat a csoportszerkesztő vagy az `org groups …` kezeli.
 * A helyi importnak nincs kvótája és új szerveroldali állapota (a `staff.json` és az `enroll.json` a meglévő fájlok),
   ezért nincs új sor a `docs/SCALING.md`-ben.
 
+# 3. fázis, 3f-2a: távoli import (protokoll és szerver, felület nélkül)
+
+Kód: a szerveren `src/server_admin.rs` (`op_admin_staff_import`), a kliensen `src/mailbox_remote_admin.rs`
+(`RemoteAdmin::import_csv`, `resume_import`, `import_batch`), tesztek: `src/mailbox_import_tests.rs`, fuzz:
+`admin_formats` (a kérés és a válasz). A panel felülete (`twobsecret-admin --server`) és az import a helyi panelen a
+3f-2b. A sorok ellenőrzése **ugyanaz a kód**, mint a helyi importnál (`csv_import::check_batch_names`, `apply_batch`):
+a kliens az előnézetben, a szerver minden kötegnél lefuttatja.
+
+## Protokoll
+
+* Képesség: `staff-import-v1` (`CAP_STAFF_IMPORT`). Művelet: `AdminStaffImport { request_id, run_id, totp_code,
+  hours, names }`, legfeljebb 50 név; válasz: `AdminImportBody { rows: [{ staff_id, name, code, expires_unix }],
+  run_rows, run_codes, window_until, day_rows_left }`. Mindenki `member`.
+* **Régebbi szerver:** az ismeretlen műveletre a kapcsolatot bontja (szigorú kérésformátum). Ezért a kliens előbb a
+  képességet nézi, és ha nincs, semmit nem küld: „This server cannot import employees remotely (it runs an older
+  version). Use the command line on the server (`twobsecret-server staff import FILE.csv`), or update twobsecret-server.”
+* Hibakódok: `bad_request` (hibás vagy ismétlődő név, 0 vagy 50-nél több név, rossz `run_id` vagy óraszám, más admin
+  futása), `admin_exists` (meglévő név), `quota_exceeded` (`MAX_STAFF` = 500), `admin_import_limit` (új: a 24 órás
+  korlát), `totp_required` (nincs nyitott ablak), `unauthorized` (a kapu, rossz vagy lejárt kód), `admin_request_reused`.
+  Hibánál a kötegből semmi nem íródik (mindent vagy semmit, `admin.lock` alatt).
+
+## Kockázati szint: „Ú-val nyitott futás” (szigorúbb, mint az S)
+
+A tömeges fiókkészítés miatt az S szint (5 percen belül beírt kód) **nem elég**: annál a munkamenet-jegy hordozza a
+frissességet, így egy ellopott jegy a kódbeírás utáni 5 percben tömegesen vehetne fel dolgozókat. Ezért:
+
+* A futás első kötege **új, elhasználódó TOTP-kódot** visz a kérésben (mint az Ú szintnél). Ez nyitja meg a futás
+  5 perces ablakát, a futás (`run_id`) a nyitó adminhoz kötve. Az ablakon belül a további kötegek kód nélkül mennek:
+  **egy kód egy futásra**, ahogy a döntés kérte (500 sorhoz így nem kell 10 kód).
+* Lejárt ablaknál `totp_required`: a kliens új kódot kér, és az újranyitja ugyanazt a futást (a számlálók maradnak).
+* A munkamenet friss ablaka (`fresh_until`) az importnál nem számít. Egy ellopott munkamenet vagy jegy a telefon
+  nélkül nem indíthat importot, és egy más által nyitott futást sem folytathat (a futás az admin `staff_id`-jához
+  kötött; másik admin `bad_request`).
+* Ami marad: aki a kódbeírás után 5 percen belül ugyanazt a munkamenetet birtokolja, az a nyitott futásba küldhet. A
+  korlát ekkor is él: 500 sor / 24 óra, futásonként 256 kód, `MAX_STAFF`, admin nem lehet senki.
+
+## Korlátok (mind a szerveren)
+
+* **Futásonként legfeljebb 256 kód (f1):** a szerver adja ki a kódot, és futásonként számolja; a 257. sor kód
+  nélkül jön létre (`code` üres, „no code yet … `staff code`”). Emellett a 256 nyitott kód korlátja (`enroll.json`)
+  is él, mint helyben.
+* **500 sor / 24 óra / szerver (f2 = (i)):** memóriabeli számláló, újraindításkor nullázódik (`docs/SCALING.md`). A
+  kötegnél előre ellenőrzött: ha a köteg nem fér bele, `admin_import_limit`, és semmi nem íródik. A helyi `staff
+  import` nem számít bele, és nincs ilyen korlátja (a hibaüzenet ezt mondja).
+* A szokásos admin kvóta (120 kérés / 10 perc) kötegenként egyet számol.
+
+## Kódok, gyorsítótár, napló
+
+* A kódok csak a postaláda-kulccsal (MAK) hitelesített, rögzített kulcsú TLS-kapcsolaton mennek, a válasz testében.
+* Idempotencia: ugyanaz a `request_id` 10 percig ugyanazt a választ kapja (ugyanazokkal a kódokkal), kétszer nem jön
+  létre senki; más tartalommal `admin_request_reused`. A tárolt válasz csak memóriában van, `Zeroizing`, és a szerver
+  percenként, forgalom nélkül is törli a lejártakat. Az újrakérés kód nélkül is megy (a tárolt válasz a futás
+  ablaka után is visszajön), hogy a kliens egy elveszett választ pótolhasson.
+* Napló: a szerver nevet és kódot nem ír. A hibaüzenetek (amik verbose módban, illetve a kapcsolat hibájánál a
+  naplóba kerülhetnek) név nélküliek; az `admin-counters.json` csak `staff_import` darabszámot tart.
+
+## Kliens (a panel 3f-2b felülete ezt hívja)
+
+* `import_csv`: előnézet a szerver dolgozólistájával (ugyanaz a CSV-ellenőrző, mint helyben; meglévő név: hiba
+  sorszámmal, vagy a `skip_existing` kapcsolóval kihagyva, és a kihagyottak kiírva). Hibánál semmi nem megy el.
+* A kódok kötegenként azonnal a `<kimenet>.partial` fájlba kerülnek (0600, új fájl, fsync); a kódfájl csak a sikeres
+  import után kerül a végleges nevére. Mellette a napló, `<kimenet>.import-journal` (0600, **kód nélkül**: kötegenként
+  a `request_id`, a nevek és az állapot), amibe a köteg elküldése előtt `pending` sor kerül.
+* Ha a kódfájl írása elbukik, a kliens ugyanazzal a `request_id`-vel újrakéri a választ, és újra írja.
+* Megszakadt import (hálózat, írás, áramszünet): `resume_import` a napló alapján. 10 percen belül a le nem zárt
+  kötegeket ugyanazzal a `request_id`-vel kéri újra, és a kódokat a kódfájlba írja. 10 perc után (a szerver már
+  elfelejtette a választ) a dolgozólistából **név szerint** megmondja, ki jött létre kód nélkül (új kód kell, `staff
+  code`) és ki nem (újra kell importálni). A maradék a `skip_existing` kapcsolóval importálható, a kihagyottak kiírva.

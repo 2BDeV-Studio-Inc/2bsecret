@@ -190,7 +190,13 @@ tagság a cégkönyvtárral összevetve, csoportmódosítás Ú szinten (távolr
   **[3f-1 KÉSZ 2026-12-15, `phase3e` ág: helyi import a CLI-ben]** `staff import FÁJL.csv [--yes --codes-out FÁJL] [--hours N]`,
   szigorú RFC 4180, csak `name` oszlop (szerep nem), 1 MiB / 1000 sor, alapból száraz futás, hibás fájlnál semmi nem
   íródik, 50 soros kötegek, legfeljebb 256 nyitott kód (f1 = (i)), 0600-s, felül nem író kódfájl, képlet elleni `'`.
-  Lásd `docs/BUSINESS-MODE.md`. Hátra: 3f-2 távoli import (jóváhagyásra); import a helyi panelen, ha kell.
+  Lásd `docs/BUSINESS-MODE.md`.
+  **[3f-2a KÉSZ 2026-12-15, `phase3e` ág: a távoli import protokollja és szerveroldala, felület nélkül]**
+  `AdminStaffImport` + `staff-import-v1`, kockázati szint: egy új TOTP-kóddal nyitott futás (5 perces ablak, egy
+  kód a futásra; a munkamenet S ablaka nem elég), 50 soros kötegek mindent vagy semmit, futásonként 256 kód és
+  500 sor / 24 óra a szerveren (memóriában, `docs/SCALING.md`), `MAX_STAFF`, idempotens `request_id` (a kódokkal,
+  10 perc, nullázva), kliens: 0600 kódfájl + kód nélküli napló, folytatás név szerint. Hátra: 3f-2b a panel
+  felülete (távoli és helyi), jóváhagyásra.
 
 ### 3.7 Vállalati kliens felület
 Üdvözlő képernyő ("Név + egyszeri kód"), TOTP beállítás, PIN beállítás, címtár (keresés, csoportok), "Új fájl titkosítása" egyszerű folyamattal:

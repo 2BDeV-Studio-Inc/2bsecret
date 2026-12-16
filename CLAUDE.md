@@ -166,8 +166,18 @@ Plan: `docs/PHASE3-PLAN.md`. Stop points: report after each part; permission mat
   the same `--codes-out` is reported by name at the next run (never overwritten); `--skip-existing` (never default)
   skips existing names and always lists them with line + status (`SkippedRow`). Names checked by one function
   `check_names` (CSV and remote batches). `apply_batch` returns `BatchRefusal` (no names: safe for the server log).
-  Next: 3f-2 (remote import, `docs/PHASE3E-V8-PLAN.md` 8.3, f2 = 500 rows / 24 h + SCALING row) only after owner approval.
-Planned: 3f-2 remote CSV import; later: parallel client upload, fan-out variant B; phase 4 hash-chained
+  3f-2a DONE 2026-12-15 (branch `phase3e`, protocol + server + client driver, NO UI): op `AdminStaffImport { request_id,
+  run_id, totp_code, hours, names ≤50 }`, cap `staff-import-v1`, error `admin_import_limit`, body `AdminImportBody`.
+  Level `ImportRun` (stricter than S): the first batch of a run carries a NEW code (consumed), which opens a 5-min
+  window bound to the admin's staff_id; later batches go without a code inside it; expired → `totp_required`, a new
+  code re-opens the same run. Session `fresh_until` is ignored. Server limits: 256 codes per run (`apply_batch`
+  `max_codes`), 500 rows / 24 h (`admin.imports.day`, memory, reset on restart; local import not counted), MAX_STAFF,
+  everyone member, names via `check_batch_names` (same code as local). Idem cache bodies are `Zeroizing`; `admin_purge`
+  runs every 60 s in the accept loop. Client `RemoteAdmin::import_csv` (caps check first: old server = clear error,
+  nothing sent), `<out>.partial` 0600 + `<out>.import-journal` (0600, no codes, `pending` before each send),
+  `resume_import` (≤10 min same request_id, else names: need new code / not created). SCALING rows `admin.imports.*`.
+  Next: 3f-2b (remote panel UI + local panel import) only after owner approval.
+Planned: 3f-2b panel UI for the import; later: parallel client upload, fan-out variant B; phase 4 hash-chained
 metadata log, optional company recovery (Shamir), hardware keys/passkeys, root rotation tooling, packaging, threat model, SBOM.
 Recovery key for the company is OPTIONAL and must be visible in the UI when on (it breaks zero-trust).
 
