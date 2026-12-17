@@ -986,13 +986,15 @@ pub(crate) mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("twobsecret");
-        fs::write(&exe, b"\x7fELF-old").unwrap();
+        // A futó rendszer fejléce (Linuxon ELF, macOS-en Mach-O): a telepítő csak ilyet fogad el.
+        let program = |tail: &[u8]| [native_program_header(), tail].concat();
+        fs::write(&exe, program(b"-old")).unwrap();
         fs::set_permissions(&exe, fs::Permissions::from_mode(0o750)).unwrap();
         assert!(dir_is_writable(dir.path()));
         let tmp = temp_path_next_to(&exe);
-        fs::write(&tmp, b"\x7fELF-new").unwrap();
+        fs::write(&tmp, program(b"-new")).unwrap();
         replace_executable(&tmp, &exe).unwrap();
-        assert_eq!(fs::read(&exe).unwrap(), b"\x7fELF-new");
+        assert_eq!(fs::read(&exe).unwrap(), program(b"-new"));
         assert_eq!(fs::metadata(&exe).unwrap().permissions().mode() & 0o777, 0o750);
         assert!(!tmp.exists());
         // csak a futtatható és a régi fájl maradt: nincs szemét
@@ -1001,7 +1003,7 @@ pub(crate) mod tests {
         let tmp2 = temp_path_next_to(&exe);
         fs::write(&tmp2, b"#!/bin/sh\nrm -rf ~").unwrap();
         assert!(replace_executable(&tmp2, &exe).is_err());
-        assert_eq!(fs::read(&exe).unwrap(), b"\x7fELF-new");
+        assert_eq!(fs::read(&exe).unwrap(), program(b"-new"));
         // nem írható mappa
         let ro = dir.path().join("ro");
         fs::create_dir(&ro).unwrap();

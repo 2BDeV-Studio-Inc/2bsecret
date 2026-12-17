@@ -547,7 +547,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("twobsecret");
-        fs::write(&exe, b"\x7fELF-old-version").unwrap();
+        fs::write(&exe, [update::tests::native_program_header(), b"-old-version".as_slice()].concat()).unwrap();
         let ctx = egui::Context::default();
         let mut app = App::default();
         app.device_dir = dir.path().join("dev");
