@@ -79,6 +79,34 @@ jobs:
           cargo test --release --locked --target ${{ matrix.target }} -- --nocapture --color never 2>&1 \
             | tee test-output.txt
 
+      - name: Windows resources (manifest, version info)
+        # Minden binárist elindít: egy hibás manifest „side-by-side” hibával már az indításnál
+        # elbukik. Kiírja és ellenőrzi a verzióinformációt (build.rs + winres). A teszt után fut,
+        # hogy egy itteni hiba ne hagyja ki a teszteket.
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.os == 'Windows' }}
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' |
+            Select-Object -First 1).Matches[0].Groups[1].Value
+          $runs = @{
+            'twobsecret'        = @('--version')
+            'twobsecret-admin'  = @('--help')
+            'twobsecret-server' = @()
+          }
+          foreach ($b in $runs.Keys) {
+            $exe = "target/$env:TARGET/release/$b.exe"
+            Write-Host "== $b.exe $($runs[$b] -join ' ')"
+            & $exe @($runs[$b])
+            if ($LASTEXITCODE -ne 0) { throw "$b.exe exited with $LASTEXITCODE" }
+            $vi = (Get-Item $exe).VersionInfo
+            $vi | Format-List
+            if ($vi.ProductName -ne '2BSecret') { throw "$b.exe: ProductName is '$($vi.ProductName)', expected 2BSecret" }
+            if ($vi.ProductVersion -ne $version) { throw "$b.exe: ProductVersion is '$($vi.ProductVersion)', expected $version" }
+          }
+
       - name: Package
         # Elbukott teszt esetén is: a futás piros, de a build kipróbálható (az összegzés mutatja).
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
