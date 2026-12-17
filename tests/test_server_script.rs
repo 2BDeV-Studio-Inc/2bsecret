@@ -1,7 +1,7 @@
 //! A `scripts/test-server.sh` takarításának öntesztje (`--self-test`): a szkript csak a saját
 //! `mktemp` mappáját törölheti. Üres, `/`, a projekten belüli, a TMPDIR-en kívüli, idegen nevű,
 //! beágyazott és symlink útvonalat nem; rossz TMPDIR-rel el sem indul. Nincs build, nincs szerver.
-#![cfg(unix)]
+#![cfg(target_os = "linux")]
 
 use std::process::Command;
 

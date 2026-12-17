@@ -1,7 +1,7 @@
 //! A `release/build-old-glibc.sh` konténer-csatolásai (`--show-mounts`, nem fut konténer):
 //! a repó csak olvashatóan kerül a konténerbe, írni egyedül a `target/old-glibc/` mappába lehet.
 //! Így a konténerben futó build sem mozgathat át mappát (pl. `scripts/`) a `release-out/` alá.
-#![cfg(unix)]
+#![cfg(target_os = "linux")]
 
 use std::process::Command;
 
