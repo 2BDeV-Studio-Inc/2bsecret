@@ -220,11 +220,13 @@ Mindegyik lépésnél: a várt eredmény, és ha nem az, megállni.
   illetve nem tudnak küldeni, és csak általános hibakódot kapnak; megerősítést kér (`--yes`, a paneleken
   jelölőnégyzet vagy gomb). Megerősítés nélkül nem változik semmi (tesztek: `tests/server_cli_confirm.rs`, a két panel
   tesztje). A régi kliens hibaüzenete maga nem változhat.
-* **Windows .exe: ikon, verzióinfó és manifest hiányzik** (build.rs nincs bekötve), 0.9.0 után vagy előtte külön ágon.
-  A `src/build.rs` (`winres`) megvan, de a `Cargo.toml`-ban nincs `build = "src/build.rs"`, és a gyökérben sincs
-  `build.rs`, így sosem fut; a README 0.6.0-s bejegyzése ennek megfelelően javítva. Bekötéskor: a
-  `2bsecret.exe.manifest` UTF-16 LE (UTF-8-ra érdemes alakítani), az ikon `wix/AppIconn.ico`; a `winres` 0.1 2019 óta
-  nem karbantartott (a `winresource` fork új függőség lenne: Cargo.lock, deny/audit).
+* **Windows .exe: ikon, verzióinfó és manifest** (a 0.8.6-ig nem volt bekötve). **Bekötve 2026-12-17, ág
+  `feature/win-resources`:** gyökér `build.rs` (`build = "build.rs"`), `winres` csak
+  `[target.'cfg(windows)'.build-dependencies]` alatt (új függőség nincs, Cargo.lock változatlan), UTF-8 manifest
+  `windows/app.manifest.in` (assemblyIdentity a Cargo-verzióval, asInvoker, supportedOS Windows 10/11), ikon
+  `wix/AppIconn.ico`. A `testbuilds.yml` Windows-jobja minden binárist elindít (side-by-side hiba = piros) és ellenőrzi
+  a verzióinfót. Nyitott: a Windows-futás eredménye; a `winres` 0.1 2019 óta nem karbantartott (a `winresource` fork
+  új függőség lenne: Cargo.lock, deny/audit); Linuxról keresztfordított .exe-be nem kerül erőforrás.
 
 ### 7.1 Ismert tesztlefedettségi hiányok (Windows)
 

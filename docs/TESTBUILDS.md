@@ -96,6 +96,10 @@ van, a tesztbuild azt az identitást látja. Teszthez lehetőleg külön felhasz
 
 ## A tesztek
 * Windowson a kulcsvédelem DPAPI, ez a futtatón mindig működik, így minden teszt lefut.
+* Windowson a *Windows resources* lépés minden binárist elindít (`twobsecret --version`, `twobsecret-admin --help`,
+  `twobsecret-server` paraméter nélkül): egy hibás manifest „side-by-side” hibával itt bukik el. Kiírja a fájlok
+  verzióinformációját is, és pirosra vált, ha a `ProductName` nem `2BSecret`, vagy a `ProductVersion` nem a
+  `Cargo.toml` verziója (erőforrás nélküli .exe).
 * macOS-en a kulcskarika a futtatón nem mindig használható. A kulcstárat igénylő tesztek ilyenkor
   **maguk hagyják ki magukat** (`SKIPPED <teszt> (OS key store unavailable)`), és az összegzés
   *Skipped at run time* része név szerint listázza őket. Ha ott szerepel teszt, az a platformon nincs
