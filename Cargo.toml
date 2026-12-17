@@ -8,8 +8,11 @@ rust-version = "1.88"
 authors = ["2BDeV_Studio <info@2bdevon.top>"]
 license = "MIT"
 description = "Post-quantum hybrid file encryption with a graphical interface"
+# Windows-erőforrások (ikon, verzióinfó, manifest); más célon nem csinál semmit.
+build = "build.rs"
 
-[build-dependencies]
+# Csak Windows-gazdagépen kell (a build-függőségek cfg-je a gazdagépre vonatkozik).
+[target.'cfg(windows)'.build-dependencies]
 winres = "0.1"
 
 # Feature-ök. Az alap build (`cargo build --release --locked`) mindent tartalmaz, ahogy eddig.

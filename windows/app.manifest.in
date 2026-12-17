@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!--
+  Application manifest template for EVERY 2BSecret Windows binary (twobsecret,
+  twobsecret-admin, twobsecret-server, twobsecret-release). build.rs replaces the
+  version placeholder below with "MAJOR.MINOR.PATCH.0" from Cargo.toml and
+  embeds the result.
+  Keep it ASCII and minimal: no DPI awareness, no longPathAware (winit handles
+  DPI itself), no common-controls dependency, never requireAdministrator.
+-->
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity type="win32" name="TwoBDeVStudio.TwoBSecret" version="@VERSION@"/>
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <!-- Windows 10 and Windows 11 (same GUID) -->
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+</assembly>
