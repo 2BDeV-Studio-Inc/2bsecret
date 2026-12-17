@@ -226,6 +226,23 @@ Mindegyik lépésnél: a várt eredmény, és ha nem az, megállni.
   `2bsecret.exe.manifest` UTF-16 LE (UTF-8-ra érdemes alakítani), az ikon `wix/AppIconn.ico`; a `winres` 0.1 2019 óta
   nem karbantartott (a `winresource` fork új függőség lenne: Cargo.lock, deny/audit).
 
+### 7.1 Ismert tesztlefedettségi hiányok (Windows)
+
+A tesztek zöldek, de ezeket az ágakat Windowson semmi nem ellenőrzi (felmérés 2026-12-17, csak olvasva; nem hiba,
+hanem hiányzó lefedettség):
+
+* **DPAPI-ág a védelmi kulcsnál:** a `lib.rs` `keyring_error_never_replaces_the_protection_key` teljes törzse
+  `cfg(not(target_os = "windows"))` alatt van, Windowson üresen fut le.
+* **Privát fájljogok:** a 0600-ellenőrzések csak Unixon futnak (`lib.rs` `written_files_are_private_on_unix`,
+  `import_ui_tests`, `mailbox_admin_tests`, `mailbox_import_panel_tests`, `mailbox_import_tests`,
+  `server_staff_import_tests`); Windowson nincs ACL-ellenőrzés, mert a kód nem is állít ACL-t.
+* **Symlink:** a mappacsomagolás symlink-kihagyása (`cli.rs` `folder_pack_unpack_roundtrip_skips_links`) és a
+  `.partial` symlink elutasítása (`server_staff_import_tests`) csak Unixon tesztelt.
+* **`.exe.old` csere:** a frissítő saját tesztje (`update.rs` `replace_executable_keeps_permissions_and_removes_old`)
+  Unix-only; a Windowsos átnevezést csak az `update_ui` teljes folyamattesztje fedi le.
+* **CLI-megerősítés:** a régi kliensekről szóló figyelmeztetés és a `--yes` (`tests/server_cli_confirm.rs`) csak
+  Unixon fut.
+
 ## 8. Javasolt `notes.txt` és `warnings.txt` a 0.9.0-hoz
 
 A jegyzék szabálya (0.8.2 óta változatlan, `src/update.rs`): legfeljebb 40 újdonság- és 20 figyelmeztető sor,
