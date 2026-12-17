@@ -678,11 +678,27 @@ fn test_unsupported_file_versions_are_rejected() {
     let f = Fixture::new();
     let encrypted = f.encrypt("adat.bin", b"verzioteszt");
     let original = fs::read(&encrypted).unwrap();
-    for version in [0, 1, 2, 6, u8::MAX] {
+    let relabel = |version: u8| {
         let mut raw = original.clone();
         raw[8] = version;
         fs::write(&encrypted, raw).unwrap();
+    };
+    // 3 alatt: régi, nem támogatott formátum.
+    for version in [0, 1, 2] {
+        relabel(version);
         f.assert_decrypt_fails_without_new_files(&encrypted, "Unsupported file version");
+    }
+    // 8 fölött: újabb formátum, mint amit ez a verzió ismer → frissítést kér.
+    for version in [9, 42, u8::MAX] {
+        relabel(version);
+        f.assert_decrypt_fails_without_new_files(&encrypted, &format!("newer format (v{version})"));
+        f.assert_decrypt_fails_without_new_files(&encrypted, "Update 2BSecret to the latest version");
+    }
+    // 6..=8 ismert formátum (v6/v7 olvasó, v8 olvasó): az átcímkézett v5 fájl a fejlécén bukik el,
+    // nem verzióhibával, és nem marad kimenet.
+    for (version, expected) in [(6, "Corrupt v6 header"), (7, "Corrupt v6 header"), (8, "Corrupt v8 header")] {
+        relabel(version);
+        f.assert_decrypt_fails_without_new_files(&encrypted, expected);
     }
 }
 
