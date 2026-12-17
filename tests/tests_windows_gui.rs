@@ -14,6 +14,8 @@ use twobsecret::{
 };
 
 const TEST_PASSWORD: &[u8] = b"correct horse battery staple 42";
+/// Új identitások Argon2id-memóriája KiB-ban: 256 MiB (README „Kulcsvédelem”, SECURITY.md „Privát kulcs a lemezen”).
+const DOCUMENTED_ARGON2_MEM_KIB: u32 = 256 * 1024;
 
 #[test]
 fn test_windows_identity_stores_expected_protection_parameters() {
@@ -21,7 +23,9 @@ fn test_windows_identity_stores_expected_protection_parameters() {
     let device = dir.path().join("device_keys");
     let identity = generate_device_identity(&device, TEST_PASSWORD).unwrap();
     assert_eq!(identity.protection_mode, "dpapi");
-    assert_eq!(identity.argon2_mem_kib, 65536);
+    // Új identitás: a dokumentált Argon2id-paraméter (README, SECURITY.md: 256 MiB / 3 / 4; a 0.6.0 óta,
+    // korábban 64 MiB). A régi, 64 MiB-os identitások a tárolt paraméterekkel nyílnak meg.
+    assert_eq!(identity.argon2_mem_kib, DOCUMENTED_ARGON2_MEM_KIB);
     assert_eq!(identity.argon2_time_cost, 3);
     assert_eq!(identity.argon2_lanes, 4);
     assert_eq!(identity.fingerprint.len(), 32);
