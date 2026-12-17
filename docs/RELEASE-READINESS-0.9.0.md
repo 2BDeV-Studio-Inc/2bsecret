@@ -220,6 +220,11 @@ Mindegyik lépésnél: a várt eredmény, és ha nem az, megállni.
   illetve nem tudnak küldeni, és csak általános hibakódot kapnak; megerősítést kér (`--yes`, a paneleken
   jelölőnégyzet vagy gomb). Megerősítés nélkül nem változik semmi (tesztek: `tests/server_cli_confirm.rs`, a két panel
   tesztje). A régi kliens hibaüzenete maga nem változhat.
+* **Windows .exe: ikon, verzióinfó és manifest hiányzik** (build.rs nincs bekötve), 0.9.0 után vagy előtte külön ágon.
+  A `src/build.rs` (`winres`) megvan, de a `Cargo.toml`-ban nincs `build = "src/build.rs"`, és a gyökérben sincs
+  `build.rs`, így sosem fut; a README 0.6.0-s bejegyzése ennek megfelelően javítva. Bekötéskor: a
+  `2bsecret.exe.manifest` UTF-16 LE (UTF-8-ra érdemes alakítani), az ikon `wix/AppIconn.ico`; a `winres` 0.1 2019 óta
+  nem karbantartott (a `winresource` fork új függőség lenne: Cargo.lock, deny/audit).
 
 ## 8. Javasolt `notes.txt` és `warnings.txt` a 0.9.0-hoz
 
