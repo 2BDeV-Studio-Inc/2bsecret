@@ -288,6 +288,12 @@ pub mod remote_admin;
 
 // ───────────────────────── Csatlakozás (beléptetés) ─────────────────────────
 
+/// A szerver nem fogadta el a (helyben még érvényes) kódot: az egyszer használatos kódot már
+/// felhasználták, vagy az üzemeltető visszavonta.
+pub const ENROLL_CODE_REFUSED: &str = "The server did not accept this code: it has already been used (or the \
+    operator withdrew it). If you did not use it yourself, someone else may have: ask the operator for a new code \
+    and tell them, so they can remove the mailbox that was created with it.";
+
 /// A szerver által kiadott kóddal új postaládát hoz létre, és elmenti a profilt.
 /// A MAK itt keletkezik és ezen az eszközön marad.
 pub fn connect_with_server_code(device_dir: &Path, code: &str) -> Result<ServerProfile> {
@@ -307,10 +313,22 @@ pub fn connect_with_server_code(device_dir: &Path, code: &str) -> Result<ServerP
     seed.zeroize();
 
     let mut conn = Conn::open(&code.addr, &code.pins)?;
-    let r = conn.call(&Request::Enroll {
-        token_b64: code.enroll_token_b64.clone(),
-        mak_pub_b64: B64.encode(mak.verifying_key().to_bytes()),
-    })?;
+    let (r, len) = conn.call_raw(
+        &Request::Enroll {
+            token_b64: code.enroll_token_b64.clone(),
+            mak_pub_b64: B64.encode(mak.verifying_key().to_bytes()),
+        },
+        &[],
+    )?;
+    // A lejáratot fent már helyben néztük, így itt az `unauthorized` jellemzően egy már
+    // felhasznált (vagy visszavont) kód. A protokoll nem változik: csak a szöveg pontosabb.
+    if !r.ok && r.error.as_deref() == Some(E_UNAUTHORIZED) {
+        return Err(anyhow!(ENROLL_CODE_REFUSED));
+    }
+    if len != 0 {
+        return Err(anyhow!("Unexpected data from the server"));
+    }
+    let r = check_ok(r)?;
     let mailbox_id = r
         .mailbox_id
         .filter(|m| is_hex_id(m))
@@ -3127,6 +3145,12 @@ mod phase2_tests {
         assert!(load_server_profile(dev.path()).unwrap().unwrap().mailbox_id == prof.mailbox_id);
         // második csatlakozás megtagadva
         assert!(connect_with_server_code(dev.path(), &code).is_err());
+        // ugyanaz a (még nem lejárt) kód egy másik eszközön: „már felhasználták”, kérj újat
+        let other = tempfile::tempdir().unwrap();
+        let e = format!("{:#}", connect_with_server_code(other.path(), &code).err().unwrap());
+        assert_eq!(e, ENROLL_CODE_REFUSED);
+        assert!(e.contains("already been used") && e.contains("someone else") && e.contains("new code"), "{e}");
+        assert!(load_server_profile(other.path()).unwrap().is_none(), "nothing is saved");
         let (profile, token) = issue_upload_token(dev.path()).unwrap();
         let mr = MailboxRef {
             addr: profile.addr.clone(),
