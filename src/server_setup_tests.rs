@@ -21,8 +21,9 @@ fn leftovers(parent: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Válaszok egy teljes személyes beállításhoz (1. felajánlott cím, alapértékek, igen, nem indít).
-const PERSONAL_DEFAULTS: [&str; 6] = ["1", "", "", "", "", "n"];
+/// Válaszok egy teljes személyes beállításhoz (1. felajánlott cím, alapértékek: port, figyelő cím,
+/// tanúsítvány, mód; igen, nem indít).
+const PERSONAL_DEFAULTS: [&str; 7] = ["1", "", "", "", "", "", "n"];
 
 #[test]
 fn personal_setup_creates_server_and_one_time_code() {
@@ -64,7 +65,7 @@ fn asks_for_the_directory_when_not_given_and_takes_typed_values() {
     let t = tempfile::tempdir().unwrap();
     let dir = t.path().join("a").join("data");
     let o = SetupOptions { dir: PathBuf::from("ignored-default"), dir_given: false, candidates: Some(vec![]) };
-    let answers = [dir.to_str().unwrap(), "host.example", "8443", "127.0.0.1", "1", "y", "y"];
+    let answers = [dir.to_str().unwrap(), "host.example", "8443", "127.0.0.1", "1", "1", "y", "y"];
     let mut p = ScriptedPrompter::new(answers);
     let out = run(&mut p, &o).unwrap();
     assert_eq!(out.dir, dir);
@@ -80,7 +81,7 @@ fn asks_for_the_directory_when_not_given_and_takes_typed_values() {
 fn ipv6_host_and_listen_address_are_bracketed() {
     let t = tempfile::tempdir().unwrap();
     let dir = t.path().join("srv");
-    let mut p = ScriptedPrompter::new(["fd00::5", "", "::", "", "", ""]);
+    let mut p = ScriptedPrompter::new(["fd00::5", "", "::", "", "", "", ""]);
     let out = run(&mut p, &opts(&dir)).unwrap();
     assert_eq!(out.public_addr, "[fd00::5]:7443");
     assert_eq!(crate::server::load_settings(&dir).unwrap().listen, "[::]:7443");
@@ -90,7 +91,7 @@ fn ipv6_host_and_listen_address_are_bracketed() {
 fn invalid_answers_are_asked_again() {
     let t = tempfile::tempdir().unwrap();
     let dir = t.path().join("srv");
-    let mut p = ScriptedPrompter::new(["7", "host:7443", "2", "70000", "abc", "9443", "nope", "", "3", "", "x", "", "n"]);
+    let mut p = ScriptedPrompter::new(["7", "host:7443", "2", "70000", "abc", "9443", "nope", "", "3", "", "9", "", "x", "", "n"]);
     let out = run(&mut p, &opts(&dir)).unwrap();
     assert_eq!(out.public_addr, "host.example:9443");
     let text = p.output();
@@ -121,7 +122,7 @@ fn running_out_of_answers_stops_and_writes_nothing() {
         let mut p = ScriptedPrompter::new(PERSONAL_DEFAULTS[..n].iter().copied());
         let e = format!("{:#}", run(&mut p, &opts(&dir)).err().unwrap());
         assert!(e.contains("No more scripted answers"), "{n}: {e}");
-        // A „nem indít” válasz előtt (n = 5) a szerver már elkészült; korábban semmi nem íródhat.
+        // A „nem indít” válasz előtt (n = 6) a szerver már elkészült; korábban semmi nem íródhat.
         assert!(!dir.exists(), "{n}");
         assert!(leftovers(t.path()).is_empty(), "{n}");
     }
@@ -131,7 +132,7 @@ fn running_out_of_answers_stops_and_writes_nothing() {
 fn cancel_at_the_summary_writes_nothing() {
     let t = tempfile::tempdir().unwrap();
     let dir = t.path().join("srv");
-    let mut p = ScriptedPrompter::new(["1", "", "", "", "n"]);
+    let mut p = ScriptedPrompter::new(["1", "", "", "", "", "n"]);
     let e = format!("{:#}", run(&mut p, &opts(&dir)).err().unwrap());
     assert!(e.contains("Cancelled"), "{e}");
     assert!(!dir.exists());
@@ -227,6 +228,7 @@ fn own_certificate_is_used_with_an_absolute_path() {
         key.to_str().unwrap(),
         "",
         "",
+        "",
     ];
     let mut p = ScriptedPrompter::new(answers);
     let out = run(&mut p, &opts(&dir)).unwrap();
@@ -244,7 +246,7 @@ fn unusable_certificate_key_leaves_nothing_behind() {
     let (cert, _) = write_test_cert(t.path(), "a");
     let key = t.path().join("not-a-key.txt");
     std::fs::write(&key, b"this is not a PEM key").unwrap();
-    let answers = ["1", "", "", "2", cert.to_str().unwrap(), key.to_str().unwrap(), ""];
+    let answers = ["1", "", "", "2", cert.to_str().unwrap(), key.to_str().unwrap(), "", ""];
     let e = format!("{:#}", run(&mut ScriptedPrompter::new(answers), &opts(&dir)).err().unwrap());
     assert!(e.contains("nothing was left behind"), "{e}");
     assert!(!dir.exists());
@@ -305,7 +307,11 @@ impl Prompter for Meddling {
 }
 
 fn meddling(at: &'static str, action: impl FnOnce() + 'static) -> Meddling {
-    Meddling { inner: ScriptedPrompter::new(PERSONAL_DEFAULTS), at, action: Some(Box::new(action)) }
+    meddling_with(PERSONAL_DEFAULTS.iter().map(|s| s.to_string()).collect(), at, action)
+}
+
+fn meddling_with(answers: Vec<String>, at: &'static str, action: impl FnOnce() + 'static) -> Meddling {
+    Meddling { inner: ScriptedPrompter::new(answers), at, action: Some(Box::new(action)) }
 }
 
 #[test]
@@ -387,4 +393,220 @@ fn discard_removes_only_the_temp_dir_and_does_not_follow_links_inside() {
     assert!(std::fs::symlink_metadata(&tmp).is_err(), "the temp dir is gone");
     assert_eq!(std::fs::read(outside.join("keep.txt")).unwrap(), b"keep");
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
+}
+
+// ───────────────────────── B: cégmód ─────────────────────────
+
+/// Erős teszt-jelszó (csak itt él; a tesztek ellenőrzik, hogy sehol nem jelenik meg).
+const ORG_PW: &str = "violet-Harbor-lantern-57-mosaic-Quill";
+
+/// Teljes cégmódú beállítás: 1. cím, alapértékek, cégmód, admin neve, jelszó kétszer, igen, nem indít.
+fn business_answers(name: &str) -> Vec<String> {
+    ["1", "", "", "", "2", name, ORG_PW, ORG_PW, "", "n"].iter().map(|s| s.to_string()).collect()
+}
+
+/// A mappa összes fájlja (rekurzívan) bájtként, a jelszó kereséséhez.
+fn all_file_bytes(d: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(d).unwrap() {
+        let path = e.unwrap().path();
+        if path.is_dir() {
+            out.extend(all_file_bytes(&path));
+        } else {
+            out.push((path.clone(), std::fs::read(&path).unwrap()));
+        }
+    }
+    out
+}
+
+fn assert_no_password(text: &str) {
+    assert!(!text.contains(ORG_PW), "the password leaked into: {text}");
+    // Részletek sem (pl. levágva vagy idézve).
+    assert!(!text.contains("lantern-57"), "part of the password leaked into: {text}");
+}
+
+#[test]
+fn business_setup_creates_org_key_admin_and_v2_code() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("company srv");
+    let mut p = ScriptedPrompter::new(business_answers("Anna Admin"));
+    let out = run(&mut p, &opts(&dir)).unwrap();
+    assert_eq!(p.remaining(), 0, "every answer was used");
+
+    // Cégkulcs: a megadott jelszóval nyílik, az ujjlenyomat a kódban is benne van.
+    let fp = out.org_fp.clone().expect("business mode has an org fingerprint");
+    assert_eq!(crate::server::org::org_fingerprint(&dir).unwrap().as_deref(), Some(fp.as_str()));
+    crate::server::org::check_password(&dir, ORG_PW.as_bytes()).unwrap();
+    assert!(crate::server::org::check_password(&dir, b"not-the-password-at-all-XY").is_err());
+    let code = crate::proto::ServerCode::decode(&out.enroll_code).unwrap();
+    assert_eq!(code.v, 2);
+    assert_eq!(code.org_fp.as_deref(), Some(fp.as_str()));
+    assert_eq!(code.pins, out.pins);
+
+    // Az első admin: név, admin szerep, függő kód.
+    assert_eq!(out.admin_name.as_deref(), Some("Anna Admin"));
+    let staff = crate::server::staff::list_staff(&dir).unwrap();
+    assert_eq!(staff.len(), 1);
+    assert_eq!(staff[0].name, "Anna Admin");
+    assert!(staff[0].admin && !staff[0].disabled);
+    assert!(staff[0].pending_until.is_some());
+
+    let text = p.output();
+    assert!(text.contains(&crate::format_fingerprint(&fp)), "{text}");
+    assert!(text.contains(out.enroll_code.as_str()));
+    assert!(text.contains("works only once") && text.contains("scrollback"), "{text}");
+    assert!(text.contains("org devices"), "{text}");
+    assert!(text.contains("org approve 'Anna Admin' --fingerprint FINGERPRINT"), "{text}");
+    assert!(text.contains(&format!("--dir '{}' run", dir.display())), "{text}");
+    assert!(text.contains("admin password   set (not shown)"), "{text}");
+    // Az emlékeztető a végén, a kód és a következő lépések után.
+    let reminder = text.find("back up the organisation key and its password OFFLINE").expect("reminder");
+    assert!(reminder > text.find("org approve").unwrap(), "{text}");
+    assert!(text[reminder..].contains("org.key.json") && text[reminder..].contains("NO recovery"), "{text}");
+    assert!(dir.join("org.key.json").is_file());
+
+    // A jelszó sehol: kimenet, kérdések, fájlok.
+    assert_no_password(&text);
+    for (path, bytes) in all_file_bytes(&dir) {
+        let hay = String::from_utf8_lossy(&bytes);
+        assert!(!hay.contains(ORG_PW) && !hay.contains("lantern-57"), "password in {}", path.display());
+    }
+    assert!(leftovers(t.path()).is_empty());
+}
+
+#[test]
+fn weak_admin_password_is_refused_and_nothing_is_written() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("srv");
+    // Rövid; 16+ karakter, de ismétlődő; 16+ karakter, de kevés különböző karakter.
+    let weak = ["Kx9-mPq2-Lr7#zW", "abcXYZ12abcXYZ12abcXYZ12", "zzzzzzzzzzzzzzzzzzzzzzz9"];
+    let mut answers: Vec<&str> = vec!["1", "", "", "", "2", "Anna"];
+    answers.extend(weak);
+    let mut p = ScriptedPrompter::new(answers);
+    let e = format!("{:#}", run(&mut p, &opts(&dir)).err().unwrap());
+    assert!(e.contains("No acceptable organisation password") && e.contains("nothing was written"), "{e}");
+    assert!(!dir.exists(), "the data directory is not created");
+    assert!(leftovers(t.path()).is_empty());
+    let text = p.output();
+    assert!(text.contains("at least 16 characters"), "{text}");
+    assert!(!text.contains("Repeat the password"), "a weak password is not asked again: {text}");
+    for w in weak {
+        assert!(!text.contains(w) && !e.contains(w), "{w}");
+    }
+}
+
+#[test]
+fn password_confirmation_must_match() {
+    // Egy elírás után újra kéri mindkettőt, és utána sikerül.
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("srv");
+    let typo = "violet-Harbor-lantern-57-mosaic-Quil";
+    let answers = ["1", "", "", "", "2", "Anna", ORG_PW, typo, ORG_PW, ORG_PW, "", "n"];
+    let mut p = ScriptedPrompter::new(answers);
+    run(&mut p, &opts(&dir)).unwrap();
+    assert!(p.output().contains("do not match"));
+    crate::server::org::check_password(&dir, ORG_PW.as_bytes()).unwrap();
+    assert_no_password(&p.output());
+    assert!(!p.output().contains(typo));
+
+    // Háromszor nem egyezik: megáll, semmi nem íródik.
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("srv");
+    let answers = ["1", "", "", "", "2", "Anna", ORG_PW, typo, ORG_PW, typo, ORG_PW, typo];
+    let mut p = ScriptedPrompter::new(answers);
+    let e = format!("{:#}", run(&mut p, &opts(&dir)).err().unwrap());
+    assert!(e.contains("No acceptable organisation password"), "{e}");
+    assert_no_password(&e);
+    assert!(!dir.exists());
+    assert!(leftovers(t.path()).is_empty());
+}
+
+#[test]
+fn invalid_admin_names_are_refused() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("srv");
+    let long = "x".repeat(65);
+    // Üres, túl hosszú, láthatatlan irányváltó: háromszor rossz = megáll, jelszót nem kér.
+    let answers = ["1", "", "", "", "2", "   ", long.as_str(), "Eve\u{202E}nimda"];
+    let mut p = ScriptedPrompter::new(answers);
+    let e = format!("{:#}", run(&mut p, &opts(&dir)).err().unwrap());
+    assert!(e.contains("No valid answer") && e.contains("nothing was written"), "{e}");
+    let text = p.output();
+    assert!(text.contains("empty name") && text.contains("too long") && text.contains("invisible"), "{text}");
+    assert!(!text.contains("Organisation (admin) password"), "{text}");
+    assert!(!dir.exists());
+
+    // Egy rossz név után a jó elfogadott (a szélek levágva).
+    let mut answers = business_answers("  Bob Builder ");
+    answers.insert(5, "Tab\there".into());
+    let mut p = ScriptedPrompter::new(answers);
+    let out = run(&mut p, &opts(&dir)).unwrap();
+    assert_eq!(out.admin_name.as_deref(), Some("Bob Builder"));
+    assert!(p.output().contains("control character"));
+}
+
+#[test]
+fn cancel_after_the_password_writes_nothing() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("srv");
+    let mut answers = business_answers("Anna");
+    answers[8] = "n".into(); // „Create the server now?” → nem
+    answers.truncate(9);
+    let mut p = ScriptedPrompter::new(answers);
+    let e = format!("{:#}", run(&mut p, &opts(&dir)).err().unwrap());
+    assert!(e.contains("Cancelled") && e.contains("nothing was written"), "{e}");
+    assert!(!dir.exists());
+    assert!(leftovers(t.path()).is_empty());
+    let text = p.output();
+    assert!(text.contains("first admin      Anna") && text.contains("set (not shown)"), "{text}");
+    assert_no_password(&text);
+    assert_no_password(&e);
+}
+
+#[test]
+fn business_running_out_of_answers_writes_nothing() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("srv");
+    let all = business_answers("Anna");
+    // Az utolsó („nem indít”) válasz előtt a szerver már elkészült; korábban semmi nem íródhat.
+    for n in 0..all.len() - 1 {
+        let mut p = ScriptedPrompter::new(all[..n].iter().cloned());
+        let e = format!("{:#}", run(&mut p, &opts(&dir)).err().unwrap());
+        assert!(e.contains("No more scripted answers"), "{n}: {e}");
+        assert_no_password(&e);
+        assert_no_password(&p.output());
+        assert!(!dir.exists(), "{n}");
+        assert!(leftovers(t.path()).is_empty(), "{n}");
+    }
+}
+
+#[test]
+fn business_failure_after_the_org_key_removes_only_the_temp_dir() {
+    // A cél a kérdések alatt megtelik: a cégkulcs már elkészül az ideiglenes mappában, utána az
+    // újraellenőrzés megállítja. Az ideiglenes mappa az org.key.json-nal együtt eltűnik, a célmappa
+    // tartalma érintetlen, a jelszó nincs a hibában.
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("srv");
+    std::fs::create_dir(&dir).unwrap();
+    let d = dir.clone();
+    let mut p = meddling_with(business_answers("Anna"), "Create the server now?", move || {
+        std::fs::write(d.join("late.txt"), b"mine").unwrap()
+    });
+    let e = format!("{:#}", run(&mut p, &opts(&dir)).err().unwrap());
+    assert!(e.contains("is not empty (found: late.txt)") && e.contains("nothing was left behind"), "{e}");
+    assert_no_password(&e);
+    assert_no_password(&p.inner.output());
+    assert_eq!(std::fs::read(dir.join("late.txt")).unwrap(), b"mine");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    assert!(leftovers(t.path()).is_empty());
+}
+
+#[test]
+fn shell_words_are_quoted_for_the_printed_commands() {
+    assert_eq!(shell_word("/srv/data"), "/srv/data");
+    if !cfg!(windows) {
+        assert_eq!(shell_word("Anna Admin"), "'Anna Admin'");
+        assert_eq!(shell_word("O'Brien $HOME"), "'O'\\''Brien $HOME'");
+        assert_eq!(shell_word(""), "''");
+    }
 }

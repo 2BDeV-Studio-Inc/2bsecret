@@ -4,8 +4,13 @@
 //! [`ScriptedPrompter`], így a varázsló bemenet nélkül, automatikus tesztben is végigfut.
 //! Nem-terminálon a `TermPrompter` létre sem jön (nem blokkol).
 //!
-//! Csak meglévő függvényeket hív (`server::init`, `create_enroll_code`, `server_pins`), azokat
-//! nem módosítja; új szerveroldali állapotot nem hoz (`docs/SCALING.md` nem változik).
+//! Csak meglévő függvényeket hív (`server::init`, `create_enroll_code`, `server_pins`; cégmódban
+//! `org::init_org`, `staff::add_staff`, `staff::set_role`), azokat nem módosítja; új szerveroldali
+//! állapotot nem hoz (`docs/SCALING.md` nem változik).
+//!
+//! Cégmódban a cégkulcs (admin) jelszavát rejtetten, kétszer kéri, a `check_admin_password_strength`
+//! szabálya szerint, mielőtt bármi íródna. A jelszó csak `Zeroizing`-ben él, az összefoglaló után
+//! az `init_org` hívásig, utána azonnal törlődik; kiírásba, hibaüzenetbe nem kerül.
 //! Ideiglenes testvérmappába épít, és a végén átnevezi: félkész adatmappa nem marad. Meglévő,
 //! nem üres mappát soha nem ír felül.
 
@@ -21,6 +26,8 @@ pub const DEFAULT_PORT: u16 = 7443;
 const MAX_TRIES: usize = 3;
 /// Személyes módban az első beléptető kód érvényessége (ugyanannyi, mint az `enroll` alapja).
 const PERSONAL_CODE_HOURS: u64 = 24;
+/// Cégmódban az első admin kódjának érvényessége (ugyanannyi, mint a `staff add` alapja).
+const ADMIN_CODE_HOURS: u64 = 72;
 
 /// Nem-terminálon ezzel áll meg a varázsló (a bináris 2-es kóddal lép ki).
 pub const NOT_A_TERMINAL: &str = "setup is interactive and needs a terminal (standard input is not one); \
@@ -165,6 +172,10 @@ pub struct SetupOutcome {
     pub pins: Vec<String>,
     /// Az első beléptető kód (egyszer használatos).
     pub enroll_code: Zeroizing<String>,
+    /// Cégmódban a szervezet (gyökérkulcs) ujjlenyomata; személyes módban `None`.
+    pub org_fp: Option<String>,
+    /// Cégmódban az első admin neve; személyes módban `None`.
+    pub admin_name: Option<String>,
     /// A felhasználó most indítaná a szervert.
     pub start_now: bool,
 }
@@ -176,6 +187,16 @@ struct Plan {
     listen: String,
     port: u16,
     own_cert: Option<(PathBuf, PathBuf)>,
+    /// Cégmódban az első admin (tisztított) neve. A jelszó NEM itt van: külön, érték szerint
+    /// adjuk át az építésnek, hogy az `init_org` után azonnal törlődjön.
+    admin_name: Option<String>,
+}
+
+/// Az építés eredménye.
+struct Built {
+    pins: Vec<String>,
+    code: Zeroizing<String>,
+    org_fp: Option<String>,
 }
 
 /// A vezetett beállítás. Hibánál nem marad szerverféle a lemezen (az ideiglenes mappát törli; ha ez
@@ -251,7 +272,30 @@ pub fn run(p: &mut dyn Prompter, opts: &SetupOptions) -> Result<SetupOutcome> {
         None
     };
 
-    let plan = Plan { dir, public_addr, listen, port, own_cert };
+    // 5. Mód. Cégmódban a név, aztán utolsóként a jelszó: így él a legrövidebb ideig.
+    p.say("");
+    p.say("Mode:");
+    p.say("  1) personal: one-time codes for users (default)");
+    p.say("  2) business: organisation key, named employees, the first admin is created now");
+    let business = ask_until(p, "Choice [1]: ", |a| match a {
+        "" | "1" => Ok(false),
+        "2" => Ok(true),
+        _ => Err(anyhow!("Answer 1 or 2")),
+    })?;
+    let (admin_name, password) = if business {
+        p.say("");
+        let name = ask_until(p, "Name of the first admin (an employee, e.g. your own name): ", admin_name_rule)?;
+        p.say("");
+        p.say("The organisation (admin) password protects the organisation key (org.key.json). It is needed to");
+        p.say("approve devices and publish the directory. At least 16 characters; several random words work best.");
+        p.say("It is not shown while you type, and there is no way to recover it.");
+        let pw = ask_admin_password(p)?;
+        (Some(name), Some(pw))
+    } else {
+        (None, None)
+    };
+
+    let plan = Plan { dir, public_addr, listen, port, own_cert, admin_name };
 
     // 5. Összefoglaló, megerősítés.
     p.say("");
@@ -263,46 +307,117 @@ pub fn run(p: &mut dyn Prompter, opts: &SetupOptions) -> Result<SetupOutcome> {
         None => p.say("  certificate      self-signed (created now)"),
         Some((c, k)) => p.say(&format!("  certificate      {} (key {})", c.display(), k.display())),
     }
-    p.say("  mode             personal (one-time codes for users)");
+    match &plan.admin_name {
+        None => p.say("  mode             personal (one-time codes for users)"),
+        Some(n) => {
+            p.say("  mode             business (organisation key kept in the data directory)");
+            p.say(&format!("  first admin      {n}"));
+            p.say("  admin password   set (not shown)");
+        }
+    }
+    // A „nem” ág, a hibás válasz és a bemenet vége is itt dobja el a jelszót (Zeroizing).
     if !p.confirm("Create the server now?", true)? {
         return Err(anyhow!("Cancelled; nothing was written"));
     }
 
-    // 6. Építés ideiglenes mappában, a végén átnevezés.
-    let (pins, code) = build(&plan)?;
+    // 6. Építés ideiglenes mappában, a végén átnevezés. A jelszó érték szerint megy tovább.
+    let built = build(&plan, password)?;
+    let dir_arg = shell_word(&plan.dir.to_string_lossy());
 
     // 7. Kiírások.
     p.say("");
     p.say(&format!("Server created in {}", plan.dir.display()));
-    p.say(&format!("Key pin(s): {}", pins.join(", ")));
+    p.say(&format!("Key pin(s): {}", built.pins.join(", ")));
+    if let Some(fp) = &built.org_fp {
+        p.say(&format!("Organisation fingerprint: {}", crate::format_fingerprint(fp)));
+    }
     p.say("");
-    p.say(&format!("One-time enrolment code for the first user (valid {PERSONAL_CODE_HOURS} hours):"));
+    match &plan.admin_name {
+        None => p.say(&format!("One-time enrolment code for the first user (valid {PERSONAL_CODE_HOURS} hours):")),
+        Some(n) => p.say(&format!("One-time enrolment code for the admin {n} (valid {ADMIN_CODE_HOURS} hours):")),
+    }
     p.say("");
-    p.say(&code);
+    p.say(&built.code);
     p.say("");
     p.say("WARNING: the code works only once, but it stays in this terminal's scrollback (and in any log");
-    p.say("of this session). Clear the screen once it has been entered. More codes:");
-    p.say(&format!("  twobsecret-server --dir {} enroll", shell_path(&plan.dir)));
+    p.say("of this session). Clear the screen once it has been entered.");
+    p.say("");
+    match &plan.admin_name {
+        None => {
+            p.say("More codes:");
+            p.say(&format!("  twobsecret-server --dir {dir_arg} enroll"));
+        }
+        Some(n) => {
+            p.say("Next steps:");
+            p.say("  1. Enter the code in 2BSecret on the admin's device; the app then shows the device fingerprint.");
+            p.say("  2. Start the server (below) so the device can connect, then list waiting devices:");
+            p.say(&format!("       twobsecret-server --dir {dir_arg} org devices"));
+            p.say("  3. Compare the fingerprint with the one on the device (read it out, not by e-mail), then approve");
+            p.say("     (asks for the organisation password):");
+            p.say(&format!(
+                "       twobsecret-server --dir {dir_arg} org approve {} --fingerprint FINGERPRINT",
+                shell_word(n)
+            ));
+            p.say(&format!("  More employees: twobsecret-server --dir {dir_arg} staff add NAME"));
+        }
+    }
     p.say("");
     for line in firewall_advice(plan.port, is_termux(), &tool_in_path) {
         p.say(&line);
     }
     p.say("");
-    p.say(&format!(
-        "Start later with: twobsecret-server --dir {} run",
-        shell_path(&plan.dir)
-    ));
+    p.say(&format!("Start later with: twobsecret-server --dir {dir_arg} run"));
     if is_termux() {
         p.say("On Termux, run `termux-wake-lock` first so Android does not stop the server.");
+    }
+    if plan.admin_name.is_some() {
+        p.say("");
+        p.say("IMPORTANT: back up the organisation key and its password OFFLINE, now, and keep them apart:");
+        p.say(&format!("  {}", plan.dir.join("org.key.json").display()));
+        p.say("  (e.g. the file on a USB stick in a safe, the password written down elsewhere).");
+        p.say("  If the file or the password is lost there is NO recovery: no device can be approved and");
+        p.say("  the organisation has to be set up again from scratch.");
     }
     let start_now = p.confirm("Start the server now? (it runs until you press Ctrl+C)", false)?;
     Ok(SetupOutcome {
         dir: plan.dir,
         public_addr: plan.public_addr,
-        pins,
-        enroll_code: code,
+        pins: built.pins,
+        enroll_code: built.code,
+        org_fp: built.org_fp,
+        admin_name: plan.admin_name,
         start_now,
     })
+}
+
+/// Az első admin neve: ugyanaz a szabály, mint a CSV-importnál (a `staff add` `clean_name`-je, plusz
+/// nincs láthatatlan formázó karakter, ami egy admin nevében hamisításra adna módot).
+fn admin_name_rule(answer: &str) -> Result<String> {
+    let (ok, errs) = crate::server::staff::csv_import::check_names([(0, answer)]);
+    if let Some(e) = errs.first() {
+        return Err(anyhow!("Invalid name: {e}"));
+    }
+    ok.into_iter().next().map(|(_, n)| n).ok_or_else(|| anyhow!("Invalid name"))
+}
+
+/// A cégkulcs jelszava: rejtetten, a `check_admin_password_strength` szerint, aztán még egyszer.
+/// Hibánál a szabály szövegét írja ki (a jelszót soha), és elölről kéri; [`MAX_TRIES`] után megáll.
+/// A visszautasított és az ismétlő példány a ciklus végén törlődik (Zeroizing).
+fn ask_admin_password(p: &mut dyn Prompter) -> Result<Zeroizing<String>> {
+    for _ in 0..MAX_TRIES {
+        let pw = p.ask_secret("Organisation (admin) password: ")?;
+        if let Err(e) = crate::check_admin_password_strength(pw.as_bytes()) {
+            p.say(&format!("  {e:#}"));
+            continue;
+        }
+        let again = p.ask_secret("Repeat the password: ")?;
+        if *again != *pw {
+            p.say("  The passwords do not match; type both again.");
+            continue;
+        }
+        return Ok(pw);
+    }
+    Err(anyhow!("No acceptable organisation password; nothing was written"))
 }
 
 /// Kérdés alapértékkel: üres válasz = `default`.
@@ -439,18 +554,21 @@ fn is_local_only(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false)
 }
 
-/// Útvonal a kiírt parancsokba: szóköz vagy idézőjel esetén idézve.
-fn shell_path(p: &Path) -> String {
-    let s = p.to_string_lossy();
-    if s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-:\\".contains(c)) {
-        s.into_owned()
-    } else {
+/// Egy szó (útvonal, név) a kiírt parancsokba: ha kell, idézve. Unixon egyszeres idézőjel (benne
+/// nincs `$`- vagy `` ` ``-kifejtés), Windowson kettős.
+fn shell_word(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-:\\".contains(c)) {
+        s.to_string()
+    } else if cfg!(windows) {
         format!("\"{}\"", s.replace('"', "\\\""))
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
     }
 }
 
-/// Ideiglenes testvérmappában felépíti a szervert, és átnevezi a célra.
-fn build(plan: &Plan) -> Result<(Vec<String>, Zeroizing<String>)> {
+/// Ideiglenes testvérmappában felépíti a szervert, és átnevezi a célra. A jelszót érték szerint
+/// kapja: a [`populate`] az `init_org` után eldobja, hiba esetén a visszatéréskor törlődik.
+fn build(plan: &Plan, password: Option<Zeroizing<String>>) -> Result<Built> {
     let parent = plan
         .dir
         .parent()
@@ -465,18 +583,7 @@ fn build(plan: &Plan) -> Result<(Vec<String>, Zeroizing<String>)> {
     let tmp = parent.join(format!(".{name}.setup-{:016x}", rand::random::<u64>()));
     std::fs::create_dir(&tmp).with_context(|| format!("Cannot create {}", tmp.display()))?;
 
-    let built = (|| -> Result<(Vec<String>, Zeroizing<String>)> {
-        crate::server::init(
-            &tmp,
-            &plan.listen,
-            &plan.public_addr,
-            plan.own_cert.as_ref().map(|(c, k)| (c.as_path(), k.as_path())),
-        )?;
-        let code = Zeroizing::new(crate::server::create_enroll_code(&tmp, PERSONAL_CODE_HOURS * 3600)?);
-        let pins = crate::server::server_pins(&tmp)?;
-        Ok((pins, code))
-    })();
-    let out = match built {
+    let out = match populate(&tmp, plan, password) {
         Ok(v) => v,
         Err(e) => return Err(discard(&tmp, e)),
     };
@@ -490,6 +597,31 @@ fn build(plan: &Plan) -> Result<(Vec<String>, Zeroizing<String>)> {
         return Err(discard(&tmp, e));
     }
     Ok(out)
+}
+
+/// A szerver felépítése a (még ideiglenes) mappában, csak meglévő függvényekkel. Cégmódban a
+/// sorrend számít: előbb a cégkulcs, hogy az admin kódja már a szervezet ujjlenyomatát hordozza (2-es kód).
+fn populate(tmp: &Path, plan: &Plan, password: Option<Zeroizing<String>>) -> Result<Built> {
+    crate::server::init(
+        tmp,
+        &plan.listen,
+        &plan.public_addr,
+        plan.own_cert.as_ref().map(|(c, k)| (c.as_path(), k.as_path())),
+    )?;
+    let (code, org_fp) = match (&plan.admin_name, password) {
+        (None, None) => (Zeroizing::new(crate::server::create_enroll_code(tmp, PERSONAL_CODE_HOURS * 3600)?), None),
+        (Some(name), Some(pw)) => {
+            let fp = crate::server::org::init_org(tmp, pw.as_bytes())?;
+            drop(pw); // innentől nincs rá szükség
+            let (staff, code) = crate::server::staff::add_staff(tmp, name, ADMIN_CODE_HOURS * 3600)?;
+            let code = Zeroizing::new(code);
+            crate::server::staff::set_role(tmp, &staff.id, true)?;
+            (code, Some(fp))
+        }
+        _ => return Err(anyhow!("Internal error: business mode needs both a name and a password")),
+    };
+    let pins = crate::server::server_pins(tmp)?;
+    Ok(Built { pins, code, org_fp })
 }
 
 /// Unixon a `rename(2)` atomikusan cseréli az üres célmappát; nem üreset, fájlt vagy symlinket nem
