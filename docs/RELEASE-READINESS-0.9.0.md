@@ -197,6 +197,14 @@ Mindegyik lépésnél: a várt eredmény, és ha nem az, megállni.
 13. **Régi kliens a cégben:** egy 0.8.5 kliens a TOTP bekapcsolása után: `[totp_required]` hiba (dokumentált).
 14. **Frissítő:** egy telepített 0.8.4/0.8.5 a tesztcsatornán felajánlja a 0.9.0-t, letölti, ellenőrzi az
     aláírást (ha van tesztcsatorna; különben a 9. szakasz 6. lépése).
+15. **Vezetett beállítás:** egy ideiglenes mappában (pl. `mktemp -d`) `twobsecret-server --dir T/szemelyes setup`
+    személyes módban és `twobsecret-server --dir T/ceges setup` üzleti módban (admin-név, 16+ karakteres jelszó
+    kétszer), mindkettő után `… run`. A kiírt kóddal egy kliens csatlakozik (a csatlakozás csak egyező pinnel
+    sikerül); a kliens eszközmappájának `server.json` fájljában a `pins` **egyezik** a varázsló által kiírt pinnel és a
+    `… pins` kimenetével (a kliens felülete a pint nem mutatja). Üzleti módban a kliens cégkulcs-ujjlenyomata
+    egyezik a kiírt ujjlenyomattal, és a kiírt `org devices` / `org approve` paranccsal az admin eszköze jóváhagyható.
+    Közben ellenőrizni: a jelszó sehol nem látszik a terminálon; meglévő mappára (`setup` újra ugyanarra) a varázsló
+    azonnal megáll; `setup < /dev/null` 2-es kóddal kilép, és nem ír semmit. Végül a `T` mappa törlése.
 
 ## 7. Ismert korlátok és nyitott kockázatok
 
@@ -227,6 +235,15 @@ Mindegyik lépésnél: a várt eredmény, és ha nem az, megállni.
   `wix/AppIconn.ico`. A `testbuilds.yml` Windows-jobja minden binárist elindít (side-by-side hiba = piros) és ellenőrzi
   a verzióinfót. Nyitott: a Windows-futás eredménye; a `winres` 0.1 2019 óta nem karbantartott (a `winresource` fork
   új függőség lenne: Cargo.lock, deny/audit); Linuxról keresztfordított .exe-be nem kerül erőforrás.
+
+* **Az admin-jelszó erősségi szabálya enyhe** (például a `passwordpassword1` átmegy a
+  `check_admin_password_strength`-en); külön javítás tervezve. (Feljegyezve 2026-12-18, a `setup` varázsló B
+  szakaszának tesztjeinél; a szabály most nem változott.)
+* **Jelszó a memóriában (`setup` és a többi jelszókérés):** az `rpassword` belső puffere és a `check_*`
+  jelszó-ellenőrző függvények `Vec<char>` másolata nem törlődik (zeroize). A `setup` varázsló a jelszót
+  `Zeroizing`-ben tartja, az `org init` után azonnal eldobja, és semmilyen kimenetben nem mutatja.
+* **`setup` Windowson:** a célmappa cseréje Windowson `remove_dir` + átnevezés (unixon atomikus `rename`); ez az ág
+  helyben nem fordult (nincs Windows-target), csak a Windows CI ellenőrzi.
 
 ### 7.1 Ismert tesztlefedettségi hiányok (Windows)
 
