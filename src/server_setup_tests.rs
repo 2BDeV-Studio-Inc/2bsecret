@@ -51,7 +51,9 @@ fn personal_setup_creates_server_and_one_time_code() {
     assert!(text.contains("privately AND unaltered") && text.contains("attacker's server"), "{text}");
     assert!(!text.contains("org approve"), "personal mode has no approval step: {text}");
     assert!(text.contains("Firewall"), "{text}");
-    assert!(text.contains(&format!("--dir {} run", dir.display())), "{text}");
+    // A várt szót ugyanaz a függvény idézi, mint a kiírást: Windowson a temp útvonal (pl. 8.3-as
+    // `RUNNER~1`) kettős idézőjelbe kerül, unixon a tempdir útvonala általában idézetlen.
+    assert!(text.contains(&format!("--dir {} run", shell_word(&out.dir.to_string_lossy()))), "{text}");
     assert!(!text.contains("sudo") && !text.contains("systemctl"), "{text}");
     assert!(leftovers(t.path()).is_empty());
     #[cfg(unix)]
@@ -459,8 +461,11 @@ fn business_setup_creates_org_key_admin_and_v2_code() {
     assert!(text.contains("works only once") && text.contains("scrollback"), "{text}");
     assert!(text.contains("org devices"), "{text}");
     assert!(text.contains("privately AND unaltered") && text.contains("fingerprint check before `org approve`"), "{text}");
-    assert!(text.contains("org approve 'Anna Admin' --fingerprint FINGERPRINT"), "{text}");
-    assert!(text.contains(&format!("--dir '{}' run", dir.display())), "{text}");
+    // Szóköz van a névben és a mappában: unixon '…', Windowson "…" (shell_word).
+    let (q_name, q_dir) = (shell_word("Anna Admin"), shell_word(&out.dir.to_string_lossy()));
+    assert!(q_dir.starts_with(if cfg!(windows) { '"' } else { '\'' }), "{q_dir}");
+    assert!(text.contains(&format!("org approve {q_name} --fingerprint FINGERPRINT")), "{text}");
+    assert!(text.contains(&format!("--dir {q_dir} run")), "{text}");
     assert!(text.contains("admin password   set (not shown)"), "{text}");
     // Az emlékeztető a végén, a kód és a következő lépések után.
     let reminder = text.find("back up the organisation key and its password OFFLINE").expect("reminder");
@@ -611,5 +616,11 @@ fn shell_words_are_quoted_for_the_printed_commands() {
         assert_eq!(shell_word("Anna Admin"), "'Anna Admin'");
         assert_eq!(shell_word("O'Brien $HOME"), "'O'\\''Brien $HOME'");
         assert_eq!(shell_word(""), "''");
+    } else {
+        // cmd és PowerShell: kettős idézőjel; a 8.3-as rövid név (`~`) és a szóköz miatt idéz.
+        assert_eq!(shell_word("Anna Admin"), "\"Anna Admin\"");
+        assert_eq!(shell_word(r"C:\Users\RUNNER~1\Temp\srv"), r#""C:\Users\RUNNER~1\Temp\srv""#);
+        assert_eq!(shell_word(r"C:\srv\data"), r"C:\srv\data");
+        assert_eq!(shell_word(""), "\"\"");
     }
 }
