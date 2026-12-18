@@ -37,11 +37,18 @@ pub struct DirLock(PathBuf);
 impl DirLock {
     pub fn acquire(dir: &Path) -> Result<DirLock> {
         let path = dir.join(LOCK_FILE);
+        let mut denied = 0;
         for _ in 0..400 {
             match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(mut f) => {
                     let _ = writeln!(f, "{}", std::process::id());
                     return Ok(DirLock(path));
+                }
+                Err(e) if lock_just_released(e.kind(), cfg!(windows)) && denied < MAX_DENIED_RETRIES => {
+                    // Windows: az előző tulajdonos épp törölte a zárfájlt, de egy másik nyitott
+                    // leíró miatt a név még „törlésre vár”: rövid várakozás után újra próbáljuk.
+                    denied += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(25));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     // Megragadt zár (összeomlott folyamat): 20 mp után eltávolítjuk.
@@ -62,6 +69,18 @@ impl DirLock {
         }
         Err(anyhow!("The data directory is busy; try again"))
     }
+}
+
+/// Windowson ennyiszer (25 ms-onként, összesen 2 mp) próbálja újra a „hozzáférés megtagadva” hibát,
+/// utána valódi hibaként jelenti.
+const MAX_DENIED_RETRIES: u32 = 80;
+
+/// Egy épp elengedett zár-e a `create_new` „hozzáférés megtagadva” hibája. Windowson a törölt, de
+/// még nyitva tartott (például a víruskereső vagy egy párhuzamos `metadata` hívás által) fájl neve
+/// „törlésre vár” (delete pending), és arra a `CREATE_NEW` `ERROR_ACCESS_DENIED`-et ad. Unixon a
+/// `PermissionDenied` valódi jogosultsági hiba: azonnal jelentjük.
+fn lock_just_released(kind: std::io::ErrorKind, windows: bool) -> bool {
+    windows && kind == std::io::ErrorKind::PermissionDenied
 }
 
 impl Drop for DirLock {
@@ -748,6 +767,34 @@ mod tests {
         assert!(!d.join(LOCK_FILE).exists());
         let _b = DirLock::acquire(&d).unwrap();
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn access_denied_counts_as_a_just_released_lock_only_on_windows() {
+        use std::io::ErrorKind::*;
+        assert!(lock_just_released(PermissionDenied, true));
+        assert!(!lock_just_released(PermissionDenied, false), "unix: a real permission error");
+        for k in [AlreadyExists, NotFound, Other] {
+            assert!(!lock_just_released(k, true) && !lock_just_released(k, false), "{k:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unwritable_directory_fails_at_once_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join("ro");
+        fs::create_dir(&d).unwrap();
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o500)).unwrap();
+        // root mindenhova írhat: akkor a helyzet nem állítható elő.
+        if fs::write(d.join("probe"), b"x").is_ok() {
+            return;
+        }
+        // Azonnali, valódi hiba („busy” lenne, ha a 400 körös várakozás futott volna végig).
+        let e = format!("{:#}", DirLock::acquire(&d).err().unwrap());
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(e.contains("Cannot lock the data directory") && e.contains("denied"), "{e}");
     }
 
     #[test]
