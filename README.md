@@ -95,6 +95,8 @@ A program **csak kérésre** keres új verziót (`Settings` → `Updates` → `C
 
 A `twobsecret-server` egy kicsi, fiók nélküli Rust program. Csak átlátszatlan, titkosított bájtokat tárol: nincs fájlnév, feladó, címzett vagy felhasználói adat, és alapból nincs IP-napló.
 
+**Legegyszerűbb: `twobsecret-server setup`** (vezetett első beállítás, terminál kell). Végigkérdezi az adatmappát, a nyilvános címet (felajánlja a gép címeit), a portot, a figyelő címet, a tanúsítványt (önaláírt vagy saját PEM) és a módot (személyes vagy üzleti). Az összefoglaló jóváhagyásáig semmit nem ír, meglévő vagy nem üres mappát és symlinket soha nem ír felül, hiba esetén csak a saját ideiglenes mappáját törli. A végén kiírja a pint, az első egyszer használatos kódot (figyelmeztet, hogy a terminál görgetési előzményében marad) és a tűzfalhoz szükséges parancsot (nem futtatja). Üzleti módban a cégkulcsot és az első admint is létrehozza; részletek: [docs/BUSINESS-MODE.md](docs/BUSINESS-MODE.md). Szkriptekhez, terminál nélkül az alábbi parancsok valók (a `setup` ilyenkor 2-es kóddal kilép, és nem ír semmit).
+
 ```
 twobsecret-server --dir ./2bsecret-server-data init --public szerver.example.com:7443
 twobsecret-server --dir ./2bsecret-server-data enroll --hours 24
@@ -507,6 +509,8 @@ The app looks for a new version **only on request** (`Settings` → `Updates` �
 ## 🖧 Mailbox server (optional)
 
 `twobsecret-server` is a small, account-less Rust program. It stores only opaque, encrypted bytes: no filenames, senders, recipients or user data, and no IP log by default.
+
+**Easiest: `twobsecret-server setup`** (guided first-time setup, needs a terminal). It asks for the data directory, the public address (it offers the machine's addresses), the port, the listen address, the certificate (self-signed or your own PEM) and the mode (personal or business). Nothing is written until you confirm the summary; an existing or non-empty directory and a symbolic link are never overwritten, and on an error only its own temporary directory is removed. At the end it prints the pin, the first one-time code (with a warning that it stays in the terminal's scrollback) and the firewall command you need (it does not run it). In business mode it also creates the organisation key and the first admin; details (Hungarian): [docs/BUSINESS-MODE.md](docs/BUSINESS-MODE.md). For scripts, without a terminal, use the commands below (`setup` then exits with code 2 and writes nothing).
 
 ```
 twobsecret-server --dir ./2bsecret-server-data init --public server.example.com:7443
