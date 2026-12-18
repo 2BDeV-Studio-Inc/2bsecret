@@ -11,6 +11,9 @@ USAGE:
   twobsecret-server [--dir DIR] <command> [options]
 
 COMMANDS:
+  setup Guided first-time setup (interactive, needs a terminal): data directory,
+        public address, port, certificate, the first enrolment code. Never
+        overwrites an existing data directory. Scripts use `init` instead.
   init --public HOST:PORT [--listen ADDR:PORT] [--cert FILE --key FILE]
         Create the data directory, configuration and (unless --cert/--key is
         given) a self-signed certificate. HOST:PORT is how clients reach you.
@@ -118,6 +121,7 @@ fn main() {
 
 fn real_main() -> anyhow::Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut dir_given = std::env::var_os("TWOBSECRET_SERVER_DIR").is_some();
     let mut dir = std::env::var_os("TWOBSECRET_SERVER_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("2bsecret-server-data"));
@@ -127,9 +131,18 @@ fn real_main() -> anyhow::Result<()> {
         }
         dir = PathBuf::from(args.remove(i + 1));
         args.remove(i);
+        dir_given = true;
     }
     let Some(cmd) = args.first().cloned() else {
         print!("{USAGE}");
+        // Csak terminálon, és az stderr-re: a súgó stdout-ja és a kilépési kód (0) nem változik.
+        use std::io::IsTerminal;
+        if std::io::stderr().is_terminal() && !dir.exists() {
+            eprintln!(
+                "\nNo server data directory at {} yet: run `twobsecret-server setup` for a guided setup.",
+                dir.display()
+            );
+        }
         return Ok(());
     };
     let rest = &args[1..];
@@ -140,6 +153,7 @@ fn real_main() -> anyhow::Result<()> {
             .cloned()
     };
     match cmd.as_str() {
+        "setup" => setup_cmd(&dir, dir_given)?,
         "init" => {
             let public = opt("--public").ok_or_else(|| anyhow::anyhow!("--public HOST:PORT is required"))?;
             let listen = opt("--listen").unwrap_or_else(|| "0.0.0.0:7443".into());
@@ -186,6 +200,27 @@ fn real_main() -> anyhow::Result<()> {
         "org" => org_cmd(&dir, rest)?,
         "admin" => admin_cmd(&dir, rest)?,
         _ => print!("{USAGE}"),
+    }
+    Ok(())
+}
+
+/// Vezetett beállítás. Nem-terminálon nem kérdez: 2-es kóddal kilép, semmit nem ír.
+fn setup_cmd(dir: &std::path::Path, dir_given: bool) -> anyhow::Result<()> {
+    use twobsecret::server::setup;
+    let mut prompter = match setup::TermPrompter::new() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("Error: {e:#}");
+            std::process::exit(2);
+        }
+    };
+    let opts = setup::SetupOptions { dir: dir.to_path_buf(), dir_given, candidates: None };
+    let out = setup::run(&mut prompter, &opts)?;
+    if out.start_now {
+        use anyhow::Context;
+        let srv = server::start(&out.dir, None).context("The setup is complete, but the server did not start")?;
+        eprintln!("2BSecret server listening on {}", srv.addr);
+        srv.wait();
     }
     Ok(())
 }
