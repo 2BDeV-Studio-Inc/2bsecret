@@ -15,6 +15,50 @@ twobsecret-admin  --server                          # távoli panel az admin saj
 ```
 Az admin felület és a parancssor ugyanazt a nyilvántartást kezeli, bármikor, a szerver futása közben is.
 
+Új szervert a legegyszerűbb a vezetett beállítással létrehozni: `twobsecret-server --dir /srv/2bsecret setup`,
+üzleti mód. Ez az `init`, az `org init`, az első admin felvétele (`staff add` + `staff role … admin`) egyben;
+lásd lent, „Vezetett beállítás”.
+
+## Vezetett beállítás (`twobsecret-server setup`)
+Interaktív, terminál kell. Terminál nélkül (szkript, CI, `stdin` átirányítva) 2-es kóddal kilép, semmit nem ír, és
+az `init` / `org init --password-file` parancsokat ajánlja.
+
+Kérdések sorban: adatmappa (ha nincs `--dir` vagy `TWOBSECRET_SERVER_DIR`), nyilvános cím (felajánlja a gép címeit),
+port (7443), figyelő cím (0.0.0.0), tanúsítvány (önaláírt vagy saját PEM-fájlok), mód. **Üzleti módban** még: az
+első admin neve (ugyanaz a szabály, mint a CSV-importnál: 1–64 karakter, nincs vezérlő- és láthatatlan formázó
+karakter), végül a **cégkulcs (admin) jelszava**. Hibás válasz után legfeljebb háromszor kérdez, aztán megáll.
+
+* **Semmi nem íródik az összefoglaló jóváhagyása előtt.** Meglévő, nem üres mappát, fájlt és symlinket nem ír
+  felül; ha a mappában már van `config.json` (meglévő szerver), a mappa megadása után azonnal megáll, további kérdés
+  nélkül.
+* **Ideiglenes mappa:** a célmappa mellett egy rejtett `.<név>.setup-<véletlen>` mappába épít, és a végén
+  átnevezi. Átnevezés előtt a célt újra ellenőrzi (a kérdések alatt megváltozhatott). Hiba esetén **csak ezt a saját
+  ideiglenes mappát** törli (symlinket nem követ); a célmappában és azon kívül semmit nem töröl. Az általa
+  létrehozott szülőmappák üresen megmaradnak.
+* **Csak meglévő függvényeket hív**, ebben a sorrendben: `init`, `org init`, `staff add` (72 órás kód), `staff role
+  admin`. Mivel a cégkulcs előbb jön létre, az admin kódja már `v2`, és hordozza a cégkulcs ujjlenyomatát. Új
+  szerveroldali állapot nincs.
+* **Kiírás a végén:** a szerver pinje(i), a cégkulcs ujjlenyomata, az admin egyszer használatos kódja (figyelmeztetés:
+  egyszer használható, de a terminál görgetési előzményében és a munkamenet naplójában megmarad, használat után
+  töröld a képernyőt), a következő lépések (`org devices`, majd `org approve "NÉV" --fingerprint …` az admin eszközén
+  látható ujjlenyomattal), a tűzfal parancsa (csak a gépen megtalált eszközhöz, és nem futtatja; `sudo`-t, systemd-t
+  nem feltételez), az indítás parancsa. Utoljára az **emlékeztető**: az `org.key.json`-t és a jelszavát most, offline
+  mentsd el, egymástól külön (pl. a fájl USB-kulcson egy széfben, a jelszó máshol leírva). **Ha bármelyik elvész,
+  nincs helyreállítás:** új eszköz nem hagyható jóvá, és a céget elölről kell felépíteni.
+* Végül megkérdezi, indítsa-e most a szervert (alapból nem).
+
+### A jelszó kezelése a varázslóban
+* Rejtetten kéri (`rpassword`), **kétszer**; a második kérés csak akkor jön, ha az első megfelel a
+  `check_admin_password_strength` szabályának (16+ karakter, 80 bit, nem ismétlődő; lent, „A cégkulcs helye”). Gyenge
+  vagy nem egyező jelszó után elölről kéri, háromszori hiba után megáll, és a mappa nem jön létre.
+* A varázsló a jelszót **semmilyen kimenetben nem mutatja**: nincs parancssorban, az összefoglalóban csak „set (not
+  shown)” áll, hibaüzenetbe és fájlba nem kerül (a cégkulcs-fájlban csak a jelszóval titkosított kulcs van). Ezt a
+  tesztek a teljes futásra, a megszakításra, az elfogyó bemenetre és a nem egyező megerősítésre is ellenőrzik.
+* `Zeroizing`-ben él, a legutolsó kérdésként kéri, érték szerint adja tovább, és közvetlenül az `org init` után
+  törli; megszakításkor és hibánál a visszatéréskor törlődik.
+* **Korlát:** az `rpassword` belső puffere és a `check_*` jelszó-ellenőrző függvények `Vec<char>` másolata **nem
+  törlődik** (zeroize) a memóriából. Ezek meglévő függvények, a varázsló nem módosítja őket.
+
 ## Az admin felületen
 * **Add and create code**: név + a kód érvényessége (óra). A kód egy ablakban jelenik meg, **csak egyszer**;
   adj át egy megbízható csatornán (személyesen, telefonon, belső chaten).
