@@ -12,7 +12,8 @@ USAGE:
 
 COMMANDS:
   setup Guided first-time setup (interactive, needs a terminal): data directory,
-        public address, port, certificate, the first enrolment code. Never
+        public address, port, certificate, personal or business mode (business:
+        organisation key + the first admin), the first enrolment code. Never
         overwrites an existing data directory. Scripts use `init` instead.
   init --public HOST:PORT [--listen ADDR:PORT] [--cert FILE --key FILE]
         Create the data directory, configuration and (unless --cert/--key is
