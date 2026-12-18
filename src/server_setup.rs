@@ -287,8 +287,10 @@ pub fn run(p: &mut dyn Prompter, opts: &SetupOptions) -> Result<SetupOutcome> {
         let name = ask_until(p, "Name of the first admin (an employee, e.g. your own name): ", admin_name_rule)?;
         p.say("");
         p.say("The organisation (admin) password protects the organisation key (org.key.json). It is needed to");
-        p.say("approve devices and publish the directory. At least 16 characters; several random words work best.");
-        p.say("It is not shown while you type, and there is no way to recover it.");
+        p.say("approve devices and publish the directory. It is not shown while you type, and there is no way");
+        p.say("to recover it.");
+        p.say("Password rule:");
+        p.say(crate::wrap_rule(crate::ADMIN_PASSWORD_RULE, "  ", 100).trim_end());
         let pw = ask_admin_password(p)?;
         (Some(name), Some(pw))
     } else {

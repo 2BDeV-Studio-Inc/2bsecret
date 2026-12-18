@@ -458,7 +458,8 @@ pub fn run_cli(raw: &[String]) -> Option<i32> {
         return None;
     }
     if matches!(first, "--help" | "-h" | "help") {
-        print!("{HELP}");
+        let rule = wrap_rule(PASSWORD_RULE, "  ", 84);
+        print!("{HELP}\nA mesterjelszó szabálya (init):\n{rule}");
         return Some(0);
     }
     if matches!(first, "--version" | "-V") {

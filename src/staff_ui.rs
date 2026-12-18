@@ -796,6 +796,7 @@ impl AdminApp {
                     self.create_org();
                 }
             });
+            ui.small(crate::ADMIN_PASSWORD_RULE);
             ui.small("Create it before giving out codes: devices enrolled earlier need a new code to join the directory.");
             return;
         };

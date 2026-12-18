@@ -657,32 +657,180 @@ pub const MIN_PASSWORD_CHARS: usize = 12;
 /// Becsült minimális entrópia bitben (hossz × log2(karakterkészlet)).
 const MIN_PASSWORD_ENTROPY_BITS: f64 = 64.0;
 
-// Olyan szavak, amelyek számjegyek/írásjelek hozzáfűzésével is gyakori, könnyen
-// kitalálható jelszavak ("Password123456!"). Az ellenőrzés a jelszó csupa
-// kisbetűs, számjegyek nélküli alakját hasonlítja össze velük.
+/// A jelszószabály szövege: EGY helyen; ezt mutatja a GUI, a parancssor, a varázsló és a súgó.
+/// A számok a [`MIN_PASSWORD_CHARS`] és a [`MIN_ADMIN_PASSWORD_CHARS`] értékei (teszt őrzi).
+pub const PASSWORD_RULE: &str = "At least 12 characters. Not a common word or keyboard row with only digits or \
+    symbols added (Password123!, qwerty2024), and not a repeated block (abcabc, passwordpassword). Several \
+    unrelated random words work best.";
+/// A cégkulcs (admin) jelszavának szabálya, ugyanígy egy helyen.
+pub const ADMIN_PASSWORD_RULE: &str = "At least 16 characters and hard to guess. Not a common word or keyboard row \
+    with only digits or symbols added (Password123!, qwerty2024), and not a repeated block (abcabc, \
+    passwordpassword). Several unrelated random words work best.";
+
+/// Egy szabályszöveg szavanként tördelve, minden sor `indent`-tel kezdve (a parancssori súgókhoz).
+pub fn wrap_rule(text: &str, indent: &str, width: usize) -> String {
+    let mut out = String::new();
+    let mut line = String::new();
+    for w in text.split_whitespace() {
+        if !line.is_empty() && indent.len() + line.len() + 1 + w.len() > width {
+            out.push_str(indent);
+            out.push_str(&line);
+            out.push('\n');
+            line.clear();
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(w);
+    }
+    if !line.is_empty() {
+        out.push_str(indent);
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+/// A legközönségesebb jelszó-alapszavak és billentyűsorok (kisbetűvel). SZÁNDÉKOSAN RÖVID lista,
+/// nem szótár: a kiszivárgott jelszólisták elejének alapszavai (password, admin, letmein, …),
+/// billentyűsorok (qwerty, qwertz, azerty, asdf, zxcv, qazwsx) és évszakok (az évszámmal együtt
+/// gyakori: Summer2024!). A [`weak_pattern`] azt nézi, hogy a jelszó betűi CSAK ezekből állnak-e
+/// össze (passwordqwerty, adminadmin), miután a szélekről a számjegyeket és jeleket lehántotta.
 const COMMON_PASSWORD_WORDS: &[&str] = &[
     "password",
     "passwort",
+    "passwd",
+    "pass",
     "jelszo",
     "jelszó",
+    "titkos",
+    "secret",
+    "admin",
+    "administrator",
+    "root",
+    "login",
+    "user",
+    "guest",
+    "test",
+    "welcome",
+    "letmein",
+    "iloveyou",
+    "changeme",
+    "default",
+    "master",
+    "monkey",
+    "dragon",
+    "football",
+    "sunshine",
+    "princess",
+    "summer",
+    "winter",
+    "spring",
+    "autumn",
+    "qwerty",
+    "qwertz",
+    "azerty",
     "qwertyuiop",
     "qwertzuiop",
+    "asdf",
+    "asdfgh",
     "asdfghjkl",
+    "zxcvbn",
     "zxcvbnm",
-    "iloveyou",
-    "letmein",
-    "welcome",
-    "administrator",
-    "secret",
-    "titkos",
+    "yxcvbnm",
+    "qazwsx",
     "twobsecret",
     "bsecret",
 ];
 
-fn is_repeating_pattern(chars: &[char]) -> bool {
-    // Pl. "abababababab" vagy "abcabcabcabc": a jelszó egy rövid minta ismétlése.
-    let max_period = (chars.len() / 2).min(8);
-    (1..=max_period).any(|p| (0..chars.len()).all(|i| chars[i] == chars[i % p]))
+/// A „leet” helyettesítések visszaírása (p@ssw0rd → password). Csak a leggyakoribbak.
+fn unleet(c: char) -> char {
+    match c {
+        '0' => 'o',
+        '1' | '!' => 'i',
+        '3' => 'e',
+        '4' | '@' => 'a',
+        '5' | '$' => 's',
+        '7' => 't',
+        other => other,
+    }
+}
+
+/// A szöveg csak a [`COMMON_PASSWORD_WORDS`] szavaiból áll össze (egymás után, ismétlés is).
+fn made_of_common_words(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    let mut reach = vec![false; b.len() + 1];
+    reach[0] = true;
+    for i in 0..b.len() {
+        if reach[i] {
+            for w in COMMON_PASSWORD_WORDS {
+                if b[i..].starts_with(w.as_bytes()) {
+                    reach[i + w.len()] = true;
+                }
+            }
+        }
+    }
+    reach[b.len()]
+}
+
+/// Teljes ismétlés: a szöveg egy blokk legalább kétszer (a végén csonka blokk megengedett).
+fn repeats_a_block(chars: &[char]) -> bool {
+    (1..=chars.len() / 2).any(|p| (0..chars.len()).all(|i| chars[i] == chars[i % p]))
+}
+
+/// A hozzáfűzött rész (számjegyek, jelek) „egyszerű”: rövid, vagy kevés becsült entrópiájú. Ilyenkor
+/// a jelszó ereje a gyakori szón múlna. Hosszú, véletlen kiegészítés mellett egy gyakori szó nem baj.
+fn simple_extra(extra: &[char]) -> bool {
+    extra.len() <= 8 || estimate_entropy_bits(extra) < 48.0
+}
+
+/// A tipikus gyenge minták (heurisztika, nem teljes erősségbecslés). Lépések, kisbetűsítés után:
+/// 1. a szélekről lehántja a számjegyeket és jeleket (`Password123!` → `password`, `2024Admin!` → `admin`);
+/// 2. ismétlődő blokk az egészben vagy a lehántott magban (`abcabc…1`, `passwordpassword1`);
+/// 3. a mag betűi (leet visszaírással: `p@ssw0rd`) vagy az egész jelszó betűi csak gyakori szavakból
+///    állnak, és a többi karakter csak egyszerű kiegészítés (≤ 8 karakter vagy < 48 bit; évszám, 123, !!).
+///
+/// Hibánál megmondja, miért gyenge és mit tegyen a felhasználó.
+fn weak_pattern(s: &str) -> Option<&'static str> {
+    let lower: Vec<char> = s.chars().flat_map(char::to_lowercase).collect();
+    let is_edge = |c: &char| !c.is_alphabetic();
+    let head = lower.iter().take_while(|c| is_edge(c)).count();
+    let tail = lower[head..].iter().rev().take_while(|c| is_edge(c)).count();
+    let core = &lower[head..lower.len() - tail];
+
+    if repeats_a_block(&lower) || (core.len() >= 4 && repeats_a_block(core)) {
+        return Some(
+            "Password is a repeated block (like abcabc or passwordpassword, even with digits or symbols \
+             added); use several different random words instead",
+        );
+    }
+
+    // a) a mag, leet visszaírással; a kiegészítés = a lehántott szélek + a mag nem-betű maradéka
+    let mut letters_a = String::new();
+    let mut extra_a: Vec<char> = lower[..head].iter().chain(&lower[lower.len() - tail..]).copied().collect();
+    for &c in core {
+        let u = unleet(c);
+        if u.is_alphabetic() {
+            letters_a.push(u);
+        } else {
+            extra_a.push(c);
+        }
+    }
+    // b) az egész jelszó betűi; a kiegészítés = minden nem-betű (Admin2024Admin)
+    let letters_b: String = lower.iter().filter(|c| c.is_alphabetic()).collect();
+    let extra_b: Vec<char> = lower.iter().filter(|c| !c.is_alphabetic()).copied().collect();
+    if (made_of_common_words(&letters_a) && simple_extra(&extra_a))
+        || (made_of_common_words(&letters_b) && simple_extra(&extra_b))
+    {
+        return Some(
+            "Password is a common word or keyboard row with only digits or symbols added (like Password123! \
+             or qwerty2024); use several unrelated random words instead",
+        );
+    }
+    None
 }
 
 fn is_sequence(chars: &[char]) -> bool {
@@ -721,10 +869,12 @@ fn estimate_entropy_bits(chars: &[char]) -> f64 {
 
 /// Új jelszó (generáláskor, jelszócserekor, mentés védelméhez) ellenőrzése.
 ///
-/// Ez egy egyszerű, függőségmentes heurisztika, nem helyettesít egy valódi
-/// jelszóerősség-becslőt (pl. zxcvbn), de kiszűri a tipikusan gyenge
-/// jelszavakat: túl rövid, kevés különböző karakter, ismétlődő minta,
-/// számsor/ábécé-sorozat, gyakori szó, alacsony becsült entrópia.
+/// Ez egy egyszerű, függőségmentes HEURISZTIKA, nem teljes erősségbecslés (mint a
+/// zxcvbn): kiszűri a tipikusan gyenge jelszavakat (túl rövid, kevés különböző karakter,
+/// számsor/ábécé-sorozat, ismétlődő blokk, gyakori szó vagy billentyűsor csak számjegyekkel
+/// és jelekkel kiegészítve: [`weak_pattern`], alacsony becsült entrópia), de egy ügyesen
+/// álcázott, mégis kitalálható jelszót (név + születésnap, ritkább szótári szó) nem ismer fel.
+/// A szabály szövege: [`PASSWORD_RULE`].
 ///
 /// A MEGLÉVŐ jelszavak feloldását nem érinti: régi, gyengébb jelszóval
 /// létrehozott identitás továbbra is megnyílik, csak új jelszót nem lehet
@@ -752,26 +902,13 @@ pub fn check_password_strength(password: &[u8]) -> Result<()> {
             "Password uses too few different characters; make it less repetitive"
         ));
     }
-    if is_repeating_pattern(&chars) {
-        return Err(anyhow!(
-            "Password is a repeated pattern; choose something less predictable"
-        ));
-    }
     if is_sequence(&chars) {
         return Err(anyhow!(
             "Password is a simple sequence (like 123456... or abcdef...); choose something less predictable"
         ));
     }
-
-    let letters_only: String = s
-        .chars()
-        .filter(|c| c.is_alphabetic())
-        .flat_map(|c| c.to_lowercase())
-        .collect();
-    if COMMON_PASSWORD_WORDS.contains(&letters_only.as_str()) {
-        return Err(anyhow!(
-            "Password is based on a very common word; choose something less predictable"
-        ));
+    if let Some(why) = weak_pattern(s) {
+        return Err(anyhow!("{why}"));
     }
 
     if estimate_entropy_bits(&chars) < MIN_PASSWORD_ENTROPY_BITS {
@@ -788,7 +925,8 @@ pub const MIN_ADMIN_PASSWORD_CHARS: usize = 16;
 const MIN_ADMIN_PASSWORD_ENTROPY_BITS: f64 = 80.0;
 
 /// Erős admin jelszó (3d): a cégkulcs (új kulcs, jelszócsere, export előtt). A mesterjelszó
-/// szabályai ([`check_password_strength`]), plusz legalább 16 karakter és 80 bit becsült entrópia:
+/// szabályai ([`check_password_strength`], az ismétlődő blokk és a gyakori szó tiltásával), plusz
+/// legalább 16 karakter és 80 bit becsült entrópia (szöveg: [`ADMIN_PASSWORD_RULE`]):
 /// a kiexportált kulcsfájl egy admin gépén offline támadható. Ahogy a mesterjelszónál, a felület
 /// és a parancssor ellenőrzi, nem a kriptográfiai API.
 pub fn check_admin_password_strength(password: &[u8]) -> Result<()> {
@@ -799,13 +937,6 @@ pub fn check_admin_password_strength(password: &[u8]) -> Result<()> {
         return Err(anyhow!(
             "The organisation (admin) password is too short: use at least {MIN_ADMIN_PASSWORD_CHARS} characters \
              (a passphrase of several random words works best)"
-        ));
-    }
-    // Hosszabb ismétlődő minta is (pl. ugyanaz a szó háromszor): a mesterjelszó csak 8 karakterig nézi.
-    let max_period = chars.len() / 2;
-    if (1..=max_period).any(|p| (0..chars.len()).all(|i| chars[i] == chars[i % p])) {
-        return Err(anyhow!(
-            "The organisation (admin) password repeats itself; use several different random words"
         ));
     }
     if estimate_entropy_bits(&chars) < MIN_ADMIN_PASSWORD_ENTROPY_BITS {
@@ -2891,6 +3022,99 @@ mod phase0_tests {
         for strong in ["Correct-Horse-Battery-Staple-91", "a different, long admin passphrase 42"] {
             check_admin_password_strength(strong.as_bytes()).unwrap();
         }
+    }
+
+    /// Gyakori szó / billentyűsor + számjegyek, ismétlődő blokk: mindkét szabály elutasítja, és az
+    /// üzenet megmondja, miért, és mit tegyen a felhasználó.
+    #[test]
+    fn common_words_and_repeated_blocks_are_rejected() {
+        let repeated = [
+            "passwordpassword1",
+            "PasswordPassword!!",
+            "abcabcabcabcabc1",
+            "Admin2024Admin2024",
+            "Zebra-Lamp-91!Zebra-Lamp-91!",
+            "adminadmin12345",
+        ];
+        let common = [
+            "Password123456!!",
+            "letmein2024!!",
+            "P@ssw0rd2024!",
+            "Summer2024!!",
+            "iloveyou12345",
+            "qwerty2024qwerty",
+            "Qwertzuiop1234!",
+            "2024Password!!",
+        ];
+        for pw in repeated.iter().chain(&common) {
+            for (rule, r) in [("general", check_password_strength(pw.as_bytes())), ("admin", check_admin_password_strength(pw.as_bytes()))] {
+                let e = format!("{:#}", r.err().unwrap_or_else(|| panic!("{rule} rule accepted {pw:?}")));
+                let says_what_to_do = ["use several", "too short", "less repetitive"].iter().any(|w| e.contains(w));
+                assert!(says_what_to_do, "{rule} {pw:?}: {e}");
+            }
+        }
+        // (az abcabc… már a „kevés különböző karakter” szabályon elakad)
+        for pw in repeated {
+            let e = format!("{:#}", check_password_strength(pw.as_bytes()).unwrap_err());
+            assert!(e.contains("repeated block") || e.contains("too few different"), "{pw:?}: {e}");
+        }
+        for pw in common {
+            let e = format!("{:#}", check_password_strength(pw.as_bytes()).unwrap_err());
+            assert!(e.contains("common word or keyboard row"), "{pw:?}: {e}");
+        }
+        // csupa ismétlés
+        for pw in ["aaaaaaaaaaaaaaaa", "zzzzzzzzzzzzzzzzzzzzzzz9", "abababababababab1"] {
+            assert!(check_password_strength(pw.as_bytes()).is_err(), "{pw:?}");
+            assert!(check_admin_password_strength(pw.as_bytes()).is_err(), "{pw:?}");
+        }
+    }
+
+    /// Valódi jelmondatok átmennek, akkor is, ha egy-egy gyakori szó van bennük; egy gyakori szó
+    /// mellett a hosszú, véletlen kiegészítés is elég.
+    #[test]
+    fn real_passphrases_still_pass_both_rules() {
+        for pw in [
+            "correct horse battery staple 42",
+            "violet-Harbor-lantern-57-mosaic-Quill",
+            "Correct-Horse-Battery-Staple-91",
+            "a different, long admin passphrase 42",
+            "admin password manager for the Kovács office",
+            "Zsíros kenyér, jó paprikás 7, meg tea",
+            "summer-Q7#vLm2@Rx9$Kp-x",
+        ] {
+            check_password_strength(pw.as_bytes()).unwrap_or_else(|e| panic!("general {pw:?}: {e:#}"));
+            check_admin_password_strength(pw.as_bytes()).unwrap_or_else(|e| panic!("admin {pw:?}: {e:#}"));
+        }
+        assert!(check_password_strength(b"Tr0ub4dor&3-xyz!").is_ok());
+    }
+
+    /// A két szabály különbsége: az általános 12 karakter és 64 bit, az admin 16 karakter és 80 bit.
+    #[test]
+    fn general_and_admin_rules_differ_in_length_and_entropy() {
+        // 15 karakter: általánosnak jó, adminnak rövid
+        assert!(check_password_strength(b"Tq7#vLm2@Rx9$Kp").is_ok());
+        let e = format!("{:#}", check_admin_password_strength(b"Tq7#vLm2@Rx9$Kp").unwrap_err());
+        assert!(e.contains("at least 16"), "{e}");
+        // 16 kisbetű (≈ 75 bit): általánosnak jó, adminnak kevés
+        assert!(check_password_strength(b"mapleriverclouds").is_ok());
+        let e = format!("{:#}", check_admin_password_strength(b"mapleriverclouds").unwrap_err());
+        assert!(e.contains("too easy to guess"), "{e}");
+        // 11 karakter: egyiknek sem
+        assert!(check_password_strength(b"Tq7#vLm2@Rx").is_err());
+        // a szabály szövege a valódi számokat mondja
+        assert!(PASSWORD_RULE.starts_with(&format!("At least {MIN_PASSWORD_CHARS} characters")));
+        assert!(ADMIN_PASSWORD_RULE.starts_with(&format!("At least {MIN_ADMIN_PASSWORD_CHARS} characters")));
+        for rule in [PASSWORD_RULE, ADMIN_PASSWORD_RULE] {
+            assert!(rule.contains("repeated block") && rule.contains("random words"), "{rule}");
+        }
+    }
+
+    #[test]
+    fn rule_text_is_wrapped_for_the_help() {
+        let w = wrap_rule(ADMIN_PASSWORD_RULE, "  ", 60);
+        assert!(w.lines().all(|l| l.starts_with("  ") && l.chars().count() <= 60), "{w}");
+        let words: Vec<&str> = w.split_whitespace().collect();
+        assert_eq!(words, ADMIN_PASSWORD_RULE.split_whitespace().collect::<Vec<_>>());
     }
 
     // ── Argon2 paraméterek ──

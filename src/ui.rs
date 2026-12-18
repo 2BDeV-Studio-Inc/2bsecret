@@ -627,7 +627,7 @@ impl App {
             });
             // Élő visszajelzés a jelszóról.
             if self.master_password.is_empty() {
-                ui.weak("Choose a long passphrase (several random words work well). It is never stored and cannot be recovered.");
+                ui.weak(format!("{} It is never stored and cannot be recovered.", crate::PASSWORD_RULE));
             } else if let Err(e) = check_password_strength(self.master_password.as_bytes()) {
                 ui.colored_label(WARN, format!("Not strong enough yet: {e}"));
             } else if self.master_password.as_str() != self.master_password_confirm.as_str() {

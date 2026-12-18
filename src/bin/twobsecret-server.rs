@@ -60,8 +60,8 @@ COMMANDS:
 
   org init
         Create the organisation key (business mode, phase 2). Asks for a new admin
-        password (at least 16 characters, hard to guess); the key is stored encrypted
-        in the data directory.
+        password (see PASSWORD RULE below); the key is stored encrypted in the data
+        directory.
   org key export --out FILE
         Copy the (password-encrypted) organisation key to FILE, for the admin's own
         computer (remote admin, 3d). Needs a strong admin password.
@@ -114,6 +114,12 @@ COMMANDS:
 The data directory defaults to ./2bsecret-server-data (or $TWOBSECRET_SERVER_DIR).
 ";
 
+/// A súgó a közös jelszószabállyal (a szöveg egy helyen él: `twobsecret::ADMIN_PASSWORD_RULE`).
+fn print_usage() {
+    let rule = twobsecret::wrap_rule(twobsecret::ADMIN_PASSWORD_RULE, "  ", 84);
+    print!("{USAGE}\nPASSWORD RULE (organisation/admin password: org init, org key passwd, setup):\n{rule}");
+}
+
 fn main() {
     if let Err(e) = real_main() {
         eprintln!("Error: {e:#}");
@@ -136,7 +142,7 @@ fn real_main() -> anyhow::Result<()> {
         dir_given = true;
     }
     let Some(cmd) = args.first().cloned() else {
-        print!("{USAGE}");
+        print_usage();
         // Csak terminálon, és az stderr-re: a súgó stdout-ja és a kilépési kód (0) nem változik.
         use std::io::IsTerminal;
         if std::io::stderr().is_terminal() && !dir.exists() {
@@ -201,7 +207,7 @@ fn real_main() -> anyhow::Result<()> {
         "staff" => staff_cmd(&dir, rest)?,
         "org" => org_cmd(&dir, rest)?,
         "admin" => admin_cmd(&dir, rest)?,
-        _ => print!("{USAGE}"),
+        _ => print_usage(),
     }
     Ok(())
 }

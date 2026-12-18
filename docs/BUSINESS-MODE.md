@@ -501,7 +501,9 @@ távoli módú panel sincs (3d-3): a hálózati admin most csak olvasni tud.
 ## A cégkulcs helye
 
 * Új cégkulcs (`org init`, panel), jelszócsere és export: **erős admin jelszó** kell (a mesterjelszó szabályai, plusz
-  legalább 16 karakter, 80 bit becsült entrópia, nem ismétlődő minta). Gyengébb jelszavú meglévő kulcs helyben működik.
+  legalább 16 karakter, 80 bit becsült entrópia; nem ismétlődő blokk, és nem gyakori szó vagy billentyűsor csak
+  számjegyekkel, jelekkel kiegészítve, pl. `passwordpassword1`, `Password123456!!`). Ez heurisztika, nem teljes
+  erősségbecslés. Gyengébb jelszavú meglévő kulcs helyben működik.
 * `org key export --out FÁJL`: a titkosított kulcsfájl másolata (0600, meglévő fájlt nem ír felül, visszaolvasva
   ellenőrzi). Közben megírja az `org.pub.json`-t (a nyilvános felet).
 * `org key remove-from-server --exported FÁJL`: törli az `org.key.json`-t, csak ha a FÁJL ugyanaz a kulcs és a jelszóval

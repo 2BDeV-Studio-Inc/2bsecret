@@ -236,9 +236,14 @@ Mindegyik lépésnél: a várt eredmény, és ha nem az, megállni.
   a verzióinfót. Nyitott: a Windows-futás eredménye; a `winres` 0.1 2019 óta nem karbantartott (a `winresource` fork
   új függőség lenne: Cargo.lock, deny/audit); Linuxról keresztfordított .exe-be nem kerül erőforrás.
 
-* **Az admin-jelszó erősségi szabálya enyhe** (például a `passwordpassword1` átmegy a
-  `check_admin_password_strength`-en); külön javítás tervezve. (Feljegyezve 2026-12-18, a `setup` varázsló B
-  szakaszának tesztjeinél; a szabály most nem változott.)
+* **Jelszóerősség: heurisztika, nem teljes erősségbecslés.** Feljegyezve 2026-12-18: a `passwordpassword1` átment
+  a `check_admin_password_strength`-en. **Javítva 2026-12-18 (ág `fix/admin-password-strength`):** mindkét szabály
+  (általános 12, admin 16 karakter, változatlan) a széleken lehántja a számjegyeket és jeleket, elutasítja az
+  ismétlődő blokkot (`abcabc`, `passwordpassword1`) és a rövid, beépített listából (`COMMON_PASSWORD_WORDS`,
+  `src/lib.rs`: password, admin, letmein, qwerty, évszakok, billentyűsorok…) összerakott alapot egyszerű
+  kiegészítéssel (`Password123456!!`, `Summer2024!!`, `p@ssw0rd`). Csak új jelszóra hat; meglévő kulcsok és
+  jelszavak ugyanúgy nyílnak. A szabály szövege egy helyen él (`PASSWORD_RULE`, `ADMIN_PASSWORD_RULE`). Korlát:
+  ritkább szótári szót, nevet + születésnapot nem ismer fel.
 * **Jelszó a memóriában (`setup` és a többi jelszókérés):** az `rpassword` belső puffere és a `check_*`
   jelszó-ellenőrző függvények `Vec<char>` másolata nem törlődik (zeroize). A `setup` varázsló a jelszót
   `Zeroizing`-ben tartja, az `org init` után azonnal eldobja, és semmilyen kimenetben nem mutatja.
