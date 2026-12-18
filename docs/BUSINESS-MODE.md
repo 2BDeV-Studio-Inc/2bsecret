@@ -61,7 +61,10 @@ karakter), végül a **cégkulcs (admin) jelszava**. Hibás válasz után legfel
 
 ## Az admin felületen
 * **Add and create code**: név + a kód érvényessége (óra). A kód egy ablakban jelenik meg, **csak egyszer**;
-  adj át egy megbízható csatornán (személyesen, telefonon, belső chaten).
+  adj át egy megbízható csatornán (személyesen, telefonon, belső chaten). A csatornának bizalmasnak **és hitelesnek**
+  is kell lennie: a kód hordozza a szerver címét és pinjét, így egy útközben megváltoztatott kód a támadó szerverére
+  léptet be. Ezt itt az `org approve` előtti ujjlenyomat-egyeztetés kivédi (egy idegen eszköz ujjlenyomata nem egyezik
+  a dolgozó programjában láthatóval), ezért azt soha ne hagyd ki.
 * **New code**: új eszköz vagy pótlás (egy dolgozónak legfeljebb 5 eszköze lehet).
 * **Disable / Enable**: a dolgozó összes eszköze letiltva (belépés, listázás, feltöltés is megszűnik; az adatok
   a lejáratig megmaradnak). A letiltott dolgozó nyitott kódjai is érvénytelenek.
