@@ -262,6 +262,18 @@ hanem hiányzó lefedettség):
 * **CLI-megerősítés:** a régi kliensekről szóló figyelmeztetés és a `--yes` (`tests/server_cli_confirm.rs`) csak
   Unixon fut.
 
+### 7.2 A 4. fázis nyitott tételei (szerverpin és beléptetés)
+
+A szerverpin bizalmi modellje rendben van (a beléptető kód hordozza a pint, nincs TOFU; átnézve 2026-12-18). Ezek
+későbbre maradnak, a 0.9.0-ban nincsenek benne:
+
+* **Aláírt pinváltás (kulcscsere):** a kliens a pineket soha nem frissíti; az `extra_pins` csak az új kódokba kerül, így
+  a TLS-kulcs cseréje most minden beléptetett klienst újrabeléptetésre kényszerít.
+* **A beléptető token TLS-exporterhez kötése:** az `Enroll` a tokent most csatornakötés nélkül küldi (a pin védi);
+  például HMAC(token, exporter), hogy egy TLS-t lezáró proxy naplójából se legyen visszajátszható. Protokollváltozás.
+* **A pin rövidített megjelenítése a *Server* fülön (opcionális):** biztonsághoz nem kell (a pin a kóddal érkezik),
+  a támogatást és a 6. szakasz 15. lépését segítené; most a `server.json` mutatja.
+
 ## 8. Javasolt `notes.txt` és `warnings.txt` a 0.9.0-hoz
 
 A jegyzék szabálya (0.8.2 óta változatlan, `src/update.rs`): legfeljebb 40 újdonság- és 20 figyelmeztető sor,
