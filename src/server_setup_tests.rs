@@ -48,6 +48,8 @@ fn personal_setup_creates_server_and_one_time_code() {
     let text = p.output();
     assert!(text.contains(out.enroll_code.as_str()));
     assert!(text.contains("works only once") && text.contains("scrollback"), "{text}");
+    assert!(text.contains("privately AND unaltered") && text.contains("attacker's server"), "{text}");
+    assert!(!text.contains("org approve"), "personal mode has no approval step: {text}");
     assert!(text.contains("Firewall"), "{text}");
     assert!(text.contains(&format!("--dir {} run", dir.display())), "{text}");
     assert!(!text.contains("sudo") && !text.contains("systemctl"), "{text}");
@@ -456,6 +458,7 @@ fn business_setup_creates_org_key_admin_and_v2_code() {
     assert!(text.contains(out.enroll_code.as_str()));
     assert!(text.contains("works only once") && text.contains("scrollback"), "{text}");
     assert!(text.contains("org devices"), "{text}");
+    assert!(text.contains("privately AND unaltered") && text.contains("fingerprint check before `org approve`"), "{text}");
     assert!(text.contains("org approve 'Anna Admin' --fingerprint FINGERPRINT"), "{text}");
     assert!(text.contains(&format!("--dir '{}' run", dir.display())), "{text}");
     assert!(text.contains("admin password   set (not shown)"), "{text}");

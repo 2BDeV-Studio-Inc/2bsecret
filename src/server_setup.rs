@@ -341,6 +341,11 @@ pub fn run(p: &mut dyn Prompter, opts: &SetupOptions) -> Result<SetupOutcome> {
     p.say("");
     p.say("WARNING: the code works only once, but it stays in this terminal's scrollback (and in any log");
     p.say("of this session). Clear the screen once it has been entered.");
+    p.say("Hand the code over privately AND unaltered: it carries this server's address and key pin, so a");
+    p.say("changed code would enrol the user on an attacker's server.");
+    if plan.admin_name.is_some() {
+        p.say("(In business mode the fingerprint check before `org approve` catches such a device.)");
+    }
     p.say("");
     match &plan.admin_name {
         None => {
