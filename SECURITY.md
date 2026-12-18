@@ -154,6 +154,7 @@ A program csak kérésre és egyszeri beleegyezés után keres frissítést. A j
 - Futtasd nem root felhasználóval, korlátozott jogosultságú adatkönyvtárral; csak a szükséges portot (alapból 7443/TCP) nyisd meg.
 - A szerverkulcs-ujjlenyomatot (pin) a meghívók és a beléptető-kódok hordozzák; ha cseréled a kulcsot, a kliensek a régi pint elutasítják. Tanúsítványcserénél ugyanazt a kulcsot használd, vagy hirdess két pint (`extra_pins`).
 - A beléptető-kódot (`enroll`) csak annak a felhasználónak add át, akinek szól, egy bizalmas csatornán; a kód egyszer használatos és lejár.
+- A csatornának **hitelesnek** is kell lennie, nem csak bizalmasnak: a kód hordozza a szerver címét és kulcs-pinjét, ezért egy útközben megváltoztatott kód a támadó szerverére léptet be (a kliens a kódban lévő pint fogadja el). Adj át személyesen, vagy olyan csatornán, ahol a feladó hiteles és a szöveg nem módosítható. Vállalati módban ezt az `org approve` előtti ujjlenyomat-egyeztetés kivédi: egy idegen eszköz ujjlenyomata nem egyezik azzal, amit a dolgozó a saját programjában lát. Ha egy kód „már felhasznált”, pedig a felhasználó nem használta, valaki más léptetett be vele: adj új kódot, és töröld a felesleges postaládát (README, „Postaláda-szerver”).
 - Egy kiszivárgott meghívó feltöltő-tokenje a `Revoke` gombbal visszavonható.
 - Az `enroll` és a `delete-mailbox` parancsokat lehetőleg ne futtasd nagy terheléssel egy időben a futó szerverrel.
 - **CSV-import (`staff import`, vállalati mód):** a bemeneti CSV nem bizalmas (csak nevek), de **a kódfájl
@@ -320,6 +321,7 @@ The app looks for updates only on request and after a one-time consent. The mani
 - Run it as a non-root user with a restricted data directory; open only the needed port (7443/TCP by default).
 - The server key pin travels in invites and enrollment codes; if you replace the key, clients will reject the old pin. When renewing a certificate, reuse the same key, or advertise two pins (`extra_pins`).
 - Hand an enrollment code (`enroll`) only to the user it is meant for, over a confidential channel; it is single-use and expires.
+- The channel must also be **authentic**, not only confidential: the code carries the server's address and key pin, so a code altered on the way enrols the user on an attacker's server (the client trusts the pin in the code). Hand it over in person, or over a channel where the sender is authenticated and the text cannot be changed. In company mode the fingerprint check before `org approve` defeats this: a foreign device's fingerprint does not match the one the employee sees in their own app. If a code is reported as "already used" although the user did not use it, someone else enrolled with it: issue a new code and delete the extra mailbox (README, "Mailbox server").
 - The upload token of a leaked invite can be revoked with the `Revoke` button.
 - Avoid running `enroll` and `delete-mailbox` under heavy load while the server is running.
 - **CSV import (`staff import`, business mode):** the input CSV is not confidential (names only), but **the codes
