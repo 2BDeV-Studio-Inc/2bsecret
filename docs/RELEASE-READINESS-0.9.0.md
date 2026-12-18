@@ -244,6 +244,12 @@ Mindegyik lépésnél: a várt eredmény, és ha nem az, megállni.
   `Zeroizing`-ben tartja, az `org init` után azonnal eldobja, és semmilyen kimenetben nem mutatja.
 * **`setup` Windowson:** a célmappa cseréje Windowson `remove_dir` + átnevezés (unixon atomikus `rename`); ez az ág
   helyben nem fordult (nincs Windows-target), csak a Windows CI ellenőrzi.
+* **Szerverzár (`DirLock`, `admin.lock`) Windowson:** az „Access is denied” hibára legfeljebb 2 másodpercig vár
+  (víruskereső vagy más folyamat tarthatja nyitva a törölt `admin.lock`-ot). Ha tartósan fogja, az admin parancs
+  hibával áll meg (újrapróbálható).
+* **A varázsló kiírt parancsai Windowson:** az idézett forma (`"…"`) a PowerShellben kifejti a `$`-t, a cmd-ben a
+  `%VAR%` alakot. Ez a mappanevet és az admin nevét érinti, ha ilyen karaktert tartalmaz; ilyenkor a parancsot
+  másolás előtt kézzel kell igazítani.
 
 ### 7.1 Ismert tesztlefedettségi hiányok (Windows)
 
