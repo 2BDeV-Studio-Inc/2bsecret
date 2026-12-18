@@ -42,6 +42,9 @@ pub mod twofa;
 /// 3d: távoli admin (`Admin*` műveletek, közös kapu, távoli mód kapcsolója).
 #[path = "server_admin.rs"]
 pub mod admin;
+/// Vezetett első beállítás (`twobsecret-server setup`); csak meglévő függvényeket hív.
+#[path = "server_setup.rs"]
+pub mod setup;
 
 // ───────────────────────── Beállítások ─────────────────────────
 
