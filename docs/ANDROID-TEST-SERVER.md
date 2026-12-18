@@ -51,6 +51,19 @@ futtasd a szkript által kiírt `org devices` / `org approve` parancsot.
 A `--check --client` önteszt Termuxon **nem fut**: a teljes (GUI-s) buildet és gnome-keyringet kér. Azt
 asztali Linuxon kell futtatni.
 
+## Tartós szerver a vezetett beállítással
+A tesztszkript mindent töröl a végén. Ha a szerver maradjon (újraindítás után is ugyanazok a kódok és pinek):
+```bash
+./target/release/twobsecret-server --dir ~/2bsecret-data setup
+```
+Az adatmappa a Termux saját könyvtárában legyen (`~`), ne a `$TMPDIR`-ben és ne a megosztott tárhelyen
+(`~/storage/...`: ott nincsenek Unix-jogok). A varázsló Termuxon is felajánlja a telefon címét (a `/proc/net`
+nélkül, egy csomagot nem küldő UDP-„kapcsolódással” nézi meg, melyik helyi címről menne ki a forgalom); mobilnet
+mellett ellenőrizd, hogy a Wi-Fi-címet választod-e. 1024 alatti portnál figyelmeztet (rootolatlan telefonon nem
+megy). Tűzfalparancsot Termuxon nem ír (nincs mit beállítani), a végén emlékeztet a `termux-wake-lock`-ra.
+Üzleti módban a cégkulcsot és az első admint is létrehozza (docs/BUSINESS-MODE.md, „Vezetett beállítás”).
+Később: `./target/release/twobsecret-server --dir ~/2bsecret-data run`.
+
 ## Elérés a helyi hálózaton
 * **Cím:** a szkript magától keresi a telefon Wi-Fi-címét. Az újabb Androidok tiltják az `ip` parancs
   hálózati lekérdezését (`Cannot bind netlink socket: Permission denied`); ilyenkor `pkg install net-tools`
