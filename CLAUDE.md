@@ -21,6 +21,9 @@ keyring. Server: TLS 1.3 with SPKI pinning, enrolment codes (`2bsrv1:`), prekeys
   Some tests need a real OS keyring. On a headless box run them under
   `dbus-run-session` with gnome-keyring unlocked (see `.github/workflows/ci.yml`).
 - Server panel: `twobsecret-admin --dir <server-data-dir>`; CLI: `twobsecret-server --dir D staff list|add|code|disable|enable|remove`.
+- Guided first setup: `twobsecret-server [--dir D] setup` (`src/server_setup.rs`, `server::setup`; interactive only,
+  no terminal = exit 2, writes nothing; personal or business mode = init + org init + first admin). Temp sibling dir +
+  rename, never overwrites, error path deletes only its own temp dir. Tests use `ScriptedPrompter`.
 - Release: `bash release/kiadas.sh [--skip-tests] [--upload] [--no-transition]`. Run by the OWNER, not by you.
 
 ## Hard rules
